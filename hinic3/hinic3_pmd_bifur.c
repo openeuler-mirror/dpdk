@@ -805,7 +805,8 @@ hinic3_bifur_remove_pcidev_pairs(struct rte_pci_device *origin_pci_dev)
 	struct hinic3_bifur_dev_pair *dev_pair = NULL;
 	TAILQ_FOREACH (dev_pair, &g_hinic3_bifur_mgr.pair_list, entries) {
 		if (dev_pair->origin_pci_dev == origin_pci_dev) {
-			hinic3_bifur_pci_unmap_device(dev_pair->work_pci_dev);
+			if (hinic3_bifur_mapped_dev_op(dev_pair->work_pci_dev, DEV_DEL | DEV_QUERY) != 0)
+				hinic3_bifur_pci_unmap_device(dev_pair->work_pci_dev);
 			close(dev_pair->work_func_fd);
 			rte_free(dev_pair->work_pci_dev);
 			TAILQ_REMOVE(&g_hinic3_bifur_mgr.pair_list, dev_pair, entries);
