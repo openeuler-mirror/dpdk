@@ -55,10 +55,10 @@ hinic3_recv_burst_vec(struct hinic3_rxq *rxq, struct rte_mbuf **rx_pkts,
                 /* A.1 load cqe[0-3] */
                 /* TODO: 注意读取顺序保序, CPU可能先读旧的cqe，然后再读有效DD bit */
                 /* TODO：考虑连续地址load */
-                cqe[0] = vld1q_u32((uint32_t *)(rx_cqe + 0));
-                cqe[1] = vld1q_u32((uint32_t *)(rx_cqe + 1));
-                cqe[2] = vld1q_u32((uint32_t *)(rx_cqe + 2));
-                cqe[3] = vld1q_u32((uint32_t *)(rx_cqe + 3));
+                cqe[0] = vld1q_u32((uint32_t *)(intptr_t)(rx_cqe + 0));
+                cqe[1] = vld1q_u32((uint32_t *)(intptr_t)(rx_cqe + 1));
+                cqe[2] = vld1q_u32((uint32_t *)(intptr_t)(rx_cqe + 2));
+                cqe[3] = vld1q_u32((uint32_t *)(intptr_t)(rx_cqe + 3));
 
                 /* B.1 load 4 mbuf point */
                 mb0 = vld1q_u64((uint64_t *)&rx_info[pos]);
