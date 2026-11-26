@@ -15,7 +15,6 @@ endif
 
 cflags += ['-DHW_CONVERT_ENDIAN']
 cflags += ['-D__HINIC_HUAWEI_SECUREC__']
-cflags += ['-fPIC']
 cflags += ['-fstack-protector-strong']
 
 dpdk_version = meson.project_version()

@@ -85,7 +85,7 @@ hinic3_dbg_get_sq_info(void *dev, u16 q_id,
 
 	sq_info->pi = txq->prod_idx & txq->q_mask;
 	sq_info->ci = txq->cons_idx & txq->q_mask;
-	sq_info->fi = (*(u16 *)txq->ci_vaddr_base) & txq->q_mask;
+	sq_info->fi = *txq->ci_vaddr_base & txq->q_mask;
 	sq_info->q_depth = txq->q_depth;
 	sq_info->weqbb_size = HINIC3_SQ_WQEBB_SIZE;
 	sq_info->ci_addr = (volatile u16 *)HINIC3_CI_VADDR(txq->ci_vaddr_base, q_id);

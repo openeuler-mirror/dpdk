@@ -558,7 +558,7 @@ build() {
 				meson_flags="$meson_flags -Dplatform=generic"
 			fi
 		fi
-		meson $build_dir $meson_flags -Dbuildtype=$build_type
+		meson setup $build_dir $meson_flags -Dbuildtype=$build_type
 		ninja -C $build_dir
 		echo ""
 		ls -lh $build_dir/drivers/librte_net_${pmd_name}.so

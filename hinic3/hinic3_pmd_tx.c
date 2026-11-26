@@ -325,7 +325,7 @@ static void hinic3_get_ipv4_len_proto(const void *hdr, uint16_t *hdr_len, uint8_
 
 static void hinic3_get_ipv6_len_proto(const void *hdr, uint16_t *hdr_len, uint8_t *proto)
 {
-	hinic3_ipv6_ext_hdr *xh = NULL;
+	const hinic3_ipv6_ext_hdr *xh = NULL;
 	uint8_t i;
 
 	*proto = ((const struct rte_ipv6_hdr *)hdr)->proto;
@@ -336,7 +336,7 @@ static void hinic3_get_ipv6_len_proto(const void *hdr, uint16_t *hdr_len, uint8_
 	 * maximum parsing up to IPV6_MAX_EXT_HDRS layer.
 	 */
 	for (i = 0; i < IPV6_MAX_EXT_HDRS; i++) {
-		xh = (hinic3_ipv6_ext_hdr *)((const uint8_t *)hdr + *hdr_len);
+		xh = (const hinic3_ipv6_ext_hdr *)((const uint8_t *)hdr + *hdr_len);
 		switch (*proto) {
 			case IPPROTO_HOPOPTS:
 			case IPPROTO_ROUTING:

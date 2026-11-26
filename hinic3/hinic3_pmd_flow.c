@@ -1213,7 +1213,7 @@ hinic3_flow_set_rss_action_config(struct rte_eth_dev	       *dev,
 				  const struct rte_flow_action *actions,
 				  struct rte_flow_error	       *error)
 {
-	struct rte_flow_action_rss *act_r = NULL;
+	const struct rte_flow_action_rss *act_r = NULL;
 	struct rte_eth_rss_conf rss_conf = { 0 };
 	int ret;
 	u8 hash[HINIC3_RSS_KEY_SIZE] = {0};
@@ -1224,7 +1224,7 @@ hinic3_flow_set_rss_action_config(struct rte_eth_dev	       *dev,
 		return -rte_errno;
 	}
 
-	act_r = (struct rte_flow_action_rss *)actions->conf;
+	act_r = (const struct rte_flow_action_rss *)actions->conf;
 	rss_conf.rss_hf = act_r->types;
 	if (act_r->key_len > HINIC3_RSS_KEY_SIZE) {
 		rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_HANDLE,

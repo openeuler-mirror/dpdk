@@ -41,15 +41,14 @@ hinic3_get_mbox_info(struct rte_eth_dev *eth_dev, struct mbox_cnt_info *mbox_cnt
 }
 
 static int
-hinic3_telemetry_info(const char *cmd, const char *params, struct rte_tel_data *d)
+hinic3_telemetry_info(const char *cmd __rte_unused, const char *params __rte_unused, struct rte_tel_data *d)
 {
 	struct rte_eth_dev *eth_dev = NULL;
 	struct rte_tel_data *i_data = NULL;
 	struct rte_tel_data *func_data = NULL;
-	struct hinic3_nic_dev *nic_dev = NULL;
 	struct mbox_cnt_info mbox_cnt;
 	uint32_t i;
-	uint8_t n_ports, err;
+	uint8_t err;
 
 	memset(&mbox_cnt, 0, sizeof(struct mbox_cnt_info));
 
