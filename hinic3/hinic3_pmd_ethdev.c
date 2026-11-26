@@ -4087,7 +4087,7 @@ static int hinic3_rss_hash_update(struct rte_eth_dev *dev,
 
 	if (rss_conf->rss_key) {
 		err = hinic3_rss_set_hash_key(nic_dev->hwdev, rss_conf->rss_key,
-					      HINIC3_RSS_KEY_SIZE);
+					      rss_conf->rss_key_len);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Set RSS hash key failed");
 			return err;

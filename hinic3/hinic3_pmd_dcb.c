@@ -453,6 +453,10 @@ hinic3_set_hw_rss_parameters(struct hinic3_nic_dev *nic_dev, u8 rss_en, u8 cos_n
 	int err;
 
 	err = hinic3_rss_set_hash_key(nic_dev->hwdev, nic_dev->rss_key, HINIC3_RSS_KEY_SIZE);
+	if (err) {
+		PMD_DRV_LOG(ERR, "Set rss hash key failed");
+		return err;
+	}
 
 	err = hinic3_rss_get_indir_tbl(nic_dev->hwdev, indirtbl, HINIC3_RSS_INDIR_SIZE);
 	if (err) {

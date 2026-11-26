@@ -326,6 +326,7 @@ command_parse(cmd_adapter_t *adapter, int argc, char **argv, void *buf_out, uint
 
 		/* command exec */
 		major_cmd->execute(major_cmd);
+		PMD_DRV_LOG(INFO, "MML cmd '%s' executed, err: %d", major_cmd->name, major_cmd->err_no);
 		break;
 	}
 
