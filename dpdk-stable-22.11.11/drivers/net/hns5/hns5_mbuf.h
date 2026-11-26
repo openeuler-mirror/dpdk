@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #ifndef _HNS5_MBUF_H_
 #define _HNS5_MBUF_H_
 

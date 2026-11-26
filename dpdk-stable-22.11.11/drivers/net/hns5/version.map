@@ -1,9 +1,3 @@
-DPDK_23 {
-	local: *;
-};
-
-INTERNAL {
-	global:
-
-	hns5_net_get_version;
+DPDK_21 {
+        local: *;
 };

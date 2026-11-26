@@ -1,11 +1,12 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
  */
 
 #include <stdint.h>
 #include <string.h>
 
 #include <rte_ethdev.h>
+#include <rte_eal.h>
 #include <rte_errno.h>
 
 #include "hidrv_ppe_pf_api.h"
@@ -131,12 +132,6 @@ int hns5_l2_mac_init(struct rte_eth_dev *dev)
         hns5_err(dev, "failed to hns5_gen_random_mac, ret:%d\n", ret);
         return ret;
     }
-    /* dev->data->mac_addrs is what rte_eth_macaddr_get() reports to apps and
-     * what ethdev frees when the port is released, so keep it in sync with
-     * the driver's priv->address copy. */
-    if (dev->data->mac_addrs != NULL) {
-        rte_ether_addr_copy(mac, &dev->data->mac_addrs[0]);
-    }
 
     /* Build the L2 entry */
     (void)memcpy(entry.mac, mac->addr_bytes, RTE_ETHER_ADDR_LEN);
@@ -171,6 +166,9 @@ int hns5_mac_addr_set(struct rte_eth_dev *dev, struct rte_ether_addr *addr)
         return -EINVAL;
     }
 
+    /* multi-process: L2 table is owned by the primary */
+    HNS5_SECONDARY_EPERM(dev, "mac addr set");
+
     if (priv->ppe_pfhandle == NULL) {
         hns5_err(dev, "ppe_pfhandle is NULL\n");
         return -EINVAL;
@@ -199,9 +197,6 @@ int hns5_mac_addr_set(struct rte_eth_dev *dev, struct rte_ether_addr *addr)
     }
 
     (void)memcpy(priv->address.addr_bytes, addr->addr_bytes, RTE_ETHER_ADDR_LEN);
-    if (dev->data->mac_addrs != NULL) {
-        rte_ether_addr_copy(addr, &dev->data->mac_addrs[0]);
-    }
 
     hns5_info(dev, "MAC addr set: %02x:%02x:%02x:%02x:%02x:%02x -> %02x:%02x:%02x:%02x:%02x:%02x\n",
         old_mac.addr_bytes[0], old_mac.addr_bytes[1], old_mac.addr_bytes[2],

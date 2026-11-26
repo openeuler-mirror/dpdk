@@ -1,4 +1,4 @@
-DPDK_23 {
+DPDK_24 {
 	global:
 
 	hns5_bmu_phys2virt;
@@ -13,7 +13,4 @@ INTERNAL {
 
 	g_hns5_bmu_addr_trans_tbl;
 	hns5_mp_clean_addr_trans_tbl;
-	hns5_bmu_dump_addr_trans;
-	hns5_bmu_get_first_blk;
-	hns5_bmu_hw_reset;
 };

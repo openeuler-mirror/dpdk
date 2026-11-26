@@ -1,8 +1,10 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
  */
+
 #include <stdlib.h>
 
+#include <rte_eal.h>
 #include <rte_flow_driver.h>
 #include <rte_io.h>
 #include <rte_malloc.h>
@@ -1208,11 +1210,23 @@ static const struct rte_flow_ops hns5_flow_ops = {
     .isolate = NULL,
 };
 
-int hns5_dev_flow_ops_get(struct rte_eth_dev *dev __rte_unused,
-                          const struct rte_flow_ops **ops)
+int hns5_dev_filter_ctrl(struct rte_eth_dev *dev,
+                         enum rte_filter_type filter_type,
+                         enum rte_filter_op filter_op,
+                         void *arg)
 {
-    *ops = &hns5_flow_ops;
-    return 0;
+    /* Secondary refuses the whole rte_flow API: it writes shared hw tables. */
+    HNS5_SECONDARY_EPERM(dev, "rte_flow ops");
+
+    switch (filter_type) {
+    case RTE_ETH_FILTER_GENERIC:
+        if (filter_op != RTE_ETH_FILTER_GET)
+            return -EINVAL;
+        *(const void **)arg = &hns5_flow_ops;
+        return 0;
+    default:
+        return -EINVAL;
+    }
 }
 
 int hns5_flow_init(struct rte_eth_dev *dev)
@@ -1221,9 +1235,9 @@ int hns5_flow_init(struct rte_eth_dev *dev)
     struct rte_eth_dev_data *dev_data = hns5_eth_get_dev_data(dev);
     pthread_mutexattr_t attr;
 
-    if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
+    if (hns5_is_secondary())
         return 0;
-    }
+
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
     pthread_mutex_init(&dev_data->flow_ops_mutex, &attr);
@@ -1247,11 +1261,10 @@ int hns5_flow_init(struct rte_eth_dev *dev)
 void hns5_flow_uninit(struct rte_eth_dev *dev)
 {
     struct rte_eth_dev_data *dev_data = NULL;
-    struct rte_flow_error error;
+    struct rte_flow_error error = {0};
 
-    if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
+    if (hns5_is_secondary())
         return;
-    }
 
     /* Release all created flow and counter resources, symmetric to hns5_flow_init */
     (void)hns5_flow_flush(dev, &error);

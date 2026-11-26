@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #include <unistd.h>
 #include <stdio.h>
 #include <sys/types.h>
@@ -15,7 +19,6 @@
 #include <rte_dev.h>
 #include <rte_ethdev.h>
 #include <rte_mempool.h>
-#include <rte_cryptodev.h>
 #include <rte_common.h>
 #include "hns5_mempool.h"
 #include "hidrv_subctrl_api.h"
@@ -50,12 +53,7 @@
 #define HNS5_DISABLE 0
 #define HNS5_ENABLE 1
 #define MP_TOTAL_ELT_SIZE(mp) ((mp)->header_size + (mp)->elt_size + (mp)->trailer_size)
-/* Whether this process owns the BMU alone. A crypto/hns5 device shares the very
- * same BMU VF and performs the re-initialization itself (see its start_bmu()),
- * so doing it here as well would tear down the pool crypto just configured.
- * The vendor driver always did the init; it must be decided at runtime because
- * whether a crypto device is present is only known after probing. */
-static bool hns5_bmu_sole_owner(void);
+#define HNS5_BMU_MODULE_INIT_USER 1
 #define POOL_MAX 16
 #define BMU_QOS_NUM (9)
 #define BMU_MAX_BLOCK_NUM 512
@@ -71,8 +69,8 @@ struct device_id_info {
 
 struct hns5_mp_bmu_dev {
     struct device_id_info id;
-    int32_t pf_devid;
-    int32_t vf_devid;
+    uint32_t pf_devid;
+    uint32_t vf_devid;
     handle pfhandle;
     handle vfhandle;
     rte_spinlock_t vf_lock;
@@ -123,7 +121,7 @@ typedef struct {
 static int hns5_udev_map_res(const char *dev_base_name, struct device_id_info *id,
     enum hidrv_urm_id module_id, enum hidrv_urm_dev_type dev_type, const char *res_name, struct hidrv_urm_res *res)
 {
-    struct hidrv_urm_dev_info info;
+    struct hidrv_urm_dev_info info = {0};
     int ret;
 
     info.dev_base_name = dev_base_name;
@@ -241,11 +239,11 @@ static __rte_always_inline handle hns5_mp_get_pf_handle(struct hns5_mp_bmu_dev *
             return NULL;
         }
         dev->pfhandle = pfhandle;
-        RTE_LOG(INFO, PMD, "[hns5_bmu] hns5_mp_get_pf_handle: FIRST get, die_id=%u, pf_id=%u\n",
+        RTE_LOG(DEBUG, PMD, "[hns5_bmu] hns5_mp_get_pf_handle: FIRST get, die_id=%u, pf_id=%u\n",
             dev->id.die_id, dev->id.pf_id);
         return pfhandle;
     }
-    RTE_LOG(INFO, PMD, "[hns5_bmu] hns5_mp_get_pf_handle: REUSE cached pfhandle\n");
+    RTE_LOG(DEBUG, PMD, "[hns5_bmu] hns5_mp_get_pf_handle: REUSE cached pfhandle\n");
     return dev->pfhandle;
 }
 
@@ -260,9 +258,8 @@ static int hns5_get_mempool_block_size(uint32_t *block_size)
         return 0;
     }
     pfhandle = hns5_mp_get_pf_handle(&g_mp_bmu_dev);
-    if (pfhandle == NULL) {
+    if (pfhandle == NULL)
         return E_BMU_GET_HANDLE_FAIL;
-    }
     ret = ndrv_bmu_pf_get_blk_size(pfhandle, &size);
     if (ret != 0) {
         RTE_LOG(ERR, PMD, "[hns5_bmu] ndrv bmu pf get blk size err ret %u\n", ret);
@@ -340,37 +337,7 @@ static int32_t hns5_bmu_add_addr_trans(uint64_t virt, uint64_t phys, uint32_t si
     return 0;
 }
 
-static bool hns5_bmu_sole_owner(void)
-{
-    /*
-     * Does a crypto_hns5 device own the BMU? It sets up the same common
-     * BMU VF0 with its own PF re-init and VF reset, so the packet path
-     * must not repeat that behind its back.
-     *
-     * Counting cryptodevs was wrong in both directions: any other
-     * cryptodev (an openssl vdev, the scheduler) made this driver skip
-     * initialisation that nobody else would perform, and a crypto_hns5
-     * whose probe failed still counted as an owner. Ask for the driver
-     * id by name and match it per device instead.
-     */
-    struct rte_cryptodev_info info;
-    int ours;
-    uint8_t id;
-
-    /* The name must match HNS5_CRYPTO_DRIVER_NAME in the crypto PMD. */
-    ours = rte_cryptodev_driver_id_get("crypto_hns5");
-    if (ours < 0)
-        return true;
-    for (id = 0; id < RTE_CRYPTO_MAX_DEVS; id++) {
-        if (!rte_cryptodev_is_valid_dev(id))
-            continue;
-        rte_cryptodev_info_get(id, &info);
-        if ((int)info.driver_id == ours)
-            return false;
-    }
-    return true;
-}
-
+#if (HNS5_BMU_MODULE_INIT_USER != 0)
 static int hns5_bmu_pf_init(struct hns5_mp_bmu_dev *dev)
 {
     int ret;
@@ -409,7 +376,7 @@ static int hns5_bmu_vf_endian_transfer(enum hidrv_ppe_endian_type endian_mode)
     }
 }
 
-static int hns5_bmu_vf_init(int32_t vf_devid)
+static int hns5_bmu_vf_init(uint32_t vf_devid)
 {
     struct hidrv_ppe_endian_cfg endian_cfg = { 0 };
     struct hidrv_bmu_vf_ext_para ext_para = {0};
@@ -430,6 +397,7 @@ static int hns5_bmu_vf_init(int32_t vf_devid)
 
     return 0;
 }
+#endif
 
 static int get_mempool_id(struct rte_mempool *mp, uint32_t *pool_id)
 {
@@ -492,7 +460,7 @@ static int hns5_align_mp_size(struct rte_mempool *mp)
     }
     elt_num_per_block = block_size / bmu_buf_size;
     if (mp->size % elt_num_per_block != 0) { // mp->size not block-aligned, print warning, no return
-        RTE_LOG(INFO, PMD, "[hns5_bmu] mp->size %u is not an integer multiple of the block's buffer size %u.\n", mp->size, elt_num_per_block);
+        RTE_LOG(WARNING, PMD, "[hns5_bmu] mp->size %u is not an integer multiple of the block's buffer size %u.\n", mp->size, elt_num_per_block);
     }
     mp->size = (mp->size + elt_num_per_block - 1) / elt_num_per_block * elt_num_per_block;
 
@@ -513,49 +481,39 @@ static int hns5_bmu_create_pool(struct rte_mempool *mp)
             RTE_LOG(ERR, PMD, "[hns5_bmu] hidrv_bmu_get_pf_devid fail %d\n", pf_devid);
             return E_BMU_GET_DEV_ID_ERR;
         }
-        dev->pf_devid = pf_devid;
+        dev->pf_devid = (uint32_t)pf_devid;
 
-        /*
-         * Re-initialize the BMU like the vendor driver does. Without it the
-         * buffers a previous run left behind (in the BMU free lists and in the
-         * PPE prefetch cache) are never released: the PPE keeps handing them
-         * out for the first packets of this run, and since their memory is
-         * gone every one of them is lost as "unmapped ppe rxd".
-         */
-        if (hns5_bmu_sole_owner()) {
-            ret = hns5_bmu_pf_init(dev);
-            if (ret != 0) {
-                RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_pf_init fail %d\n", ret);
-                return E_BMU_PF_INIT_FAIL;
-            }
+#if (HNS5_BMU_MODULE_INIT_USER != 0)
+        ret = hns5_bmu_pf_init(dev);
+        if (ret != 0) {
+            RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_pf_init fail %d\n", ret);
+            return E_BMU_PF_INIT_FAIL;
         }
+#endif
         vf_devid = hidrv_bmu_get_vf_devid(dev->id.die_id, dev->id.pf_id, dev->id.vf_id);
         if (vf_devid < 0) {
             RTE_LOG(ERR, PMD, "[hns5_bmu] hidrv_bmu_get_vf_devid fail %d\n", vf_devid);
             return E_BMU_GET_DEV_ID_ERR;
         }
-        dev->vf_devid = vf_devid;
+        dev->vf_devid = (uint32_t)vf_devid;
 
-        if (hns5_bmu_sole_owner()) {
+#if (HNS5_BMU_MODULE_INIT_USER != 0)
+        // Reset BMU VF to prevent last run's memory leak affecting this run
+        {
             handle vfhandle;
-
-            /* Reset BMU VF to prevent last run's memory leak affecting this
-             * run (same step as the vendor driver). */
             vfhandle = hns5_mp_get_vf_handle(dev);
             if (vfhandle == NULL) {
                 RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_mp_get_vf_handle fail\n");
                 return E_BMU_GET_HANDLE_FAIL;
             }
             (void)ndrv_bmu_vf_reset(vfhandle);
-            ret = hns5_bmu_vf_init(vf_devid);
-            if (ret != 0) {
-                RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_vf_init fail %d\n", ret);
-                return E_BMU_VF_INIT_FAIL;
-            }
-        } else {
-            RTE_LOG(INFO, PMD, "[hns5_bmu] crypto PMD present: leaving BMU "
-                "re-initialization to it\n");
         }
+        ret = hns5_bmu_vf_init(vf_devid);
+        if (ret != 0) {
+            RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_vf_init fail %d\n", ret);
+            return E_BMU_VF_INIT_FAIL;
+        }
+#endif
 
         dev->bmu_module_inited = 1;
     }
@@ -585,9 +543,8 @@ static int hns5_bmu_create_pool(struct rte_mempool *mp)
 
 static void hns5_bmu_free_pool(struct rte_mempool* mp)
 {
-    if (mp->pool_config == NULL) {
+    if (mp->pool_config == NULL)
         return;
-    }
     rte_free(mp->pool_config);
     mp->pool_config = NULL;
 
@@ -604,9 +561,8 @@ static int hns5_bmu_free_bulk(struct rte_mempool *mp __rte_unused, void * const 
     handle vfhandle;
 
     vfhandle = hns5_mp_get_vf_handle(&g_mp_bmu_dev);
-    if (vfhandle == NULL) {
+    if (vfhandle == NULL)
         return E_BMU_GET_HANDLE_FAIL;
-    }
 
     // RTE_LOG(INFO, PMD, "[hns5_bmu] free_bulk called, n=%u, mp=%s\n", n, mp->name);
 
@@ -620,7 +576,7 @@ static int hns5_bmu_free_bulk(struct rte_mempool *mp __rte_unused, void * const 
             continue;
         }
         if (bmu_hdr->udata[0] != BMU_HDR_MAGIC_VALUE) {
-            RTE_LOG(ERR, PMD, "[hns5_bmu] bmu free failed, Invalid buf (header magic mismatch)\n");
+            RTE_LOG(ERR, PMD, "[hns5_bmu] bmu free failed, Invalid buf\n");
             continue;
         }
         bmu_hdr->udata[2]++;
@@ -629,14 +585,7 @@ static int hns5_bmu_free_bulk(struct rte_mempool *mp __rte_unused, void * const 
         hdr = (struct rte_mempool_objhdr *)RTE_PTR_SUB(obj_table[i], sizeof(struct rte_mempool_objhdr));
         ret = ndrv_bmu_vf_free(vfhandle, hdr->iova - MBUFF_FROM_PPE_OFFSET, udf);
         if (ret != 0) {
-            /* Pool destruction returns every object to the BMU, which can be
-             * tens of thousands of buffers; when the PPE pool is already
-             * closed these frees fail. Report only the first failure so a
-             * teardown does not flood the log. */
-            static rte_atomic32_t free_err_logged = RTE_ATOMIC32_INIT(0);
-
-            if (rte_atomic32_test_and_set(&free_err_logged) == 0)
-                RTE_LOG(ERR, PMD, "[hns5_bmu] ndrv_bmu_vf_free fail ret: %d (further free errors suppressed)\n", ret);
+            RTE_LOG(ERR, PMD, "[hns5_bmu] ndrv_bmu_vf_free fail ret: %d\n", ret);
             return E_BMU_VF_FREE_FAIL;
         }
     }
@@ -655,9 +604,8 @@ static int hns5_bmu_alloc_bulk(struct rte_mempool *mp, void **obj_table, unsigne
     handle vfhandle;
 
     vfhandle = hns5_mp_get_vf_handle(&g_mp_bmu_dev);
-    if (vfhandle == NULL) {
+    if (vfhandle == NULL)
         return E_BMU_GET_HANDLE_FAIL;
-    }
 
     for (i = 0; i < count; i++) {
         paddr = ndrv_bmu_vf_alloc(vfhandle, mp->pool_id, udf);
@@ -673,9 +621,8 @@ static int hns5_bmu_alloc_bulk(struct rte_mempool *mp, void **obj_table, unsigne
 #ifdef HNS5_BMU_POOL_HEAD_DFX_DEBUG
         bmu_buff_hdr_t *bmu_hdr;
         bmu_hdr = (bmu_buff_hdr_t *)RTE_PTR_SUB(obj_table[i], MBUFF_FROM_BMU_OFFSET);
-        if (bmu_hdr->udata[0] == BMU_HDR_MAGIC_VALUE_INIT) {
+        if (bmu_hdr->udata[0] == BMU_HDR_MAGIC_VALUE_INIT)
             bmu_hdr->udata[0] = BMU_HDR_MAGIC_VALUE;
-        }
         if (bmu_hdr->udata[0] != BMU_HDR_MAGIC_VALUE) {
             RTE_LOG(ERR, PMD, "[hns5_bmu] bmu alloc a error buf, pool id:%ld, magic:0x%x\n",
                 mp->pool_id, bmu_hdr->udata[0]);
@@ -707,9 +654,8 @@ static uint32_t hns5_bmu_get_count(const struct rte_mempool *mp)
     handle vfhandle;
 
     vfhandle = hns5_mp_get_vf_handle(&g_mp_bmu_dev);
-    if (vfhandle == NULL) {
+    if (vfhandle == NULL)
         return E_BMU_GET_HANDLE_FAIL;
-    }
 
     ret = ndrv_bmu_vf_get_vlp_buf_cnt(vfhandle, mp->pool_id, &free_buffer_num);
     if (ret != 0) {
@@ -748,9 +694,6 @@ static int bmu_buffer_add_soft_magic(const struct rte_mempool *mp, char *vaddr, 
 }
 #endif
 
-/* Pools whose physical pool has been initialized in this process. */
-static uint64_t pp_inited;
-
 static int hns5_mp_phy_pool_inject_block(struct rte_mempool *mp __rte_unused, uint32_t pool_id, void *vaddr, rte_iova_t iova, size_t len)
 {
     int ret;
@@ -774,9 +717,8 @@ static int hns5_mp_phy_pool_inject_block(struct rte_mempool *mp __rte_unused, ui
     }
 
     vfhandle = hns5_mp_get_vf_handle(&g_mp_bmu_dev);
-    if (vfhandle == NULL) {
+    if (vfhandle == NULL)
         return E_BMU_GET_HANDLE_FAIL;
-    }
 
     u_ret = ndrv_bmu_vf_get_pp_map_vpp(vfhandle, pool_id, &vfid, &vpp_id);
     if (u_ret != 0) {
@@ -784,45 +726,14 @@ static int hns5_mp_phy_pool_inject_block(struct rte_mempool *mp __rte_unused, ui
         return E_BMU_PHY_POOL_INIT_FAIL;
     }
 
-    RTE_LOG(INFO, PMD, "[hns5_bmu] inject phy pool, pool_id=%u, vpp_id=%u, len=%zu, blocks=%zu\n",
+    RTE_LOG(DEBUG, PMD, "[hns5_bmu] inject phy pool, pool_id=%u, vpp_id=%u, len=%zu, blocks=%zu\n",
         pool_id, vpp_id, len, len / blk_size);
-
-    /*
-     * The first chunk of a pool initializes its physical pool instead of
-     * appending to it. add_vpp_blk() alone only ever appends, so the blocks of
-     * every earlier run stay registered in the vpp: the PPE keeps handing those
-     * buffers out first (they sit on top of its free list) and every packet
-     * landing there is lost, because their memory was released when the
-     * previous process exited. hidrv_bmu_init_pp() associates the pool with
-     * this chunk's memory, i.e. the block list is replaced.
-     */
-    if ((pp_inited & (1ULL << pool_id)) == 0) {
-        struct hidrv_bmu_pp_cfg pp = {
-            .phys_addr = iova,
-            .addr = vaddr,
-            .size = (uint32_t)len,
-        };
-
-        ret = hidrv_bmu_init_pp(g_mp_bmu_dev.vf_devid, vpp_id, &pp);
-        if (ret == 0) {
-            pp_inited |= (1ULL << pool_id);
-            RTE_LOG(INFO, PMD, "[hns5_bmu] pool %u: initialized physical pool %u "
-                "with the first %zu bytes (stale blocks dropped)\n",
-                pool_id, vpp_id, len);
-            goto inject_done;
-        }
-        RTE_LOG(WARNING, PMD, "[hns5_bmu] pool %u: hidrv_bmu_init_pp(%u) failed %d, "
-            "falling back to add_vpp_blk (stale blocks may remain)\n",
-            pool_id, vpp_id, ret);
-    }
 
     u_ret = ndrv_bmu_vf_add_vpp_blk(vfhandle, vpp_id, iova, len);
     if (u_ret != 0) {
         RTE_LOG(ERR, PMD, "[hns5_bmu] ndrv_bmu_vf_add_vpp_blk fail, ret = 0x%x\n", u_ret);
         return E_BMU_PHY_POOL_INIT_FAIL;
     }
-
-inject_done:
 
 #ifdef HNS5_BMU_POOL_HEAD_DFX_DEBUG
     ret = bmu_buffer_add_soft_magic(mp, vaddr, len);
@@ -838,7 +749,7 @@ inject_done:
 static int hns5_logic_pool_init(struct rte_mempool *mp, uint32_t pool_id)
 {
     uint32_t buffer_size, buf_num_per_block;
-    struct hidrv_bmu_ppe_qos_thld qos_thld;
+    struct hidrv_bmu_ppe_qos_thld qos_thld = {0};
     uint32_t i;
     int ret;
     uint32_t qos_high_wl[BMU_QOS_NUM] = { 10 << 6, 8 << 6, 6 << 6, 4 << 6, 3 << 6, 2 << 6, 1 << 6, 0, 0 };
@@ -861,7 +772,7 @@ static int hns5_logic_pool_init(struct rte_mempool *mp, uint32_t pool_id)
     }
     buf_num_per_block = blk_size / buffer_size;
 
-    RTE_LOG(INFO, PMD, "[hns5_bmu] pool_id=%u, buffer_size=%u, blk_size=%u, buf_num_per_block=%u, mp->size=%u, max_block_num=%u\n",
+    RTE_LOG(DEBUG, PMD, "[hns5_bmu] pool_id=%u, buffer_size=%u, blk_size=%u, buf_num_per_block=%u, mp->size=%u, max_block_num=%u\n",
         pool_id, buffer_size, blk_size, buf_num_per_block, mp->size, mp->size / buf_num_per_block);
 
     vlp_cfg.buffer_size = buffer_size;
@@ -919,12 +830,10 @@ static int hns5_bmu_mbuf_populate(struct rte_mempool *mp, unsigned int max_objs,
     }
 
     // Round down memory size to multiple of 4M
-    RTE_LOG(INFO, PMD, "[hns5_bmu] except mem len:0x%zx\n", len);
     len = RTE_ALIGN_FLOOR(len, align);
-    RTE_LOG(INFO, PMD, "[hns5_bmu] inject mem len:0x%zx\n", len);
 
     if (iova % align != 0 || (uint64_t)vaddr % align != 0) {
-        RTE_LOG(ERR, PMD, "[hns5_bmu] mbuf_populate addr err, not %u aligned\n", (unsigned int)align);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] mbuf_populate addr err\n");
         return E_BMU_INJECT_ADDR_ERR;
     }
 
@@ -937,25 +846,15 @@ static int hns5_bmu_mbuf_populate(struct rte_mempool *mp, unsigned int max_objs,
     total_elt_sz = hns5_mp_get_buffer_total_size(mp);
 
     for (off = 0, i = 0; off + total_elt_sz <= len && i < max_objs; i++) {
-        /* mbuf position inside a BMU buffer is fixed by the hardware/PPE layout:
-         *   BMU_BD | PPE_BD | SEC_BD | SA_BD | objhdr | mbuf
-         * so it must always be BMU base + MBUFF_FROM_BMU_OFFSET (PPE + 320),
-         * NOT BUM_HARD_HEAD_LEN + mp->header_size. mp->header_size is cache-line
-         * aligned by the mempool framework (128B on this aarch64 build), which
-         * would shift the mbuf and break the PPE<->mbuf offset contract used by
-         * hns5_pktmbuf_ppe2mbuf()/hns5_mbuf.h. The extra header_size - MEMPOOL_HEAD
-         * bytes are simply left as tail padding inside each buffer. */
-        mbuf = (char *)vaddr + off + MBUFF_FROM_BMU_OFFSET;
-        obj_cb(mp, obj_cb_arg, mbuf,
-               (iova == RTE_BAD_IOVA) ? RTE_BAD_IOVA : (iova + off + MBUFF_FROM_BMU_OFFSET)); // mempool_add_elem
-        off += BUM_HARD_HEAD_LEN + mp->header_size;
+        off += (BUM_HARD_HEAD_LEN + mp->header_size);
+        mbuf = (char *)vaddr + off;
+        obj_cb(mp, obj_cb_arg, mbuf, (iova == RTE_BAD_IOVA) ? RTE_BAD_IOVA : (iova + off)); // mempool_add_elem
         off += mp->elt_size + mp->trailer_size + hns5_mp_get_buffer_pad_size(mp);
         // If a block is not a multiple of the BMU buffer size, skip the extra space
         if (align != 0) {
             off_to_align = (align - (off % align));
-            if (off_to_align < total_elt_sz) {
+            if (off_to_align < total_elt_sz)
                 off += off_to_align;
-            }
         }
     }
 
@@ -1006,66 +905,7 @@ struct rte_mempool_ops hns5_bmu_mpool_ops = {
     .populate = hns5_bmu_mbuf_populate,
 };
 
-RTE_MEMPOOL_REGISTER_OPS(hns5_bmu_mpool_ops);
-
-int __rte_internal hns5_bmu_get_first_blk(uint64_t *phys, uint64_t *virt,
-                                          uint64_t *size)
-{
-    struct hns5_bmu_addr_trans_info *p = g_hns5_bmu_addr_trans_tbl;
-
-    if (p == NULL || p->num == 0) {
-        return -ENOENT;
-    }
-    if (phys != NULL) {
-        *phys = p->tbl[0].phys;
-    }
-    if (virt != NULL) {
-        *virt = p->tbl[0].virt;
-    }
-    if (size != NULL) {
-        *size = p->tbl[0].size;
-    }
-    return 0;
-}
-
-void __rte_internal hns5_bmu_dump_addr_trans(const char *tag)
-{
-    struct hns5_bmu_addr_trans_info *p = g_hns5_bmu_addr_trans_tbl;
-    uint32_t i;
-
-    if (p == NULL) {
-        RTE_LOG(INFO, PMD, "[hns5_bmu] addr trans table not initialized yet (%s)\n", tag);
-        return;
-    }
-
-    RTE_LOG(INFO, PMD, "[hns5_bmu] addr trans table (%s): num=%u blocks=%u\n",
-        tag, p->num, p->current_blk_num);
-    for (i = 0; i < p->num; i++) {
-        RTE_LOG(INFO, PMD, "  [%u] size=%llu pool=%u\n", i,
-            (unsigned long long)p->tbl[i].size, p->tbl[i].pool_id);
-    }
-}
-
-void __rte_internal hns5_bmu_hw_reset(void)
-{
-    struct hns5_mp_bmu_dev *dev = &g_mp_bmu_dev;
-    handle vfhandle = hns5_mp_get_vf_handle(dev);
-    int pf_devid;
-
-    if (vfhandle == NULL) {
-        return;
-    }
-
-    pf_devid = hidrv_bmu_get_pf_devid(dev->id.die_id, dev->id.pf_id);
-    if (pf_devid >= 0) {
-        (void)hns5_bmu_pf_init(dev);
-    }
-    (void)ndrv_bmu_vf_reset(vfhandle);
-    if (dev->vf_devid >= 0) {
-        (void)hns5_bmu_vf_init(dev->vf_devid);
-    }
-    RTE_LOG(NOTICE, PMD, "[hns5_bmu] BMU hardware re-initialized on teardown\n");
-}
+MEMPOOL_REGISTER_OPS(hns5_bmu_mpool_ops);
 
 void __rte_internal hns5_mp_clean_addr_trans_tbl(void)
 {
@@ -1074,14 +914,12 @@ void __rte_internal hns5_mp_clean_addr_trans_tbl(void)
     uint32_t i;
     int ret;
 
-    if (g_hns5_bmu_addr_trans_tbl == NULL) {
+    if (g_hns5_bmu_addr_trans_tbl == NULL)
         return;
-    }
 
     vfhandle = hns5_mp_get_vf_handle(&g_mp_bmu_dev);
-    if (vfhandle == NULL) {
+    if (vfhandle == NULL)
         return;
-    }
 
     rte_rwlock_write_lock(&g_hns5_bmu_addr_trans_tbl->lock);
     for (i = 0; i < g_hns5_bmu_addr_trans_tbl->num; i++) {

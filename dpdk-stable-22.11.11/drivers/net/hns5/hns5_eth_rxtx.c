@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -49,6 +53,7 @@
 #include "hns5_log.h"
 #include "hns5_mempool.h"
 #include "hns5_version.h"
+#include "hns5_proc.h"
 
 #if defined(RTE_ARCH_ARM) && defined(RTE_ARCH_64)
 #define dcbz(p) { asm volatile("dc zva, %0" : : "r" (p) : "memory"); }
@@ -60,13 +65,11 @@
 #define HNS5_ETH_CLEAR_PPE_BD(bd)      dcbz_64((void *)(bd))
 #define HNS5_POE_INVALID_SOURCE_PORT   (0x7f)
 
-#define HNS5_TX_CKSUM_OFFLOAD_MASK (RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IPV6 | RTE_MBUF_F_TX_L4_MASK)
+#define HNS5_TX_CKSUM_OFFLOAD_MASK (PKT_TX_IPV4 | PKT_TX_IPV6 | PKT_TX_L4_MASK)
 #define HNS5_L2_LEN_UNIT 2
 #define HNS5_L3_LEN_UNIT 4
 #define HNS5_L4_LEN_UNIT 4
 #define HNS5_TM_PKT_LEN_PAD 24
-
-
 
 static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd)
 {
@@ -82,13 +85,11 @@ static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd
                 nextaddr = txd->head.next_addr_h;
                 nextaddr = (nextaddr << 32) | txd->head.next_addr_l;
 
-                for (i = 0; i < sizeof(ppe_tx_desc_t); i += 4, p++) {
+                for (i = 0; i < sizeof(ppe_tx_desc_t); i += 4, p++)
                     *p = rte_bswap32(*p);
-                }
 
-                if (nextaddr == 0) {
+                if (nextaddr == 0)
                     return;
-                }
                 txd = hns5_bmu_phys2virt(nextaddr);
             } while (nextaddr);
             break;
@@ -99,13 +100,11 @@ static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd
                 nextaddr = txd->head.next_addr_h;
                 nextaddr = (nextaddr << 32) | txd->head.next_addr_l;
 
-                for (i = 0; i < sizeof(ppe_tx_desc_t); i += 8, p++) {
+                for (i = 0; i < sizeof(ppe_tx_desc_t); i += 8, p++)
                     *p = rte_bswap64(*p);
-                }
 
-                if (nextaddr == 0) {
+                if (nextaddr == 0)
                     return;
-                }
                 txd = hns5_bmu_phys2virt(nextaddr);
             } while (nextaddr);
             break;
@@ -116,16 +115,16 @@ static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd
 
 static __rte_always_inline int hns5_txd_L3_enable_checksum(void *txd_head, struct rte_mbuf *pkt) {
     ppe_tx_desc_t* ppe_txd_head = (ppe_tx_desc_t*)txd_head;
-    if (pkt->ol_flags & RTE_MBUF_F_TX_IPV4) {
+    if (pkt->ol_flags & PKT_TX_IPV4) {
         ppe_txd_head->head.l3_len = pkt->l3_len / HNS5_L3_LEN_UNIT;
-        if (unlikely(pkt->ol_flags & RTE_MBUF_F_TX_IP_CKSUM)) {
+        if (unlikely(pkt->ol_flags & PKT_TX_IP_CKSUM)) {
             ppe_txd_head->head.l3t = HNS5_L3T_IPV4;
             ppe_txd_head->head.l3_cs = 1;
         } else {
             ppe_txd_head->head.l3t = 0x3;
             ppe_txd_head->head.l3_cs = 0;
         }
-    } else if (pkt->ol_flags & RTE_MBUF_F_TX_IPV6) {
+    } else if (pkt->ol_flags & PKT_TX_IPV6) {
         ppe_txd_head->head.l3_len = pkt->l3_len / HNS5_L3_LEN_UNIT;
         ppe_txd_head->head.l3t = HNS5_L3T_IPV6;
         ppe_txd_head->head.l3_cs = 0;
@@ -137,14 +136,14 @@ static __rte_always_inline int hns5_txd_L4_enable_checksum(void *txd_head, struc
     ppe_tx_desc_t* ppe_txd_head = (ppe_tx_desc_t*)txd_head;
     uint8_t l4t;
 
-    switch (pkt->ol_flags & RTE_MBUF_F_TX_L4_MASK) {
-        case RTE_MBUF_F_TX_TCP_CKSUM:
+    switch (pkt->ol_flags & PKT_TX_L4_MASK) {
+        case PKT_TX_TCP_CKSUM:
             l4t = HNS5_L4T_TCP;
             break;
-        case RTE_MBUF_F_TX_UDP_CKSUM:
+        case PKT_TX_UDP_CKSUM:
             l4t = HNS5_L4T_UDP;
             break;
-        case RTE_MBUF_F_TX_SCTP_CKSUM:
+        case PKT_TX_SCTP_CKSUM:
             l4t = HNS5_L4T_SCTP;
             break;
         default:
@@ -174,8 +173,7 @@ static int __rte_hot hns5_mbuf_to_ppe_txd(struct rte_mbuf *pkt, void **ppe_txd, 
     segs_num = pkt->nb_segs;
 
     if (unlikely((ppe_txd_phys_addr & 0x3f) != 0)) {
-        RTE_LOG(ERR, PMD, "[hns5] mbuf_to_ppe_txd: ppe_txd_phys_addr unaligned, low=0x%02lx\n",
-        (unsigned long)(ppe_txd_phys_addr & 0x3f));
+        RTE_LOG(ERR, PMD, "[hns5] mbuf_to_ppe_txd: ppe_txd_phys_addr unaligned, addr=0x%lx\n", ppe_txd_phys_addr);
         return -EFAULT;
     }
     if (unlikely(offset > 0xffff)) {
@@ -219,8 +217,7 @@ static int __rte_hot hns5_mbuf_to_ppe_txd(struct rte_mbuf *pkt, void **ppe_txd, 
             offset = rte_pktmbuf_m2ppe_data_offset(pkt);
 
             if (unlikely((ppe_txd_phys_addr & 0x3f) != 0)) {
-                RTE_LOG(ERR, PMD, "[hns5] mbuf_to_ppe_txd: seg %d ppe_txd_phys_addr unaligned, low=0x%02lx\n", i,
-            (unsigned long)(ppe_txd_phys_addr & 0x3f));
+                RTE_LOG(ERR, PMD, "[hns5] mbuf_to_ppe_txd: seg %d ppe_txd_phys_addr unaligned, addr=0x%lx\n", i, ppe_txd_phys_addr);
                 return -EFAULT;
             }
             if (unlikely(offset > 0xffff)) {
@@ -239,20 +236,9 @@ static int __rte_hot hns5_mbuf_to_ppe_txd(struct rte_mbuf *pkt, void **ppe_txd, 
             txd_prev = txd;
         }
     } else if (pkt->pkt_len != pkt->data_len) {
-        /*
-         * Single-segment mbuf whose data_len does not match pkt_len.
-         * pkt_len > data_len is a genuine malformed mbuf (the frame would
-         * reach past the segment), but pkt_len < data_len happens with apps
-         * that only trim pkt_len (e.g. l2fwd-crypto after appending/replacing
-         * the digest): the data to send is still pkt_len bytes, so clamp the
-         * segment instead of dropping the packet.
-         */
-        if (unlikely(pkt->pkt_len > pkt->data_len)) {
-            RTE_LOG(ERR, PMD, "[hns5] mbuf_to_ppe_txd: seg_num=1 but pkt_len > data_len, pkt_len=%u, data_len=%u\n",
-                pkt->pkt_len, pkt->data_len);
-            return -EBADF;
-        }
-        pkt->data_len = (uint16_t)pkt->pkt_len;
+        RTE_LOG(ERR, PMD, "[hns5] mbuf_to_ppe_txd: seg_num=1 but pkt_len != data_len, pkt_len=%u, data_len=%u\n",
+            pkt->pkt_len, pkt->data_len);
+        return -EBADF;
     }
 
     *ppe_txd = ppe_txd_head;
@@ -284,46 +270,34 @@ void hns5_eth_set_default_tx_msg(struct hns5_eth_tx_queue *txq)
 
 bool hns5_get_tm_init_status(void)
 {
-    int pf_devid, vf_devid, ret;
+    int ret;
     uint32_t tm_status, vf_enable;
 
-    /*
-     * The hidrv TM APIs take device ids, not pf/vf indices: hidrv_tm_get_pf_devid()
-     * and hidrv_tm_get_vf_devid() must be resolved first (hns5_tm_platform_dev_probe()
-     * does exactly that). Passing the indices worked by luck while they happened to
-     * be 0, and broke as soon as a second port was probed.
-     *
-     * "Not configured yet" is a normal answer while the second port probes, and the
-     * caller reacts to it by running hns5_tm_platform_dev_probe(); report it at debug
-     * level instead of logging an error that looks like a failure.
-     */
-    pf_devid = hidrv_tm_get_pf_devid(TM_DEV_ID, TM_PF_ID);
-    if (pf_devid < 0) {
-        hns5_rxtx(DEBUG, "tm pf devid unavailable, ret:%d\n", pf_devid);
-        return false;
-    }
-    ret = hidrv_tm_pf_get_cfg_ok_status((uint32_t)pf_devid, &tm_status);
+    ret = hidrv_tm_get_pf_devid(TM_DEV_ID, TM_PF_ID);
     if (ret != 0) {
-        hns5_rxtx(DEBUG, "tm pf cfg not ready, ret:%d\n", ret);
+        hns5_rxtx(ERR, "failed to hidrv_tm_get_pf_devid, ret:%d\n", ret);
         return false;
     }
-    if (tm_status != TM_CFG_FINISH) {
+    ret = hidrv_tm_pf_get_cfg_ok_status(TM_PF_ID, &tm_status);
+    if (ret != 0) {
+        hns5_rxtx(ERR, "failed to hidrv_tm_pf_get_cfg_ok_status, ret:%d\n", ret);
         return false;
     }
+    if (tm_status != TM_CFG_FINISH)
+        return false;
 
-    vf_devid = hidrv_tm_get_vf_devid(TM_DEV_ID, TM_PF_ID, TM_VF_ID);
-    if (vf_devid < 0) {
-        hns5_rxtx(DEBUG, "tm vf devid unavailable, ret:%d\n", vf_devid);
+    ret = hidrv_tm_get_vf_devid(TM_DEV_ID, TM_PF_ID, TM_VF_ID);
+    if (ret < 0) {
+        hns5_rxtx(ERR, "failed to hidrv_tm_get_vf_devid, ret:%d\n", ret);
         return false;
     }
-    ret = hidrv_tm_vf_get_vf_fun_enable((uint32_t)vf_devid, &vf_enable);
+    ret = hidrv_tm_vf_get_vf_fun_enable(TM_DEV_ID , &vf_enable);
     if (ret != 0) {
-        hns5_rxtx(DEBUG, "tm vf enable unreadable, ret:%d\n", ret);
+        hns5_rxtx(ERR, "failed to hidrv_tm_vf_get_vf_fun_enable, ret:%d\n", ret);
         return false;
     }
-    if (vf_enable != TM_CFG_FINISH) {
+    if (vf_enable != TM_CFG_FINISH)
         return false;
-    }
 
     return true;
 }
@@ -337,21 +311,21 @@ static uint16_t __rte_hot hns5_eth_forward_to_tm(struct hns5_eth_tx_queue *txq, 
     union ndrv_poe_cpu_add_msg *msg = NULL;
     uint32_t num;
     uint32_t lcore_id = hns5_get_lcore_id();
+    /* local only: txq is shared memory in multi-process mode, avoid cross-process writes */
+    uint32_t vcpu = lcore_id * 2 + 1;
+    struct hns5_eth_txq_stats *stats = &txq->stats;
     static rte_atomic32_t tm_inited = RTE_ATOMIC32_INIT(0);
     // TM init may not be done here; sending before TM init is hard to debug, so check before TX
 
     if (unlikely(rte_atomic32_read(&tm_inited) == 0)) {
-        if (hns5_get_tm_init_status() != true) {
+        if (hns5_get_tm_init_status() != true)
             return 0;
-        }
         rte_atomic32_set(&tm_inited, 1);
         hns5_rxtx(INFO, "tm is inited, allow to send pkt\n");
     }
-
     txq->vcpu = lcore_id * 2 + 1;
-    if (unlikely(burst_cnt > HNS5_ETH_TX_BURST_CNT)) {
+    if (unlikely(burst_cnt > HNS5_ETH_TX_BURST_CNT))
         burst_cnt = HNS5_ETH_TX_BURST_CNT;
-    }
     msg = txq->msgs;
     for (num = 0; num < burst_cnt; num++) {
         ppe_tx_desc_t *ppe_txd = NULL;
@@ -364,8 +338,8 @@ static uint16_t __rte_hot hns5_eth_forward_to_tm(struct hns5_eth_tx_queue *txq, 
         msg[num].forward_tm.rel = (mbuf->nb_segs > 1) ? 1 : 0;
         ret = hns5_mbuf_to_ppe_txd(mbuf, (void **)&ppe_txd, &phys_addr);
         if (unlikely(ret != 0)) {
-            txq->stats.oerrors_txd++;
-            hns5_rxtx(ERR, "failed to hns5_mbuf_to_ppe_txd, ret=%d\n", ret);
+            stats->oerrors_txd++;
+            hns5_rxtx(ERR, "failed to hns5_mbuf_to_ppe_txd, paddr:0x%lx ret=%d\n", phys_addr, ret);
             break;
         }
 
@@ -389,18 +363,18 @@ static uint16_t __rte_hot hns5_eth_forward_to_tm(struct hns5_eth_tx_queue *txq, 
         msg[num].forward_tm.addr_31_0 = (uint32_t)phys_addr;
         msg[num].forward_tm.addr_47_32 = (uint32_t)(phys_addr >> 32); /* 32: upper 32 address bits */
 
-        ret = (int)ndrv_poe_vf_add_msg(txq->poe_vfhandle, txq->vcpu, &msg[num]);
+        /* process-local handle: shared txq->poe_vfhandle holds the primary VA */
+        ret = (int)ndrv_poe_vf_add_msg(hns5_proc.poe_vfhandle, vcpu, &msg[num]);
         if (unlikely(ret != 0)) {
-            txq->stats.oerrors_msg++;
+            stats->oerrors_msg++;
             hns5_rxtx(ERR, "failed to ndrv_poe_vf_add_msg failed, ret:%d\n", ret);
             break;
         }
     }
 
     txq->stats.opackets += num;
-    for (uint32_t i = 0; i < num; i++) {
+    for (uint32_t i = 0; i < num; i++)
         txq->stats.obytes += pkt[i]->pkt_len;
-    }
     return (uint16_t)num;
 }
 
@@ -409,16 +383,8 @@ uint16_t __rte_hot hns5_eth_tx_burst(void *txq, struct rte_mbuf **tx_pkts, uint1
     uint16_t tx_num = 0;
     struct hns5_eth_tx_queue *hns5_txq = (struct hns5_eth_tx_queue *)txq;
 
-    {
-        static uint32_t dumped;
-
-        if (dumped < 2 && nb_pkts > 0) {
-            dumped++;
-            hns5_rxtx(DEBUG, "tx[%u]: pkt_len=%u data_len=%u nb_segs=%u\n",
-                dumped, tx_pkts[0]->pkt_len, tx_pkts[0]->data_len,
-                tx_pkts[0]->nb_segs);
-        }
-    }
+    if (unlikely(hns5_txq->stopped))
+        return 0;
 
     tx_num = hns5_eth_forward_to_tm(hns5_txq, tx_pkts, nb_pkts);
 
@@ -433,17 +399,15 @@ static __rte_always_inline void hns5_ppe_rxd_prev_process(ppe_rx_desc_t *ppe_rxd
         case HIDRV_PPE_32BE:
             {
                 uint32_t *p = (uint32_t *)rxd;
-                for (uint32_t i = 0; i < sizeof(ppe_rx_desc_t); i += 4, p++) {
+                for (uint32_t i = 0; i < sizeof(ppe_rx_desc_t); i += 4, p++)
                     *p = rte_bswap32(*p);
-                }
             }
             break;
         case HIDRV_PPE_64BE:
             {
                 uint64_t *p = (uint64_t *)rxd;
-                for (uint32_t i = 0; i < sizeof(ppe_rx_desc_t); i += 8, p++) {
+                for (uint32_t i = 0; i < sizeof(ppe_rx_desc_t); i += 8, p++)
                     *p = rte_bswap64(*p);
-                }
             }
             break;
         default:
@@ -454,7 +418,7 @@ static __rte_always_inline void hns5_ppe_rxd_prev_process(ppe_rx_desc_t *ppe_rxd
 static __rte_always_inline int hns5_order_dequeue(handle poe_vfhandle, uint32_t vcpu, union ndrv_poe_msg *pkt_msg)
 {
     int ret;
-    union ndrv_poe_cpu_add_msg msg;
+    union ndrv_poe_cpu_add_msg msg = {0};
 
     msg.msg_len = NDRV_POE_MSG_SIZE_128BIT;
     msg.t_len = (NDRV_POE_SWITCH_NULL >> 4) & 0xf; /* 4: shift right by 4 bits */
@@ -482,7 +446,7 @@ construct_mbuf_with_poe_msg_chain(struct rte_mbuf *ppmbuf, uint64_t next_phys_ad
         ppe_rx_desc_t *rxd = (ppe_rx_desc_t *)hns5_bmu_phys2virt(next_phys_addr);
 
         if (unlikely(rxd == NULL)) {
-            hns5_rxtx(ERR, "failed to hns5_bmu_phys2virt for a chained segment\n");
+            hns5_rxtx(ERR, "failed to hns5_bmu_phys2virt, next_phys_addr:0x%lx\n", next_phys_addr);
             /* Free chained segments (head freed by caller) to avoid dangling pointers/leaks */
             struct rte_mbuf *seg = ppmbuf->next;
 
@@ -509,9 +473,8 @@ construct_mbuf_with_poe_msg_chain(struct rte_mbuf *ppmbuf, uint64_t next_phys_ad
         mbuf->data_len = rxd->frag.data_len;
         fistmbuf->nb_segs++;
 
-        if (likely((rxd->head.next_addr_l | rxd->head.next_addr_h) == 0)) {
+        if (likely((rxd->head.next_addr_l | rxd->head.next_addr_h) == 0))
             return 0;
-        }
 
         next_phys_addr = ((((uint64_t)rxd->head.next_addr_h) << 32) | rxd->head.next_addr_l);
         tail = mbuf;
@@ -533,9 +496,8 @@ static __rte_hot void release_chain_rxd_buf(ppe_rx_desc_t *rxd)
             next_rxd = (ppe_rx_desc_t *)hns5_bmu_phys2virt(phys_addr);
             mbuf = hns5_pktmbuf_ppe2mbuf(rxd);
             rte_mempool_put(mbuf->pool, mbuf);
-            if (next_rxd != NULL) {
+            if (next_rxd != NULL)
                 hns5_ppe_rxd_prev_process(next_rxd);
-            }
         } while (next_rxd != NULL);
     } else {
         mbuf = hns5_pktmbuf_ppe2mbuf(rxd);
@@ -545,9 +507,9 @@ static __rte_hot void release_chain_rxd_buf(ppe_rx_desc_t *rxd)
 
 static void hns5_eth_ppe_rxd_dump(ppe_rx_desc_t *rxd, struct rte_mbuf *mbuf)
 {
-    hns5_rxtx(ERR, "rxd: data_offset:%u data_len:%u pkt_len:%u\n",
-        rxd->head.data_offset, rxd->head.data_len, rxd->head.pkt_len);
-    hns5_rxtx(ERR, "mbuf: buf_len:%u\n", mbuf->buf_len);
+    hns5_rxtx(ERR, "rxd: paddr:0x%llx data_offset:%u data_len:%u pkt_len:%u\n",
+        (unsigned long long)hns5_bmu_virt2phys(rxd), rxd->head.data_offset, rxd->head.data_len, rxd->head.pkt_len);
+    hns5_rxtx(ERR, "mbuf: buf_iova:0x%llx, buf_len:%u\n", (unsigned long long)mbuf->buf_iova, mbuf->buf_len);
     hns5_rxtx(ERR, "\n");
 }
 
@@ -601,12 +563,8 @@ construct_mbuf_with_poe_msg(const union ndrv_poe_msg *get_msg, ppe_rx_desc_t *rx
     data_len = rxd->head.data_len;
     pkt_len = rxd->head.pkt_len;
 
-    /* L2/FCS level errors make the frame itself unusable, so those are still
-     * dropped. L3/L4 checksum errors are NOT fatal: when the payload is
-     * encrypted (e.g. the crypto forwarding case) the UDP/TCP header inside
-     * the frame is ciphertext, so the hardware checksum can never match.
-     * Deliver such packets and report the result through ol_flags, the way
-     * other PMDs do, instead of silently dropping encrypted traffic. */
+    // L2/FCS errors drop the frame; L3/L4 checksum errors are not fatal
+    // (encrypted payloads can never match), so deliver them with ol_flags set.
     error_sign = (rxd->head.status & 0x18) | (rxd->head.l2e);
     if (unlikely(error_sign)) {
         hns5_rxtx(ERR, "failed to check rxd, status:%d l2e:%d l3e:%d l4e:%d\n",
@@ -632,36 +590,21 @@ construct_mbuf_with_poe_msg(const union ndrv_poe_msg *get_msg, ppe_rx_desc_t *rx
         return -EINVAL;
     }
 
-    /* One-shot dump of the first received descriptors: pkt_len vs data_len
-     * tells whether PPE split the frame into several BDs (a chain), which
-     * applications that only look at the first segment (l2fwd-crypto computes
-     * its crypto length from rte_pktmbuf_data_len()) then mis-handle. */
-    {
-        static uint32_t dumped;
-
-        if (dumped < 4) {
-            dumped++;
-            hns5_rxtx(DEBUG, "rxd[%u]: pkt_len=%u data_len=%u data_offset=%u\n",
-                dumped, pkt_len, data_len, data_offset);
-        }
-    }
-
     rte_pktmbuf_reset(mbuf);
     mbuf->data_off = rte_pktmbuf_ppe2m_data_offset(mbuf, data_offset);
     mbuf->port = get_msg->packet_msg.sourceport;
     mbuf->data_len = data_len;
     mbuf->pkt_len = pkt_len;
     mbuf->hash.rss = get_msg->packet_msg.vqi;
-    mbuf->ol_flags = (rxd->head.l3e ? RTE_MBUF_F_RX_IP_CKSUM_BAD :
-                      RTE_MBUF_F_RX_IP_CKSUM_GOOD) |
-                     (rxd->head.l4e ? RTE_MBUF_F_RX_L4_CKSUM_BAD :
-                      RTE_MBUF_F_RX_L4_CKSUM_GOOD);
+    mbuf->ol_flags = (rxd->head.l3e ? PKT_RX_IP_CKSUM_BAD :
+                      PKT_RX_IP_CKSUM_GOOD) |
+                     (rxd->head.l4e ? PKT_RX_L4_CKSUM_BAD :
+                      PKT_RX_L4_CKSUM_GOOD);
     mbuf->packet_type = hns5_l3_l4_to_ptype(rxd->head.l3_id, rxd->head.l4_id);
     *ppmbuf = mbuf;
 
-    if (likely(next_paddr == 0)) {
+    if (likely(next_paddr == 0))
         return 0;
-    }
 
     ret = construct_mbuf_with_poe_msg_chain(*ppmbuf, next_paddr, *ppmbuf);
     if (unlikely(ret != 0)) {
@@ -672,67 +615,19 @@ construct_mbuf_with_poe_msg(const union ndrv_poe_msg *get_msg, ppe_rx_desc_t *rx
     return 0;
 }
 
-static __rte_always_inline ppe_rx_desc_t *hns5_poe_msg_to_ppe_rx_desc(struct hns5_eth_rx_queue *rxq,
+static __rte_always_inline ppe_rx_desc_t *hns5_poe_msg_to_ppe_rx_desc(
+    struct hns5_eth_rx_queue *rxq __rte_unused,
     union ndrv_poe_msg *msg, uint32_t vcpu)
 {
-    struct hns5_eth_priv *priv = rxq->priv;
     uint64_t paddr = 0;
     ppe_rx_desc_t *ppe_rxd = NULL;
 
     paddr = (((uint64_t)msg->packet_msg.addr_47_32) << 32) + msg->packet_msg.addr_31_0;
     ppe_rxd = (ppe_rx_desc_t *)hns5_bmu_phys2virt(paddr);
     if(unlikely(ppe_rxd == NULL)) {
-        /*
-         * The address is not covered by any block injected into this process,
-         * so the buffer belongs to a pool that no longer exists and cannot be
-         * returned to the BMU: the packet is really lost, so it is counted in
-         * ierrors (the peer sees the same shortfall) and reported once per
-         * queue, since the whole burst of them hits at the start of traffic.
-         */
-        if (rxq->stats.ierrors_msg++ == 0) {
-            hns5_rxtx(WARNING, "dropped unmapped ppe rxd: the PPE still "
-                "holds buffers of the previous run and this run's pools got "
-                "different physical pages; the BMU re-initialization at start "
-                "should have discarded them -- check the [hns5_bmu] logs for "
-                "that failure (further drops are only counted)\n");
-            hns5_bmu_dump_addr_trans("rx unmapped");
-        }
-        if (priv != NULL) {
-            uint64_t seen = priv->xstats.diag_stats.unmapped_msgs;
-
-            if (seen == 0) {
-                const uint32_t *raw = (const uint32_t *)msg;
-
-                priv->xstats.diag_stats.unmapped_first_addr = paddr;
-                /* Record the raw message words: word0 carries t_tagvalue,
-                 * sourceport and vqi, which tell whether this was a packet
-                 * message at all. */
-                priv->xstats.diag_stats.unmapped_w0 = raw[0];
-                priv->xstats.diag_stats.unmapped_w1 = raw[1];
-                priv->xstats.diag_stats.unmapped_w2 = raw[2];
-                priv->xstats.diag_stats.unmapped_w3 = raw[3];
-            }
-            /* first four distinct addresses (they repeat, that is the point) */
-            if (paddr != priv->xstats.diag_stats.unmapped_addr0 &&
-                paddr != priv->xstats.diag_stats.unmapped_addr1 &&
-                paddr != priv->xstats.diag_stats.unmapped_addr2 &&
-                paddr != priv->xstats.diag_stats.unmapped_addr3) {
-                if (priv->xstats.diag_stats.unmapped_addr0 == 0) {
-                    priv->xstats.diag_stats.unmapped_addr0 = paddr;
-                } else if (priv->xstats.diag_stats.unmapped_addr1 == 0) {
-                    priv->xstats.diag_stats.unmapped_addr1 = paddr;
-                } else if (priv->xstats.diag_stats.unmapped_addr2 == 0) {
-                    priv->xstats.diag_stats.unmapped_addr2 = paddr;
-                } else if (priv->xstats.diag_stats.unmapped_addr3 == 0) {
-                    priv->xstats.diag_stats.unmapped_addr3 = paddr;
-                }
-            }
-            priv->xstats.diag_stats.unmapped_msgs = seen + 1;
-            priv->xstats.diag_stats.unmapped_last_addr = paddr;
-        }
-        if (unlikely(msg->packet_msg.order_bindval)) {
-            (void)hns5_order_dequeue(rxq->poe_vfhandle, vcpu, msg);
-        }
+        hns5_rxtx(ERR, "get addr : 0x%llx ppe rxd fail\n", (long long)paddr);
+        if (unlikely(msg->packet_msg.order_bindval))
+            (void)hns5_order_dequeue(hns5_proc.poe_vfhandle, vcpu, msg);
         return NULL;
     }
     hns5_ppe_rxd_prev_process(ppe_rxd);
@@ -750,30 +645,28 @@ static uint32_t __rte_hot hns5_eth_rx_burst_group_queue(struct hns5_eth_rx_queue
     ppe_rx_desc_t *ppe_rxd = NULL;
     uint32_t lcore_id = hns5_get_lcore_id();
     uint32_t vcpu = lcore_id * 2 + 1;
+    struct hns5_eth_rxq_stats *stats = &rxq->stats;
 
     for (i = 0; i < nb_pkts; i++) {
+        /* process-local handle: shared rxq->poe_vfhandle holds the primary VA */
         if (by_queue) {
-            ret = ndrv_poe_vf_get_que_msg(rxq->poe_vfhandle, vcpu, rxq->group, rxq->queue, &msg);
+            ret = ndrv_poe_vf_get_que_msg(hns5_proc.poe_vfhandle, vcpu, rxq->group, rxq->queue, &msg);
         } else {
-            ret = ndrv_poe_vf_get_grp_msg(rxq->poe_vfhandle, vcpu, rxq->group, &msg);
+            ret = ndrv_poe_vf_get_grp_msg(hns5_proc.poe_vfhandle, vcpu, rxq->group, &msg);
         }
-        if (unlikely(ret != 0)) {
+        if (unlikely(ret != 0))
             break;
-        }
-        if (rxq->priv != NULL) {
-            rxq->priv->xstats.diag_stats.poe_msgs_read++;
-        }
         ppe_rxd = hns5_poe_msg_to_ppe_rx_desc(rxq, &msg, vcpu);
         if (unlikely(ppe_rxd == NULL)) {
+            stats->ierrors_msg++;
             continue;
         }
 
         ret = construct_mbuf_with_poe_msg(&msg, ppe_rxd, &mbuf, 0);
         if (unlikely(ret != 0)) {
-            rxq->stats.ierrors_rxd++;
-            if (unlikely(msg.packet_msg.order_bindval)) {
-                (void)hns5_order_dequeue(rxq->poe_vfhandle, vcpu, &msg);
-            }
+            stats->ierrors_rxd++;
+            if (unlikely(msg.packet_msg.order_bindval))
+                (void)hns5_order_dequeue(hns5_proc.poe_vfhandle, vcpu, &msg);
         }
         if (likely(ret == 0)) {
             rx_pkts[ret_num] = mbuf;
@@ -807,6 +700,7 @@ hns5_eth_rx_pkt_burst_t hns5_eth_rx_burst_ops[HNS5_ETH_RXQ_TYPE_INVALID] = {
 uint16_t __rte_hot hns5_eth_rx_burst(void *q, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 {
     struct hns5_eth_rx_queue *rxq = (struct hns5_eth_rx_queue *)q;
+    struct hns5_eth_rxq_stats *stats = NULL;
     uint16_t rx_num = 0;
 
     if (unlikely(rxq == NULL || rxq->type >= HNS5_ETH_RXQ_TYPE_INVALID ||
@@ -815,45 +709,9 @@ uint16_t __rte_hot hns5_eth_rx_burst(void *q, struct rte_mbuf **rx_pkts, uint16_
     }
 
     rx_num = hns5_eth_rx_burst_ops[rxq->type](rxq, rx_pkts, nb_pkts);
-    rxq->stats.ipackets += rx_num;
-    for (uint16_t i = 0; i < rx_num; i++) {
-        rxq->stats.ibytes += rx_pkts[i]->pkt_len;
-        if (unlikely(rx_pkts[i]->ol_flags &
-                     (RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD))) {
-            rxq->stats.ierrors_cksum++;
-        }
-    }
-
-    /* One-shot dump of what the application actually receives. Some apps size
-     * their work from the first segment only (l2fwd-crypto computes its crypto
-     * length as rte_pktmbuf_data_len() - 14), so both lengths and the segment
-     * count matter here. */
-    {
-        static uint32_t dumped;
-
-        if (dumped < 3 && rx_num > 0) {
-            struct rte_mbuf *m = rx_pkts[0];
-
-            dumped++;
-            const uint8_t *p = rte_pktmbuf_mtod(m, const uint8_t *);
-            uint16_t eth_type = (m->data_len >= 14) ?
-                (uint16_t)(((uint16_t)p[12] << 8) | p[13]) : 0;
-
-            /*
-             * What this process actually received, header fields only. A sender
-             * rewriting the IPv4 total_length or the UDP length/checksum makes
-             * the ciphertext no longer match the digest, which downstream looks
-             * like "the packet was not decrypted"; the payload bytes themselves
-             * are never logged. Fixed offsets are only read when the segment
-             * actually holds them.
-             */
-            hns5_rxtx(DEBUG, "out[%u]: pkt_len=%u data_len=%u nb_segs=%u "
-                "eth=0x%04x ip_len=%u ip_csum=0x%04x\n",
-                dumped, m->pkt_len, m->data_len, m->nb_segs, eth_type,
-                (m->data_len >= 18) ? (uint16_t)(((uint16_t)p[16] << 8) | p[17]) : 0,
-                (m->data_len >= 26) ? (uint16_t)(((uint16_t)p[24] << 8) | p[25]) : 0);
-        }
-    }
-
+    stats = &rxq->stats;
+    stats->ipackets += rx_num;
+    for (uint16_t i = 0; i < rx_num; i++)
+        stats->ibytes += rx_pkts[i]->pkt_len;
     return rx_num;
 }

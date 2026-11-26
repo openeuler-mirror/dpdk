@@ -1,6 +1,6 @@
-#include <stdatomic.h>
-
-#include <syslog.h>
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
 
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +9,8 @@
 #include <rte_mbuf_ptype.h>
 #include <rte_net.h>
 #include <rte_ethdev.h>
+#include <rte_ethdev_driver.h>
+#include <rte_eal.h>
 #include <rte_malloc.h>
 #include <rte_memcpy.h>
 #include <rte_memzone.h>
@@ -17,14 +19,15 @@
 #include <rte_bus_pci.h>
 #include <rte_kvargs.h>
 #include <rte_errno.h>
+#include <rte_cycles.h>
+#include <rte_alarm.h>
 #include <rte_bitops.h>
-#include <rte_lcore.h>
-#include <ethdev_vdev.h>
+#include <rte_atomic.h>
+#include <rte_ethdev_vdev.h>
 
 #include "hidrv_subctrl_api.h"
 #include "ndrv_ppe_bd_type.h"
 #include "ndrv_ppe_pf_api.h"
-#include "limit.h"
 #include "ndrv_poe_pf_api.h"
 #include "ndrv_poe_vf_api.h"
 #include "ndrv_ppe_ppp_pf_api.h"
@@ -66,13 +69,18 @@
 #include "hns5_tm.h"
 #include "hns5_rss.h"
 #include "hns5_lsw.h"
+#include "hns5_proc.h"
+#include "hns5_mp.h"
 #include "hns5_hairpin.h"
-
 
 #define HNS5_ETH_DEV_INFO_NAME_LEN     64
 #define HNS5_ETH_DEFAULT_HW_TXQ_NUM    8
 #define HNS5_ETH_POOL_MAX              64      // global max pool count
 #define HNS5_ETH_MAX_RX_MEMPOOLS       8       // max mempools per rxq
+#define HNS5_LSC_POLL_INTERVAL_US      250000  // lsc polling interval: 250ms, also the only source reporting link up
+#define HNS5_LSC_CB_UNREG_MAX_RETRIES  5       // lsc callback unregister retry count
+#define HNS5_LSC_CB_UNREG_RETRY_MS     100     // lsc callback unregister retry interval
+#define HNS5_RXQ_DRAIN_MAX_POLLS       1024
 
 static const char *g_mag_mode_maps[] = {
     [HIDRV_MAG_PORT_MODE_100BASE_FX] = "100BASE_FX",
@@ -96,41 +104,41 @@ static const char *g_mag_mode_maps[] = {
 };
 
 static uint32_t g_mag_speed_hidrv_to_rte[] = {
-    [HIDRV_MAG_PORT_SPEED_10M] = RTE_ETH_SPEED_NUM_10M,
-    [HIDRV_MAG_PORT_SPEED_100M] = RTE_ETH_SPEED_NUM_100M,
-    [HIDRV_MAG_PORT_SPEED_1000M] = RTE_ETH_SPEED_NUM_1G,
-    [HIDRV_MAG_PORT_SPEED_2G5] = RTE_ETH_SPEED_NUM_2_5G,
-    [HIDRV_MAG_PORT_SPEED_5G] = RTE_ETH_SPEED_NUM_5G,
-    [HIDRV_MAG_PORT_SPEED_10G] = RTE_ETH_SPEED_NUM_10G,
-    [HIDRV_MAG_PORT_SPEED_12G5] = RTE_ETH_SPEED_NUM_NONE,
-    [HIDRV_MAG_PORT_SPEED_25G] = RTE_ETH_SPEED_NUM_25G,
-    [HIDRV_MAG_PORT_SPEED_40G] = RTE_ETH_SPEED_NUM_40G,
-    [HIDRV_MAG_PORT_SPEED_50G] = RTE_ETH_SPEED_NUM_50G,
-    [HIDRV_MAG_PORT_SPEED_100G] = RTE_ETH_SPEED_NUM_100G,
-    [HIDRV_MAG_PORT_SPEED_NO_USE] = RTE_ETH_SPEED_NUM_UNKNOWN,
+    [HIDRV_MAG_PORT_SPEED_10M] = ETH_SPEED_NUM_10M,
+    [HIDRV_MAG_PORT_SPEED_100M] = ETH_SPEED_NUM_100M,
+    [HIDRV_MAG_PORT_SPEED_1000M] = ETH_SPEED_NUM_1G,
+    [HIDRV_MAG_PORT_SPEED_2G5] = ETH_SPEED_NUM_2_5G,
+    [HIDRV_MAG_PORT_SPEED_5G] = ETH_SPEED_NUM_5G,
+    [HIDRV_MAG_PORT_SPEED_10G] = ETH_SPEED_NUM_10G,
+    [HIDRV_MAG_PORT_SPEED_12G5] = ETH_SPEED_NUM_NONE,
+    [HIDRV_MAG_PORT_SPEED_25G] = ETH_SPEED_NUM_25G,
+    [HIDRV_MAG_PORT_SPEED_40G] = ETH_SPEED_NUM_40G,
+    [HIDRV_MAG_PORT_SPEED_50G] = ETH_SPEED_NUM_50G,
+    [HIDRV_MAG_PORT_SPEED_100G] = ETH_SPEED_NUM_100G,
+    [HIDRV_MAG_PORT_SPEED_NO_USE] = ETH_SPEED_NUM_UNKNOWN,
 };
 
 static uint32_t g_mag_mode_support_speeds[] = {
-    [HIDRV_MAG_PORT_MODE_100BASE_FX] = RTE_ETH_LINK_SPEED_100M | RTE_ETH_LINK_SPEED_100M_HD,
-    [HIDRV_MAG_PORT_MODE_1000BASE_X] = RTE_ETH_LINK_SPEED_1G,
-    [HIDRV_MAG_PORT_MODE_SGMII] = RTE_ETH_LINK_SPEED_10M | RTE_ETH_LINK_SPEED_10M_HD |
-                                    RTE_ETH_LINK_SPEED_100M | RTE_ETH_LINK_SPEED_100M_HD | RTE_ETH_LINK_SPEED_1G,
-    [HIDRV_MAG_PORT_MODE_QSGMII] = RTE_ETH_LINK_SPEED_10M | RTE_ETH_LINK_SPEED_10M_HD |
-                                    RTE_ETH_LINK_SPEED_100M | RTE_ETH_LINK_SPEED_100M_HD | RTE_ETH_LINK_SPEED_1G,
-    [HIDRV_MAG_PORT_MODE_2G5BASE_X] = RTE_ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_10GBASE_R] = RTE_ETH_LINK_SPEED_10G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_5G2P] = RTE_ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_10G2P] = RTE_ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_20G2P] = RTE_ETH_LINK_SPEED_10G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_10G4P] = RTE_ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_20G4P] = RTE_ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_5GBASE_R] = RTE_ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_5GBASE_KR] = RTE_ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_XAUI] = RTE_ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_25GBASE_R] = RTE_ETH_LINK_SPEED_25G,
-    [HIDRV_MAG_PORT_MODE_40GBASE_R] = RTE_ETH_LINK_SPEED_40G,
-    [HIDRV_MAG_PORT_MODE_50GBASE_R] = RTE_ETH_LINK_SPEED_50G,
-    [HIDRV_MAG_PORT_MODE_100GBASE_R] = RTE_ETH_LINK_SPEED_100G
+    [HIDRV_MAG_PORT_MODE_100BASE_FX] = ETH_LINK_SPEED_100M | ETH_LINK_SPEED_100M_HD,
+    [HIDRV_MAG_PORT_MODE_1000BASE_X] = ETH_LINK_SPEED_1G,
+    [HIDRV_MAG_PORT_MODE_SGMII] = ETH_LINK_SPEED_10M | ETH_LINK_SPEED_10M_HD |
+                                    ETH_LINK_SPEED_100M | ETH_LINK_SPEED_100M_HD | ETH_LINK_SPEED_1G,
+    [HIDRV_MAG_PORT_MODE_QSGMII] = ETH_LINK_SPEED_10M | ETH_LINK_SPEED_10M_HD |
+                                    ETH_LINK_SPEED_100M | ETH_LINK_SPEED_100M_HD | ETH_LINK_SPEED_1G,
+    [HIDRV_MAG_PORT_MODE_2G5BASE_X] = ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_10GBASE_R] = ETH_LINK_SPEED_10G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_5G2P] = ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_10G2P] = ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_20G2P] = ETH_LINK_SPEED_10G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_10G4P] = ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_20G4P] = ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_5GBASE_R] = ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_5GBASE_KR] = ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_XAUI] = ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_25GBASE_R] = ETH_LINK_SPEED_25G,
+    [HIDRV_MAG_PORT_MODE_40GBASE_R] = ETH_LINK_SPEED_40G,
+    [HIDRV_MAG_PORT_MODE_50GBASE_R] = ETH_LINK_SPEED_50G,
+    [HIDRV_MAG_PORT_MODE_100GBASE_R] = ETH_LINK_SPEED_100G
 };
 
 static enum hidrv_mag_port_speed g_mag_mode_default_speed[] = {
@@ -155,23 +163,23 @@ static enum hidrv_mag_port_speed g_mag_mode_default_speed[] = {
 };
 
 static const struct rte_eth_fec_capa g_speed_fec_capa_tbl[] = {
-    { RTE_ETH_SPEED_NUM_5G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { ETH_SPEED_NUM_5G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { RTE_ETH_SPEED_NUM_10G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { ETH_SPEED_NUM_10G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { RTE_ETH_SPEED_NUM_25G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { ETH_SPEED_NUM_25G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { RTE_ETH_SPEED_NUM_40G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { ETH_SPEED_NUM_40G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { RTE_ETH_SPEED_NUM_100G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { ETH_SPEED_NUM_100G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 };
@@ -188,6 +196,7 @@ static int hns5_eth_dev_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     uint32_t max_frame_len = HNS5_MAG_MTU_TO_FRAME(mtu);
 
+    HNS5_SECONDARY_EPERM(dev, "mtu_set");
     if (mtu > HNS5_MTU_MAX) {
         hns5_warn(dev, "mtu:%u is out [%u-%u], use max val\n", mtu, HNS5_MTU_MIN, HNS5_MTU_MAX);
         max_frame_len = HNS5_FRAME_MAX;
@@ -212,50 +221,34 @@ static int hns5_eth_dev_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 
 static int hns5_eth_dev_set_link_down(struct rte_eth_dev *dev)
 {
-    int ret = 0;
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    HNS5_SECONDARY_EPERM(dev, "set_link_down");
+    int ret = hns5_mag_txrx_enable(dev, 0);
+    if (ret != 0)
+        return ret;
 
-    ret = hidrv_mag_mac_set_rx_enable(priv->mag_pf_devid, priv->param.mport_id, 0);
-    if (ret != 0) {
-        hns5_err(dev, "failed to hidrv_mag_mac_set_rx_enable, mport:%u\n", priv->param.mport_id);
-        return -EINVAL;
-    }
-    ret = hidrv_mag_mac_set_tx_enable(priv->mag_pf_devid, priv->param.mport_id, 0);
-    if (ret != 0) {
-        hns5_err(dev, "failed to hidrv_mag_mac_set_tx_enable, mport:%u\n", priv->param.mport_id);
-        return -EINVAL;
-    }
-    dev->data->dev_link.link_status = RTE_ETH_LINK_DOWN;
-    dev->data->dev_link.link_speed = RTE_ETH_SPEED_NUM_UNKNOWN;
-    hns5_info(dev, "port:%u succeed to linkdown\n", dev->data->port_id);
+    dev->data->dev_link.link_status = ETH_LINK_DOWN;
+    dev->data->dev_link.link_speed = ETH_SPEED_NUM_UNKNOWN;
     return 0;
 }
 
 static int hns5_eth_dev_set_link_up(struct rte_eth_dev *dev)
 {
-    int ret = 0;
+    HNS5_SECONDARY_EPERM(dev, "set_link_up");
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    int ret = hns5_mag_txrx_enable(dev, 1);
 
-    ret = hidrv_mag_mac_set_rx_enable(priv->mag_pf_devid, priv->param.mport_id, 1);
-    if (ret != 0) {
-        hns5_err(dev, "failed to hidrv_mag_mac_set_rx_enable, mport:%u\n", priv->param.mport_id);
-        return -EINVAL;
-    }
-    ret = hidrv_mag_mac_set_tx_enable(priv->mag_pf_devid, priv->param.mport_id, 1);
-    if (ret != 0) {
-        hns5_err(dev, "failed to hidrv_mag_mac_set_tx_enable, mport:%u\n", priv->param.mport_id);
-        return -EINVAL;
-    }
-    dev->data->dev_link.link_status = RTE_ETH_LINK_UP;
+    if (ret != 0)
+        return ret;
+    
+    dev->data->dev_link.link_status = ETH_LINK_UP;
     if (priv->param.port_speed < RTE_DIM(g_mag_speed_hidrv_to_rte)) {
         dev->data->dev_link.link_speed = g_mag_speed_hidrv_to_rte[priv->param.port_speed];
     } else {
-        dev->data->dev_link.link_speed = RTE_ETH_SPEED_NUM_NONE;
+        dev->data->dev_link.link_speed = ETH_SPEED_NUM_NONE;
     }
     dev->data->dev_link.link_duplex = (priv->param.duplex_mode == HIDRV_MAG_DUPLEX_MODE_FULL) ?
-        RTE_ETH_LINK_FULL_DUPLEX : RTE_ETH_LINK_HALF_DUPLEX;
-    dev->data->dev_link.link_autoneg = (priv->param.autoneg == 0) ? RTE_ETH_LINK_SPEED_FIXED : RTE_ETH_LINK_SPEED_AUTONEG;
-    hns5_info(dev, "port:%u succeed to linkup\n", dev->data->port_id);
+        ETH_LINK_FULL_DUPLEX : ETH_LINK_HALF_DUPLEX;
+    dev->data->dev_link.link_autoneg = (priv->param.autoneg == 0) ? ETH_LINK_SPEED_FIXED : ETH_LINK_SPEED_AUTONEG;
     return 0;
 }
 
@@ -267,38 +260,296 @@ static void hns5_stop_rx_queues(struct rte_eth_dev *dev, uint32_t vcpu)
 
     for (uint32_t i = 0; i < dev->data->nb_rx_queues; i++) {
         struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[i];
-        /* Hairpin queues are offloaded to LSW, no POE group to clear. */
-        if (rxq != NULL && rxq->is_hairpin) {
-            continue;
-        }
-        dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+		if (rxq != NULL && rxq->is_hairpin) {
+			/* hairpin queue owns no POE group and must keep HAIRPIN state */
+			continue;
+		}
+		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+        if (rxq != NULL)
+            rxq->poe_enabled = 0; /* group cleared below disables the input */
         if (rxq != NULL && (cleared_grp_mask & (1U << rxq->group)) == 0) {
             ret = hidrv_poe_clear_group(priv->poe_vf_devid, vcpu, rxq->group);
-            if (ret != 0) {
+            if (ret != 0)
                 hns5_warn(dev, "failed to clear group:%u, ret:%d\n", rxq->group, ret);
-            }
             cleared_grp_mask |= (1U << rxq->group);
         }
     }
 }
 
-/**
- * @brief Discard POE messages left over by a previous run
- *
- * A run that did not stop cleanly leaves task messages queued in the POE CPU
- * queues. They reference buffers of that run's BMU pool, so their physical
- * addresses are not in this process's address translation table and every one
- * of them is dropped with "ppe rxd fail" once forwarding starts.
- *
- * Clearing the port's group for every VCPU that can be used (vcpu = lcore*2+1)
- * before the queues are enabled recycles those stale buffers, so the RX path
- * never has to deal with them.
+/*
+ * A link in local/remote fault cannot carry traffic even if the mac reports
+ * it up, which happens when the link keeps flapping during a fault.
  */
+static bool hns5_eth_link_faulted(struct hns5_eth_priv *priv)
+{
+    uint32_t local = 0;
+    uint32_t remote = 0;
+
+    if (hidrv_mag_mac_get_local_fault_status(priv->mag_pf_devid, priv->param.mport_id, &local) != 0)
+        return false;
+    if (hidrv_mag_mac_get_remote_fault_status(priv->mag_pf_devid, priv->param.mport_id, &remote) != 0)
+        return false;
+
+    return (local != 0 || remote != 0);
+}
+
+static int hns5_eth_link_update(struct rte_eth_dev *dev, int wait_to_complete __rte_unused)
+{
+    int ret = 0;
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    struct rte_eth_link *link = &(dev->data->dev_link);
+    enum hidrv_mag_link_status link_status = HIDRV_MAG_LINK_INVALID;
+
+    /* Link is primary-owned and mirrored in the shared dev_link. */
+    if (hns5_is_secondary())
+        return 0;
+
+    ret = hidrv_mag_mac_get_link_status(priv->mag_pf_devid, priv->param.mport_id, &link_status);
+    if (ret != 0) {
+        hns5_err(dev, "failed to hidrv_mag_mac_get_link_status, ret:%d\n", ret);
+        return ret;
+    }
+    if (hns5_eth_link_faulted(priv))
+        link_status = HIDRV_MAG_LINK_DOWN;
+    link->link_status = (link_status == HIDRV_MAG_LINK_UP) ? ETH_LINK_UP : ETH_LINK_DOWN;
+    return 0;
+}
+
+/* Fill and report the link info after the new status survived its confirm window. */
+static void hns5_lsc_report_link(struct rte_eth_dev *dev, uint32_t cur_status)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+
+    /*
+     * Only refresh the reported link info here. Do not toggle the MAC rx/tx
+     * enable in the lsc path, otherwise a persistent fault irq may trigger
+     * repeated enable/disable and make the link flap.
+     */
+    if (cur_status == ETH_LINK_UP) {
+        if (priv->param.port_speed < RTE_DIM(g_mag_speed_hidrv_to_rte))
+            dev->data->dev_link.link_speed = g_mag_speed_hidrv_to_rte[priv->param.port_speed];
+        else
+            dev->data->dev_link.link_speed = ETH_SPEED_NUM_NONE;
+        dev->data->dev_link.link_duplex = (priv->param.duplex_mode == HIDRV_MAG_DUPLEX_MODE_FULL) ?
+            ETH_LINK_FULL_DUPLEX : ETH_LINK_HALF_DUPLEX;
+        dev->data->dev_link.link_autoneg = (priv->param.autoneg == 0) ?
+            ETH_LINK_FIXED : ETH_LINK_AUTONEG;
+    } else {
+        dev->data->dev_link.link_speed = ETH_SPEED_NUM_UNKNOWN;
+    }
+
+    hns5_info(dev, "port:%u link status changed to %s\n", dev->data->port_id,
+        (cur_status == ETH_LINK_UP) ? "up" : "down");
+
+    /* dev_link is shared; secondaries only need the event to run callbacks. */
+    (void)hns5_mp_notify_lsc_event(dev, cur_status);
+
+    rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_INTR_LSC, NULL);
+}
+
+/*
+ * The mac only raises an irq on link down, polling reports link up, so both
+ * paths call in here to sample the status and report it as soon as it changes.
+ */
+static void hns5_lsc_update_link_report(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    uint32_t status;
+
+    if (hns5_eth_link_update(dev, 0) != 0) {
+        hns5_warn(dev, "failed to update link status\n");
+        return;
+    }
+
+    status = dev->data->dev_link.link_status;
+
+    /* only report a real change */
+    if (status == priv->last_link_status)
+        return;
+
+    priv->last_link_status = status;
+    hns5_lsc_report_link(dev, status);
+}
+
+static void hns5_intr_lsc_handler(void *cb_arg)
+{
+    struct rte_eth_dev *dev = (struct rte_eth_dev *)cb_arg;
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    union hidrv_mag_mac_int_status int_status = {0};
+    int ret;
+
+    /* a stale callback may still fire after teardown, just bail out */
+    if (priv == NULL || priv->intr_fd < 0 ||
+        __atomic_load_n(&priv->alarm_cancel, __ATOMIC_ACQUIRE))
+        return;
+
+    /* mask during handling, unmasked before return only if still active */
+    (void)hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 0);
+
+    /* teardown may start after the entry check, stop touching the hw here */
+    if (__atomic_load_n(&priv->alarm_cancel, __ATOMIC_ACQUIRE))
+        return;
+
+    /* eal has read the uio fd, only the mac status needs clearing here */
+    ret = hidrv_mag_mac_get_int_status(priv->mag_pf_devid, priv->param.mport_id, &int_status);
+    if (ret != 0) {
+        hns5_warn(dev, "failed to get mac int status, ret:%d\n", ret);
+    } else if (int_status.u64 != 0) {
+        ret = hidrv_mag_mac_clr_int_status(priv->mag_pf_devid, priv->param.mport_id, &int_status);
+        if (ret != 0) {
+            hns5_warn(dev, "failed to clear mac int status:0x%llx, ret:%d\n",
+                (unsigned long long)int_status.u64, ret);
+        }
+    }
+
+    hns5_lsc_update_link_report(dev);
+
+    /* never re-enable during teardown, otherwise unregister keeps seeing a busy irq;
+     * the app callback may also have stopped or released the port */
+    priv = hns5_eth_priv_get(dev);
+    if (priv == NULL || __atomic_load_n(&priv->alarm_cancel, __ATOMIC_ACQUIRE) ||
+        priv->intr_fd < 0)
+        return;
+    ret = hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 1);
+    if (ret != 0)
+        hns5_err(dev, "failed to re-enable lsc interrupt, ret:%d\n", ret);
+}
+
+static void hns5_intr_lsc_poll(void *arg)
+{
+    struct rte_eth_dev *dev = (struct rte_eth_dev *)arg;
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+
+    if (priv == NULL || __atomic_load_n(&priv->alarm_cancel, __ATOMIC_ACQUIRE))
+        return;
+
+    hns5_lsc_update_link_report(dev);
+
+    /* the lsc callback may have stopped or released the port, re-arm only if alive */
+    priv = hns5_eth_priv_get(dev);
+    if (priv == NULL || __atomic_load_n(&priv->alarm_cancel, __ATOMIC_ACQUIRE))
+        return;
+
+    if (rte_eal_alarm_set(HNS5_LSC_POLL_INTERVAL_US, hns5_intr_lsc_poll, dev) != 0)
+        hns5_err(dev, "failed to re-arm lsc poll alarm\n");
+}
+
+static void hns5_intr_lsc_teardown(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    int ret = 0;
+    int retries = 0;
+
+    __atomic_store_n(&priv->alarm_cancel, 1, __ATOMIC_RELEASE);
+    (void)rte_eal_alarm_cancel(hns5_intr_lsc_poll, dev);
+
+    if (priv->intr_fd < 0)
+        return;
+
+    (void)hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 0);
+
+    do {
+        ret = rte_intr_callback_unregister(&priv->intr_handle, hns5_intr_lsc_handler, dev);
+        if (ret >= 0) {
+            break;
+        } else if (ret == -EAGAIN) {
+            rte_delay_ms(HNS5_LSC_CB_UNREG_RETRY_MS);
+            retries++;
+        } else {
+            hns5_warn(dev, "failed to unregister lsc callback, ret:%d\n", ret);
+            break;
+        }
+    } while (retries < HNS5_LSC_CB_UNREG_MAX_RETRIES);
+    if (retries == HNS5_LSC_CB_UNREG_MAX_RETRIES)
+        hns5_warn(dev, "unregister lsc callback timeout after %d retries\n", retries);
+
+    /* a handler that was already running may have re-enabled the irq */
+    (void)hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 0);
+
+    (void)hidrv_mag_mac_free_irq(priv->mag_pf_devid, priv->intr_fd);
+    priv->intr_fd = -1;
+    memset(&priv->intr_handle, 0, sizeof(priv->intr_handle));
+}
+
+static int hns5_intr_lsc_setup(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    int ret;
+
+    /* release the leftover irq from a previous start, keep setup idempotent */
+    hns5_intr_lsc_teardown(dev);
+    __atomic_store_n(&priv->alarm_cancel, 0, __ATOMIC_RELEASE);
+
+    priv->intr_fd = hidrv_mag_mac_request_port_irq(priv->mag_pf_devid, priv->param.mport_id);
+    if (priv->intr_fd < 0) {
+        hns5_warn(dev, "failed to request lsc irq, ret:%d, fallback to polling\n", priv->intr_fd);
+        priv->intr_fd = -1;
+        goto start_poll;
+    }
+
+    memset(&priv->intr_handle, 0, sizeof(priv->intr_handle));
+    priv->intr_handle.type = RTE_INTR_HANDLE_UIO;
+    priv->intr_handle.fd = priv->intr_fd;
+    priv->intr_handle.uio_cfg_fd = -1;
+
+    ret = rte_intr_callback_register(&priv->intr_handle, hns5_intr_lsc_handler, dev);
+    if (ret != 0) {
+        hns5_warn(dev, "failed to register lsc callback, ret:%d, fallback to polling\n", ret);
+        goto free_irq;
+    }
+
+    /* request_port_irq has enabled the interrupt, enable again to make the state explicit */
+    ret = hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 1);
+    if (ret != 0) {
+        hns5_warn(dev, "failed to enable lsc interrupt, ret:%d, fallback to polling\n", ret);
+        (void)rte_intr_callback_unregister(&priv->intr_handle, hns5_intr_lsc_handler, dev);
+        goto free_irq;
+    }
+
+    hns5_info(dev, "port:%u lsc interrupt registered, fd:%d\n", dev->data->port_id, priv->intr_fd);
+    goto start_poll;
+
+free_irq:
+    (void)hidrv_mag_mac_free_irq(priv->mag_pf_devid, priv->intr_fd);
+    priv->intr_fd = -1;
+    memset(&priv->intr_handle, 0, sizeof(priv->intr_handle));
+
+start_poll:
+    /* sync the current status so the first poll only reports a real change */
+    (void)hns5_eth_link_update(dev, 0);
+    priv->last_link_status = dev->data->dev_link.link_status;
+
+    /*
+     * the mac only raises an irq on link down, polling is what reports link up,
+     * it also keeps the link status fresh for the application
+     */
+    ret = rte_eal_alarm_set(HNS5_LSC_POLL_INTERVAL_US, hns5_intr_lsc_poll, dev);
+    if (ret != 0) {
+        hns5_err(dev, "failed to start lsc poll alarm, ret:%d\n", ret);
+        return ret;
+    }
+    return 0;
+}
+
 static int hns5_eth_dev_stop(struct rte_eth_dev *dev)
 {
     uint32_t lcore_id = hns5_get_lcore_id();
     uint32_t vcpu = lcore_id * 2 + 1;
     int ret;
+
+    /* Secondary: only this process's data path is stopped, hw stays as-is */
+    if (hns5_is_secondary()) {
+        hns5_proc_secondary_stop(dev);
+        return 0;
+    }
+
+    /* hw is going down: the lsc irq would otherwise report on stale state */
+    hns5_intr_lsc_teardown(dev);
+
+    /* Stop secondaries first; a dead peer must not block the hw teardown. */
+    ret = hns5_mp_req_stop_rxtx(dev);
+    if (ret != 0)
+        hns5_warn(dev, "failed to stop secondary data path, continue stop, ret:%d\n", ret);
 
     ret = hns5_eth_dev_set_link_down(dev);
     if (ret != 0) {
@@ -309,62 +560,42 @@ static int hns5_eth_dev_stop(struct rte_eth_dev *dev)
     hns5_stop_rx_queues(dev, vcpu);
 
     for (uint32_t i = 0; i < dev->data->nb_tx_queues; i++) {
-        if (dev->data->tx_queue_state[i] == RTE_ETH_QUEUE_STATE_HAIRPIN) {
-            continue;
-        }
-        dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+        if (dev->data->tx_queue_state[i] != RTE_ETH_QUEUE_STATE_HAIRPIN)
+            dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
     }
     dev->data->scattered_rx = false;
     dev->rx_pkt_burst = NULL;
     dev->tx_pkt_burst = NULL;
 
-    hns5_info(dev, "port:%u succeed to stop\n", dev->data->port_id);
     return 0;
 }
+
 static int hns5_eth_dev_close(struct rte_eth_dev *dev)
 {
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     handle vfhandle;
     int ret;
 
-    /* Dump the MAM state before tearing the pool down, so the pre-teardown
-     * buffer occupancy can be compared with the next run's. */
-    hns5_ppe_log_mam_dfx(dev, "exit");
+    /* Secondary: release process-local resources only, never touch the hw. */
+    if (hns5_is_secondary()) {
+        hns5_proc_secondary_close(dev);
+        return 0;
+    }
+
+    /* Primary closes only a stopped port; dev_stop() already broadcast STOP_RXTX. */
 
     vfhandle = hidrv_ppe_vf_get_ndrv_handle(priv->ppe_vf_devid);
-    if (vfhandle == NULL) {
-        hns5_warn(dev, "no ppe vf handle: cannot release pre-requested buffers\n");
-    } else {
-        /* Disable the VLPs one by one: ndrv_ppe_mam_vf_disable_all_vlp() walks
-         * ids up to 64 while PPE_POOL_MAX_NUM is 16, so the BSP logs an error
-         * for every id >= 16 (48 lines per call).
-         *
-         * This is also the only driver-visible way to make the PPE return the
-         * buffers it pre-requested for a pool; if it fails the buffers stay in
-         * the PPE and the next process loses one packet per buffer. */
-        int failed = 0;
-        unsigned int first_rc = 0;
-
-        for (int i = 0; i < PPE_POOL_MAX_NUM; i++) {
-            ret = (int)ndrv_ppe_mam_vf_set_vlp_enable(vfhandle, (unsigned int)i, 0);
-            if (ret != 0) {
-                failed++;
-                if (first_rc == 0) {
-                    first_rc = (unsigned int)ret;
-                }
-            }
-        }
-        hns5_info(dev, "ppe vlp disable: failed=%d first_rc=0x%x\n", failed, first_rc);
+    if (vfhandle != NULL) {
+        ret = ndrv_ppe_mam_vf_disable_all_vlp(vfhandle);
+        if (ret != 0)
+            hns5_warn(dev, "failed to disable all vlp, ret:%d\n", ret);
     }
 
     for (int i = 0; i < HNS5_ETH_POOL_MAX; i++) {
         if ((priv->pool_inited & (1 << i)) != 0) {
             ret = hidrv_ppe_vf_close_pool(priv->ppe_vf_devid, i);
-            if (ret != 0) {
+            if (ret != 0)
                 hns5_warn(dev, "failed to close pool:%d, ret:%d\n", i, ret);
-            } else {
-                hns5_info(dev, "closed ppe pool:%d\n", i);
-            }
             priv->pool_inited &= ~(1 << i);
         }
     }
@@ -374,208 +605,438 @@ static int hns5_eth_dev_close(struct rte_eth_dev *dev)
     /* Clean RSS config (write to hardware) */
     hns5_rss_uninit(dev);
 
+    /* hand back the bp_ppe slot and clear per-queue watermarks/source drop */
+    (void)hns5_poe_bp_grp_release(dev);
+
     /* Clean mcast mode ingress flow (matches DMAC I/G bit), avoid residual hw flow table after close */
-    if (priv->mcast_mode_flow_added) {
+    if (priv->mcast_mode_flow_added)
         (void)hns5_ppe_lsw_mcast_mode_config(dev, 0);
-    }
 
     /* Delete the L2 MAC entry added at probe (random MAC) */
     (void)hns5_l2_del_entry(dev, priv->address.addr_bytes, 0);
 
-    /* mac_addrs is a real rte_malloc allocation now (ethdev frees it again on
-     * release_port), so drop it here instead of only clearing the pointer. */
-    rte_free(dev->data->mac_addrs);
     dev->data->mac_addrs = NULL;
+    hns5_mp_uninit(dev);
     hns5_info(dev, "port:%u succeed to close\n", dev->data->port_id);
     return 0;
 }
 
-/**
- * @brief Drop messages a previous process left in this port's POE queues
- *
- * Packets that reached the PPE while no process was draining the CPU queue stay
- * there. Their buffers belong to that process's BMU pool, so this process can
- * never translate them and the RX path can only drop them one by one, logging
- * an error each time and counting them in ierrors. Consuming them here, before
- * the queues are enabled, keeps the data path clean.
- *
- * Only messages are read; the group state is left untouched on purpose because
- * the SEC engine of crypto/hns5 binds its groups to a VCPU shared with this
- * receive path (clearing the group there stops its completions).
- */
-static void hns5_eth_drain_stale_msgs(struct rte_eth_dev *dev, bool at_exit)
+static int hns5_eth_rxq_drain(struct hns5_eth_rx_queue *rxq)
+{
+    struct rte_mbuf *pkts[HNS5_ETH_RX_BURST_CNT];
+    uint32_t polls = 0;
+
+    while (polls++ < HNS5_RXQ_DRAIN_MAX_POLLS) {
+        uint16_t nb_rx = hns5_eth_rx_burst(rxq, pkts, HNS5_ETH_RX_BURST_CNT);
+        uint16_t i;
+
+        if (nb_rx == 0)
+            return 0;
+        for (i = 0; i < nb_rx; i++)
+            rte_pktmbuf_free(pkts[i]);
+    }
+    return -EBUSY;
+}
+
+/* True when @peer is another hns5 port sharing @dev's PPE, hence its RSS IDT. */
+static bool hns5_eth_same_ppe(struct rte_eth_dev *dev, struct rte_eth_dev *peer)
+{
+    struct hns5_eth_priv *priv;
+    struct hns5_eth_priv *peer_priv;
+
+    if (dev == NULL || dev->data == NULL || peer == NULL || peer->data == NULL)
+        return false;
+    if (dev->device == NULL || peer->device == NULL ||
+        peer->device->driver != dev->device->driver)
+        return false;
+
+    priv = hns5_eth_priv_get(dev);
+    peer_priv = hns5_eth_priv_get(peer);
+    return priv != NULL && peer_priv != NULL &&
+        peer_priv->ppe_pf_devid == priv->ppe_pf_devid;
+}
+
+/* The RSS IDT is shared by all hns5 ports on one PPE, so queue start/stop on a
+ * port changes steering for its peers; mirror the state and RETA copy. */
+static void hns5_eth_rxq_state_sync_peers(struct rte_eth_dev *dev, uint16_t rx_queue_id,
+    uint8_t state)
 {
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    uint32_t cleared_grp_mask = 0;
-    uint32_t total = 0;
-    uint32_t refused = 0;
-    unsigned int last_rc = 0;
-    unsigned int lcore_id;
+    struct hns5_eth_priv *peer_priv;
+    struct hns5_eth_rx_queue *peer_rxq;
+    struct rte_eth_dev *peer;
+    uint16_t port_id;
 
-    if (priv == NULL) {
-        return;
-    }
-
-    /* The POE CPU queues are shared by every process of the instance; only the
-     * primary may consume messages, a secondary has a different lcore mask. */
-    if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
-        return;
-    }
-
-    for (uint32_t i = 0; i < dev->data->nb_rx_queues; i++) {
-        struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[i];
-
-        /* Hairpin queues are offloaded to LSW; their group is never set, so
-         * treating it as a real group would drain group 0 on behalf of this
-         * port. Same rule as hns5_stop_rx_queues(). */
-        if (rxq == NULL || rxq->is_hairpin || rxq->group >= 32 ||
-            (cleared_grp_mask & (1U << rxq->group)) != 0) {
+    for (port_id = 0; port_id < RTE_MAX_ETHPORTS; port_id++) {
+        if (port_id == dev->data->port_id || !rte_eth_dev_is_valid_port(port_id))
             continue;
+
+        peer = &rte_eth_devices[port_id];
+        if (!hns5_eth_same_ppe(dev, peer))
+            continue;
+        if (rx_queue_id >= peer->data->nb_rx_queues)
+            continue;
+
+        peer_rxq = peer->data->rx_queues[rx_queue_id];
+        if (peer_rxq == NULL || peer_rxq->type != HNS5_ETH_RXQ_TYPE_QUEUE ||
+            peer_rxq->is_hairpin)
+            continue;
+
+        /* Mirror the RETA copy the caller just wrote to hardware. */
+        peer_priv = hns5_eth_priv_get(peer);
+        memcpy(peer_priv->rss.reta, priv->rss.reta, sizeof(priv->rss.reta));
+        peer_priv->rss.reta_size = priv->rss.reta_size;
+
+        /* Keep a peer with its POE input still disabled stopped, so its own
+         * start call re-enables the input. */
+        if (state == RTE_ETH_QUEUE_STATE_STARTED && peer_rxq->poe_enabled == 0)
+            continue;
+
+        peer->data->rx_queue_state[rx_queue_id] = state;
+        hns5_dbg(peer, "sync rxq:%u state:%u from port:%u\n",
+            rx_queue_id, state, dev->data->port_id);
+    }
+}
+
+static int hns5_eth_rxq_acquire(struct rte_eth_dev *dev, uint16_t rx_queue_id,
+    struct hns5_eth_rx_queue **rxq_out)
+{
+    struct hns5_eth_rx_queue *rxq;
+
+    if (rx_queue_id >= dev->data->nb_rx_queues)
+        return -EINVAL;
+    rxq = dev->data->rx_queues[rx_queue_id];
+    if (rxq == NULL)
+        return -EINVAL;
+    if (rxq->type != HNS5_ETH_RXQ_TYPE_QUEUE || rxq->is_hairpin)
+        return -ENOTSUP;
+
+    *rxq_out = rxq;
+    return 0;
+}
+
+static int hns5_eth_rx_queue_stop(struct rte_eth_dev *dev, uint16_t rx_queue_id)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    struct hns5_eth_rx_queue *rxq;
+    uint16_t old_reta[HNS5_RSS_RETA_SIZE];
+    int ret;
+
+    HNS5_SECONDARY_EPERM(dev, "rx_queue_stop");
+
+    ret = hns5_eth_rxq_acquire(dev, rx_queue_id, &rxq);
+    if (ret != 0)
+        return ret;
+
+    /* RETA is shared by all ports on the PPE: the process-wide lock keeps the
+     * RETA write and peer sync below serialized across ports. */
+    hns5_rss_lock();
+    if (dev->data->rx_queue_state[rx_queue_id] == RTE_ETH_QUEUE_STATE_STOPPED) {
+        hns5_rss_unlock();
+        return 0;
+    }
+    memcpy(old_reta, priv->rss.reta, sizeof(old_reta));
+
+    /* Move future RSS traffic away before disabling the hardware queue. */
+    ret = hns5_rss_queue_detach(dev, rx_queue_id);
+    if (ret != 0)
+        goto out;
+
+    /* Arm the fw_tnl drop before closing POE, or earlier FD rules would hold
+     * packets in POE forever. */
+    hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, true);
+
+    /* Keep the input enabled when a fw_tnl drop exists: dropping at q_in_en
+     * leaks the BMU buffer, and the last queue (RETA is left untouched once no
+     * queue is active) would drain the pool. The MAM drop above discards before
+     * allocation, so fall back to gating the input only without fw_tnl. */
+    if (priv->fwl_tnl_inited != 1) {
+        ret = hns5_poe_rxq_enable(rxq, false);
+        if (ret != 0) {
+            hns5_err(dev, "failed to disable rxq:%u, ret:%d\n", rx_queue_id, ret);
+            goto rollback;
         }
-        cleared_grp_mask |= (1U << rxq->group);
-
-        RTE_LCORE_FOREACH(lcore_id) {
-            int drained = hns5_poe_drain_msgs(dev, lcore_id * 2 + 1, rxq->group,
-                &last_rc);
-
-            if (drained > 0) {
-                total += (uint32_t)drained;
-                last_rc = 0;
-            } else if (last_rc != 0) {
-                refused++;
-                /* read refused: record how many times and the last code so
-                 * telemetry can tell "nothing left" from "cannot read" */
-                if (at_exit) {
-                    priv->xstats.diag_stats.drain_exit_refused++;
-                    priv->xstats.diag_stats.drain_exit_rc = last_rc;
-                } else {
-                    priv->xstats.diag_stats.drain_start_refused++;
-                    priv->xstats.diag_stats.drain_start_rc = last_rc;
-                }
-            }
-        }
     }
 
-    if (at_exit) {
-        priv->xstats.diag_stats.drain_exit_msgs += total;
-    } else {
-        priv->xstats.diag_stats.drain_start_msgs += total;
+    /* The caller must have stopped its polling thread before this drain. */
+    ret = hns5_eth_rxq_drain(rxq);
+    if (ret != 0) {
+        hns5_err(dev, "failed to drain rxq:%u, ret:%d\n", rx_queue_id, ret);
+        if (priv->fwl_tnl_inited != 1)
+            (void)hns5_poe_rxq_enable(rxq, true);
+        goto rollback;
     }
 
-    if (total != 0 || at_exit) {
-        /* Always report on exit: whether the queue could be read and how much
-         * was left in it is exactly what decides the next run's drops. */
-        hns5_info(dev, "%s drain: discarded=%u refused=%u last_rc=0x%x\n",
-            at_exit ? "exit" : "start", total, refused, last_rc);
+    dev->data->rx_queue_state[rx_queue_id] = RTE_ETH_QUEUE_STATE_STOPPED;
+
+out:
+    /* Sync peers under the lock so detach + peer update stays atomic per PPE. */
+    if (ret == 0 && priv->rss.reta_size != 0)
+        hns5_eth_rxq_state_sync_peers(dev, rx_queue_id, RTE_ETH_QUEUE_STATE_STOPPED);
+    hns5_rss_unlock();
+    return ret;
+
+rollback:
+    (void)hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, false);
+    (void)hns5_rss_reta_restore(dev, old_reta);
+    goto out;
+}
+
+static int hns5_eth_rx_queue_start(struct rte_eth_dev *dev, uint16_t rx_queue_id)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    struct hns5_eth_rx_queue *rxq;
+    int ret;
+
+    HNS5_SECONDARY_EPERM(dev, "rx_queue_start");
+
+    ret = hns5_eth_rxq_acquire(dev, rx_queue_id, &rxq);
+    if (ret != 0)
+        return ret;
+
+    hns5_rss_lock();
+    if (dev->data->rx_queue_state[rx_queue_id] == RTE_ETH_QUEUE_STATE_STARTED) {
+        hns5_rss_unlock();
+        return 0;
     }
+
+    /* Clear the fw_tnl drop first so the restored watermark is in effect
+     * before the queue becomes visible to RSS/FD steering again. */
+    hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, false);
+
+    /* Enable first so the queue is ready before new RETA entries point to it. */
+    ret = hns5_poe_rxq_enable(rxq, true);
+    if (ret != 0) {
+        hns5_err(dev, "failed to enable rxq:%u, ret:%d\n", rx_queue_id, ret);
+        (void)hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, true);
+        goto out;
+    }
+
+    ret = hns5_rss_queue_attach(dev, rx_queue_id);
+    if (ret != 0) {
+        hns5_err(dev, "failed to attach rxq:%u to RSS, ret:%d\n", rx_queue_id, ret);
+        /* attach already rolled back its RETA change on failure. */
+        (void)hns5_poe_rxq_enable(rxq, false);
+        (void)hns5_eth_rxq_drain(rxq);
+        (void)hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, true);
+        goto out;
+    }
+
+    dev->data->rx_queue_state[rx_queue_id] = RTE_ETH_QUEUE_STATE_STARTED;
+
+out:
+    /* Sync peers under the shared lock, see hns5_eth_rx_queue_stop(). */
+    if (ret == 0 && priv->rss.reta_size != 0)
+        hns5_eth_rxq_state_sync_peers(dev, rx_queue_id, RTE_ETH_QUEUE_STATE_STARTED);
+    hns5_rss_unlock();
+    return ret;
+}
+
+static struct hns5_eth_tx_queue *hns5_eth_txq_get(struct rte_eth_dev *dev, uint16_t tx_queue_id)
+{
+    if (tx_queue_id >= dev->data->nb_tx_queues || dev->data->tx_queues[tx_queue_id] == NULL) {
+        hns5_err(dev, "%s, port:%u txq:%u nb_tx_queues:%u\n", strerror(EINVAL),
+            dev->data->port_id, tx_queue_id, dev->data->nb_tx_queues);
+        return NULL;
+    }
+    return dev->data->tx_queues[tx_queue_id];
+}
+
+static int hns5_eth_tx_queue_stop(struct rte_eth_dev *dev, uint16_t tx_queue_id)
+{
+    struct hns5_eth_tx_queue *txq = hns5_eth_txq_get(dev, tx_queue_id);
+
+    HNS5_SECONDARY_EPERM(dev, "tx_queue_stop");
+
+    if (txq == NULL)
+        return -EINVAL;
+    /* hns5 relies on hardware to release mbuf, without the need for software to perform mbuf release. */
+    txq->stopped = 1;
+    dev->data->tx_queue_state[tx_queue_id] = RTE_ETH_QUEUE_STATE_STOPPED;
+    return 0;
+}
+
+static int hns5_eth_tx_queue_start(struct rte_eth_dev *dev, uint16_t tx_queue_id)
+{
+    struct hns5_eth_tx_queue *txq = hns5_eth_txq_get(dev, tx_queue_id);
+
+    HNS5_SECONDARY_EPERM(dev, "tx_queue_start");
+
+    if (txq == NULL)
+        return -EINVAL;
+    /* hns5 relies on hardware to release mbuf, without the need for software to perform mbuf release. */
+    txq->stopped = 0;
+    dev->data->tx_queue_state[tx_queue_id] = RTE_ETH_QUEUE_STATE_STARTED;
+    return 0;
 }
 
 static int hns5_eth_dev_start(struct rte_eth_dev *dev)
 {
     int ret = 0;
     uint16_t real_rxq_num;
+    uint32_t i;
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     struct rte_eth_conf *dev_conf = &dev->data->dev_conf;
 
-    hns5_eth_drain_stale_msgs(dev, false);
+    /* Secondary: arm only the local data path, hw/queue states belong to primary. */
+    if (hns5_is_secondary()) {
+        hns5_proc_secondary_start(dev);
+        return 0;
+    }
 
-    for (uint32_t i = 0; i < dev->data->nb_rx_queues; i++) {
-        if (dev->data->rx_queue_state[i] != RTE_ETH_QUEUE_STATE_HAIRPIN)
-            dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+    /* dev_start restores every queue to STARTED and hns5_config_rss() then
+     * rebuilds the default equal-share RETA over all of them (queue start/stop
+     * does the same), overwriting a customized weighting; apps must re-download
+     * RETA after such changes. */
+    for (i = 0; i < dev->data->nb_rx_queues; i++) {
+        struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[i];
+
+        if (dev->data->rx_queue_state[i] == RTE_ETH_QUEUE_STATE_HAIRPIN)
+            continue;
+        if (rxq == NULL) {
+            hns5_err(dev, "invalid rxq:%u\n", i);
+            ret = -EINVAL;
+            goto err_undo_rxq;
+        }
+
+        hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, false);
+        /* Both queue and group mode need every group queue input enabled. */
+        ret = hns5_poe_rxq_enable(rxq, true);
+        if (ret != 0) {
+            hns5_err(dev, "failed to initialize rxq:%u state, ret:%d\n", i, ret);
+            /* The input stayed disabled, keep steering to it dropped. */
+            hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, true);
+            goto err_undo_rxq;
+        }
+        dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
     }
-    for (uint32_t i = 0; i < dev->data->nb_tx_queues; i++) {
-        if (dev->data->tx_queue_state[i] != RTE_ETH_QUEUE_STATE_HAIRPIN)
-            dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+    /* Below this index every non-hairpin RX queue was enabled above. */
+    i = dev->data->nb_rx_queues;
+
+    for (uint32_t j = 0; j < dev->data->nb_tx_queues; j++) {
+        struct hns5_eth_tx_queue *txq = dev->data->tx_queues[j];
+
+        if (txq != NULL)
+            txq->stopped = 0;
+        if (dev->data->tx_queue_state[j] != RTE_ETH_QUEUE_STATE_HAIRPIN)
+            dev->data->tx_queue_state[j] = RTE_ETH_QUEUE_STATE_STARTED;
     }
-    if (dev_conf->rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER) {
-        dev->data->scattered_rx = true;
-    }
-    dev->rx_pkt_burst = hns5_eth_rx_burst;
-    dev->tx_pkt_burst = hns5_eth_tx_burst;
 
     ret = hns5_eth_mag_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_mag_init, ret:%d\n", ret);
-        return ret;
+        goto err_undo_txq;
     }
     ret = hns5_eth_dev_mtu_set(dev, dev->data->mtu);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_dev_mtu_set, ret:%d\n", ret);
-        return ret;
+        goto err_undo_txq;
     }
 
     real_rxq_num = hns5_rss_real_rxq_num(dev);
     if (real_rxq_num == 0) {
         hns5_warn(dev, "no hardware rx queue, skip rss config\n");
-    } else if ((dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG) ||
+    } else if ((dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG) ||
         (real_rxq_num == 1)) {
         ret = hns5_config_rss(dev);
         if (ret != 0) {
             hns5_err(dev, "failed to config RSS, ret:%d\n", ret);
-            return ret;
+            goto err_undo_txq;
         }
     }
 
     ret = hns5_eth_set_crc_offload(dev, priv->crc_offload);
     if (ret != 0) {
         hns5_err(dev, "failed to set CRC offload, ret:%d\n", ret);
-        return ret;
+        goto err_undo_txq;
     }
 
     ret = hns5_eth_dev_set_link_up(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to linkup, ret:%d\n", ret);
-        return ret;
+        (void)hns5_eth_dev_set_link_down(dev);
+        goto err_undo_txq;
     }
 
-    /* Diagnostics: PPE/MAM state right after the port came up. Comparing this
-     * between two runs tells how many buffers the hardware holds outside the
-     * pool, which is exactly the number of packets the next run loses. */
-    hns5_ppe_log_mam_dfx(dev, "start");
+    if (dev_conf->rxmode.offloads & DEV_RX_OFFLOAD_SCATTER)
+        dev->data->scattered_rx = true;
+    /* Publish the data path only after every fallible step succeeded. */
+    dev->rx_pkt_burst = hns5_eth_rx_burst;
+    dev->tx_pkt_burst = hns5_eth_tx_burst;
 
-    /* Diagnostics: record the first registered block so an unmapped address can
-     * be compared against it through telemetry, and log the whole table. */
-    (void)hns5_bmu_get_first_blk(&priv->xstats.diag_stats.blk_phys,
-        &priv->xstats.diag_stats.blk_virt, &priv->xstats.diag_stats.blk_size);
-    hns5_bmu_dump_addr_trans("dev_start");
+    /* hw is up: register the link status change interrupt (polling fallback inside) */
+    ret = hns5_intr_lsc_setup(dev);
+    if (ret != 0)
+        hns5_warn(dev, "failed to setup lsc, link status will not be notified, ret:%d\n", ret);
+
+    /* Arm secondaries; a lost broadcast only leaves them without burst callbacks. */
+    ret = hns5_mp_req_start_rxtx(dev);
+    if (ret != 0)
+        hns5_warn(dev, "failed to start secondary data path, ret:%d\n", ret);
 
     hns5_info(dev, "port:%u succeed to start\n", dev->data->port_id);
     return 0;
+
+    /* Unwind in reverse order. ethdev marks the port started only after this
+     * returns 0, so rte_eth_dev_stop() can't be reused for rollback here. */
+err_undo_txq:
+    for (uint32_t j = 0; j < dev->data->nb_tx_queues; j++) {
+        struct hns5_eth_tx_queue *txq = dev->data->tx_queues[j];
+
+        if (txq != NULL)
+            txq->stopped = 1;
+        if (dev->data->tx_queue_state[j] != RTE_ETH_QUEUE_STATE_HAIRPIN)
+            dev->data->tx_queue_state[j] = RTE_ETH_QUEUE_STATE_STOPPED;
+    }
+    dev->data->scattered_rx = false;
+
+err_undo_rxq:
+    /* Only RX queues below @i were enabled; the failed one re-armed its drop. */
+    for (uint32_t j = 0; j < i; j++) {
+        struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[j];
+
+        if (rxq == NULL || rxq->is_hairpin)
+            continue;
+        (void)hns5_poe_rxq_enable(rxq, false);
+        hns5_poe_rxq_fw_tnl_drop_set(dev, rxq, true);
+        dev->data->rx_queue_state[j] = RTE_ETH_QUEUE_STATE_STOPPED;
+    }
+    return ret;
 }
 
 static int hns5_rte_to_hidrv_port_speed(struct hns5_eth_priv *priv, uint32_t input_speed)
 {
     switch (input_speed) {
-        case RTE_ETH_LINK_SPEED_10M_HD:
+        case ETH_LINK_SPEED_10M_HD:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_10M;
             priv->param.duplex_mode = HIDRV_MAG_DUPLEX_MODE_HALF;
             break;
-        case RTE_ETH_LINK_SPEED_10M:
+        case ETH_LINK_SPEED_10M:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_10M;
             break;
-        case RTE_ETH_LINK_SPEED_100M_HD:
+        case ETH_LINK_SPEED_100M_HD:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_100M;
             priv->param.duplex_mode = HIDRV_MAG_DUPLEX_MODE_HALF;
             break;
-        case RTE_ETH_LINK_SPEED_100M:
+        case ETH_LINK_SPEED_100M:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_100M;
             break;
-        case RTE_ETH_LINK_SPEED_1G:
+        case ETH_LINK_SPEED_1G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_1000M;
             break;
-        case RTE_ETH_LINK_SPEED_2_5G:
+        case ETH_LINK_SPEED_2_5G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_2G5;
             break;
-        case RTE_ETH_LINK_SPEED_5G:
+        case ETH_LINK_SPEED_5G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_5G;
             break;
-        case RTE_ETH_LINK_SPEED_10G:
+        case ETH_LINK_SPEED_10G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_10G;
             break;
-        case RTE_ETH_LINK_SPEED_25G:
+        case ETH_LINK_SPEED_25G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_25G;
             break;
-        case RTE_ETH_LINK_SPEED_100G:
+        case ETH_LINK_SPEED_100G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_100G;
             break;
         default:
@@ -591,11 +1052,12 @@ static int hns5_vlan_offload_set(struct rte_eth_dev *dev, int mask)
     struct ndrv_ppe_lsw_port_egr_attr egr_attr = {0};
     unsigned int ret;
 
+    HNS5_SECONDARY_EPERM(dev, "vlan_offload_set");
     if (mask == 0)
         return 0;
 
-    if (mask & RTE_ETH_RX_OFFLOAD_VLAN_STRIP) {
-        uint8_t strip = (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP) ? 1 : 0;
+    if (mask & DEV_RX_OFFLOAD_VLAN_STRIP) {
+        uint8_t strip = (dev->data->dev_conf.rxmode.offloads & DEV_RX_OFFLOAD_VLAN_STRIP) ? 1 : 0;
 
         /* Use MAC port egress attr as template to configure CPU port VLAN strip */
         ret = ndrv_ppe_lsw_pf_get_port_egress_attr(priv->ppe_pfhandle,
@@ -616,8 +1078,6 @@ static int hns5_vlan_offload_set(struct rte_eth_dev *dev, int mask)
             hns5_err(dev, "set port egress attr failed, ret=%u\n", ret);
             return -EIO;
         }
-
-        hns5_info(dev, "VLAN strip %s\n", strip ? "enabled" : "disabled");
     }
 
     return 0;
@@ -636,6 +1096,7 @@ int hns5_vlan_pvid_set(struct rte_eth_dev *dev, uint16_t vlan_id, int on)
     struct ndrv_ppe_lsw_port_ing_vlan_attr vlan_attr = {0};
     unsigned int ret;
 
+    HNS5_SECONDARY_EPERM(dev, "vlan_pvid_set");
     if (priv->ppe_pfhandle == NULL) {
         hns5_err(dev, "ppe_pfhandle is NULL\n");
         return -EINVAL;
@@ -657,10 +1118,8 @@ int hns5_vlan_pvid_set(struct rte_eth_dev *dev, uint16_t vlan_id, int on)
             hns5_err(dev, "failed to set port ingress vlan attr, ret=%d\n", ret);
             return ret;
         }
-        hns5_info(dev, "port VLAN configured: cport=%u, vlan_id=%u\n", priv->param.cport_id, vlan_id);
         priv->vlan_pvid_en = 1;
     } else {
-        hns5_info(dev, "VLAN insert disabled\n");
         priv->vlan_pvid_en = 0;
     }
 
@@ -680,6 +1139,12 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
     struct rte_eth_conf *dev_conf = &dev->data->dev_conf;
     uint32_t input_speed = 0;
 
+    /* Secondary: hw config is primary-owned, accept the call to keep app flow. */
+    if (hns5_is_secondary()) {
+        hns5_info(dev, "secondary: dev_configure managed by primary, skipped\n");
+        return 0;
+    }
+
     /* default single TC config */
     priv->num_tc = 1;
     priv->hw_tc_map = 0x01;  /* TC0 only */
@@ -689,7 +1154,7 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
         return -EINVAL;
     }
     priv->param.duplex_mode = HIDRV_MAG_DUPLEX_MODE_FULL;
-    if (dev_conf->link_speeds == RTE_ETH_LINK_SPEED_AUTONEG) {
+    if (dev_conf->link_speeds == ETH_LINK_SPEED_AUTONEG) {
         if (priv->param.port_mode == HIDRV_MAG_PORT_MODE_100BASE_FX || priv->param.port_mode == HIDRV_MAG_PORT_MODE_1000BASE_X ||
             priv->param.port_mode == HIDRV_MAG_PORT_MODE_SGMII || priv->param.port_mode == HIDRV_MAG_PORT_MODE_QSGMII)  {
             priv->param.autoneg = 1;
@@ -697,12 +1162,12 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
         priv->param.port_speed = g_mag_mode_default_speed[priv->param.port_mode];
     } else {
         // invalid input: speed and autoneg passed together
-        if (!(dev_conf->link_speeds & RTE_ETH_LINK_SPEED_FIXED)) {
+        if (!(dev_conf->link_speeds & ETH_LINK_SPEED_FIXED)) {
             hns5_err(dev, "can not input speed in autoneg mode\n");
             return -EINVAL;
         }
         // invalid input: multiple speeds passed
-        input_speed = dev_conf->link_speeds & ~RTE_ETH_LINK_SPEED_FIXED;
+        input_speed = dev_conf->link_speeds & ~ETH_LINK_SPEED_FIXED;
         if (input_speed & (input_speed - 1)) {
             hns5_err(dev, "can only input one speed\n");
             return -EINVAL;
@@ -721,7 +1186,7 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
     hns5_info(dev, "mode:%u speed:%u autoneg:%u duplex_mode:%u\n", priv->param.port_mode, priv->param.port_speed,
         priv->param.autoneg, priv->param.duplex_mode);
 
-    if (dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG) {
+    if (dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG) {
         ret = hns5_rss_apply_conf(dev);
         if (ret != 0) {
             hns5_err(dev, "failed to apply RSS conf, ret:%d\n", ret);
@@ -729,17 +1194,17 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
         }
     }
 
-    priv->crc_offload = (dev_conf->rxmode.offloads & RTE_ETH_RX_OFFLOAD_KEEP_CRC) ? 0 : 1;
+    priv->crc_offload = (dev_conf->rxmode.offloads & DEV_RX_OFFLOAD_KEEP_CRC) ? 0 : 1;
 
     /* Apply VLAN offload: keep hw consistent with dev_conf when app skips vlan_offload_set */
-    ret = hns5_vlan_offload_set(dev, RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
+    ret = hns5_vlan_offload_set(dev, DEV_RX_OFFLOAD_VLAN_STRIP);
     if (ret != 0) {
         hns5_err(dev, "failed to apply VLAN offload config, ret:%d\n", ret);
         return ret;
     }
 
     /* Configure VLAN insert per txmode offloads, diff against flow table add state */
-    uint8_t vlan_insert_en = (dev_conf->txmode.offloads & RTE_ETH_TX_OFFLOAD_VLAN_INSERT) ? 1 : 0;
+    uint8_t vlan_insert_en = (dev_conf->txmode.offloads & DEV_TX_OFFLOAD_VLAN_INSERT) ? 1 : 0;
     if (vlan_insert_en != priv->vlan_insert_flow_added) {
         ret = hns5_ppe_vlan_insert_config(dev, vlan_insert_en);
         if (ret != 0) {
@@ -763,10 +1228,11 @@ static int hns5_eth_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_in
     dev_info->max_rx_queues = HNS5_POE_CPU_GRP_QUE_NUM;
     dev_info->max_tx_queues = (uint16_t)HNS5_ETH_MAX_TXQ_NUM;
     dev_info->min_rx_bufsize = 256;     // bmu buf granule 256 bytes
-    dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_SCATTER | RTE_ETH_RX_OFFLOAD_RSS_HASH |
-                                RTE_ETH_RX_OFFLOAD_KEEP_CRC | RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
-    dev_info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-                                RTE_ETH_TX_OFFLOAD_TCP_CKSUM | RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
+    dev_info->rx_offload_capa = DEV_RX_OFFLOAD_SCATTER | DEV_RX_OFFLOAD_RSS_HASH |
+                                DEV_RX_OFFLOAD_KEEP_CRC | DEV_RX_OFFLOAD_VLAN_STRIP |
+                                DEV_RX_OFFLOAD_CHECKSUM;
+    dev_info->tx_offload_capa = DEV_TX_OFFLOAD_IPV4_CKSUM | DEV_TX_OFFLOAD_UDP_CKSUM |
+                                DEV_TX_OFFLOAD_TCP_CKSUM | DEV_TX_OFFLOAD_VLAN_INSERT;
     dev_info->dev_capa = 0;
     dev_info->speed_capa = g_mag_mode_support_speeds[priv->param.port_mode];
     /* RSS capability */
@@ -774,6 +1240,13 @@ static int hns5_eth_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_in
     dev_info->hash_key_size = HNS5_RSS_KEY_SIZE;
     dev_info->reta_size = HNS5_RSS_RETA_SIZE;
     return 0;
+}
+
+/* Hardware RX buffer size derived from the mempool layout. */
+static uint32_t hns5_eth_rx_buf_size(struct rte_mempool *mp)
+{
+    return rte_pktmbuf_data_room_size(mp) - RTE_PKTMBUF_HEADROOM +
+           rte_pktmbuf_ppe_skip(mp) + BMU_BD_LEN;
 }
 
 /**
@@ -791,12 +1264,10 @@ static int hns5_eth_ppe_pool_init(struct rte_eth_dev *dev, struct rte_mempool *m
         hns5_err(dev, "%s\n", strerror(EINVAL));
         return -EINVAL;
     }
-    if ((priv->pool_inited & (1 << mp->pool_id)) != 0) {
-        hns5_info(dev, "pool_id:%lu already init\n", mp->pool_id);
+    if ((priv->pool_inited & (1 << mp->pool_id)) != 0)
         return 0;
-    }
     pool_cnf.align_size = 0;
-    pool_cnf.buffer_size = rte_pktmbuf_data_room_size(mp) - RTE_PKTMBUF_HEADROOM + rte_pktmbuf_ppe_skip(mp) + BMU_BD_LEN;
+    pool_cnf.buffer_size = hns5_eth_rx_buf_size(mp);
     pool_cnf.sop_skip = rte_pktmbuf_ppe_skip(mp);
     pool_cnf.not_sop_skip = rte_pktmbuf_ppe_skip(mp);
     ret = hidrv_ppe_vf_open_pool(priv->ppe_vf_devid, mp->pool_id, &pool_cnf);
@@ -805,7 +1276,6 @@ static int hns5_eth_ppe_pool_init(struct rte_eth_dev *dev, struct rte_mempool *m
         return ret;
     }
     priv->pool_inited |= (1 << mp->pool_id);
-    hns5_info(dev, "pool_id:%lu succeed init\n", mp->pool_id);
     return 0;
 }
 
@@ -819,9 +1289,8 @@ static int hns5_eth_rxq_pool_init(struct rte_eth_dev *dev, uint16_t rx_queue_id,
     int ret = 0;
     uint16_t pool_id = 0;
 
-    if (mp == NULL) {
+    if (mp == NULL)
         return 0;
-    }
     if (mp->pool_id >= HNS5_ETH_POOL_MAX) {
         hns5_err(dev, "%s, pool_id is more than max:%u\n", strerror(EINVAL), HNS5_ETH_POOL_MAX - 1);
         return -EINVAL;
@@ -844,7 +1313,7 @@ static int hns5_eth_rxq_pool_init(struct rte_eth_dev *dev, uint16_t rx_queue_id,
 static int hns5_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t rx_queue_id,
                                     uint16_t nb_rx_desc,
                                     unsigned int socket_id __rte_unused,
-                                    const struct rte_eth_rxconf *rx_conf __rte_unused,
+                                    const struct rte_eth_rxconf *rx_conf,
                                     struct rte_mempool *mp)
 {
     int ret = 0;
@@ -852,12 +1321,13 @@ static int hns5_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t rx_queue_id
     struct hns5_eth_rx_queue *rxq = NULL;
     int pool_id = 0;
     uint32_t tnl_num = 0;
-    /* share_group/share_qid derived from devargs, rx_conf from app not used */
+    /* share_group derived from devargs; rx_conf saved for rxq info */
     uint16_t group = priv->param.share_group;
-    uint16_t qid = rx_queue_id;
     /* fw_tnl derived from devargs into local var, then sent via hns5_ppe_fwl_tnl_config */
     struct rte_fw_tnl_conf fw_tnl_local = { 0 };
 
+    /* Secondary: queues (poe group/fw_tnl hw programming) are set up by the primary */
+    HNS5_SECONDARY_EPERM(dev, "rx_queue_setup");
     if (rx_queue_id >= HNS5_POE_CPU_GRP_QUE_NUM) {
         hns5_err(dev, "%s, port:%u rx_queue_id:%u exceeds max:%u\n",
             strerror(EINVAL), dev->data->port_id, rx_queue_id,
@@ -881,54 +1351,62 @@ static int hns5_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t rx_queue_id
     fw_tnl_local.def_qos = 0;
     fw_tnl_local.def_qos_inc = 1;
 
-    if (group > HNS5_ETH_GROUP_MAX ||
-        (qid > HNS5_POE_CPU_GRP_QUE_NUM && qid != HNS5_ETH_RXQ_BY_GROUP)) {
-        hns5_err(dev, "%s, port:%u rxq:%u share_group:0x%u share_qid:0x%u\n",
-            strerror(EINVAL), dev->data->port_id, rx_queue_id, group, qid);
+    if (group > HNS5_ETH_GROUP_MAX) {
+        hns5_err(dev, "%s, port:%u rxq:%u share_group:0x%u\n",
+            strerror(EINVAL), dev->data->port_id, rx_queue_id, group);
         return -EINVAL;
     }
     pool_id = hns5_eth_rxq_pool_init(dev, rx_queue_id, mp);
-    if (pool_id < 0) {
+    if (pool_id < 0)
         return pool_id;
-    }
 
     rxq = priv->rxq + rx_queue_id;
     dev->data->rx_queues[rx_queue_id] = rxq;
+    rxq->is_hairpin = false;
     rxq->pool_id = (uint16_t)pool_id;
     rxq->port_id = dev->data->port_id;
+    rxq->queue_id = rx_queue_id;
+    rxq->mp = mp;
+    rxq->nb_rx_desc = nb_rx_desc;
+    rxq->conf = *rx_conf;
     rxq->group = group;
-    rxq->queue = qid;
+    rxq->queue = rx_queue_id;
     rxq->poe_vfhandle = priv->poe_vfhandle;
-    rxq->priv = priv;
-    if (qid == HNS5_ETH_RXQ_BY_GROUP) {
-        rxq->type = HNS5_ETH_RXQ_TYPE_GROUP;
-    } else {
-        rxq->type = HNS5_ETH_RXQ_TYPE_QUEUE;
-    }
-
+    rxq->type = (priv->param.rxq_mode == HNS5_ETH_RXQ_MODE_GROUP) ?
+        HNS5_ETH_RXQ_TYPE_GROUP : HNS5_ETH_RXQ_TYPE_QUEUE;
 
     ret = hns5_eth_rx_queue_setup_poe(dev, rxq->group, nb_rx_desc);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_rx_queue_setup_poe, port:%d rxq:%u group:%u ret:%d\n",
             dev->data->port_id, rx_queue_id, rxq->group, ret);
-        return ret;
+        goto err;
     }
     ret = hns5_ppe_fwl_tnl_config(dev, &fw_tnl_local, rxq->pool_id);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_ppe_fwl_tnl_config, port:%d rxq:%u pool_id:%u ret:%d\n",
             dev->data->port_id, rx_queue_id, rxq->pool_id, ret);
-        return ret;
+        goto err;
     }
+    /* per-queue share of the group bp budget; excess is dropped before buffer alloc */
+    hns5_poe_rxq_bp_quota_apply(dev, rxq);
 
     return 0;
+
+err:
+    /* Don't leave a half-initialized queue visible to dev_start/stop. */
+    dev->data->rx_queues[rx_queue_id] = NULL;
+    rxq->type = HNS5_ETH_RXQ_TYPE_INVALID;
+    return ret;
 }
 
-static int hns5_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t tx_queue_id, uint16_t nb_tx_desc __rte_unused,
-    unsigned int socket_id __rte_unused, const struct rte_eth_txconf *tx_conf)
+static int hns5_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t tx_queue_id,
+    uint16_t nb_tx_desc, unsigned int socket_id __rte_unused,
+    const struct rte_eth_txconf *tx_conf)
 {
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     struct hns5_eth_tx_queue *txq = NULL;
     // queue spec check
+    HNS5_SECONDARY_EPERM(dev, "tx_queue_setup");
     if (tx_conf == NULL || tx_queue_id >= HNS5_ETH_MAX_TXQ_NUM) {
         hns5_err(dev, "%s\n", strerror(EINVAL));
         return -EINVAL;
@@ -936,12 +1414,15 @@ static int hns5_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t tx_queue_id
     txq = priv->txq + tx_queue_id;
     dev->data->tx_queues[tx_queue_id] = (void *)txq;
 
+    txq->is_hairpin = false;
     txq->port_id = dev->data->port_id;
+    txq->queue_id = tx_queue_id;
     txq->tm_port = priv->param.cport_id;
     txq->tm_queue_id = priv->param.hw_txq_start + (tx_queue_id % priv->param.hw_txq_num);
     txq->poe_vfhandle = priv->poe_vfhandle;
     txq->priv = priv;
-    hns5_info(dev, "[BIND] txq[%d] bound to cport %u, tm_port = %u\n", tx_queue_id, priv->param.cport_id, txq->tm_port);
+    txq->nb_tx_desc = nb_tx_desc;
+    txq->conf = *tx_conf;
 
     hns5_eth_set_default_tx_msg(txq);
     hns5_dbg(dev, "portid:%u txq:%u tm_port:%u tm_queue:%u\n",
@@ -949,34 +1430,37 @@ static int hns5_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t tx_queue_id
     return 0;
 }
 
-static int hns5_eth_link_update(struct rte_eth_dev *dev, int wait_to_complete __rte_unused)
+static void hns5_eth_rxq_info_get(struct rte_eth_dev *dev, uint16_t rx_queue_id,
+                                  struct rte_eth_rxq_info *qinfo)
 {
-    int ret = 0;
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    struct rte_eth_link *link = &(dev->data->dev_link);
-    enum hidrv_mag_link_status link_status = HIDRV_MAG_LINK_INVALID;
+    struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[rx_queue_id];
 
-    ret = hidrv_mag_mac_get_link_status(priv->mag_pf_devid, priv->param.mport_id, &link_status);
-    if (ret != 0) {
-        hns5_err(dev, "failed to hidrv_mag_mac_get_link_status, ret:%d\n", ret);
-        return ret;
-    }
-    link->link_status = (link_status == HIDRV_MAG_LINK_UP) ? RTE_ETH_LINK_UP : RTE_ETH_LINK_DOWN;
-    return 0;
+    qinfo->mp = rxq->mp;
+    qinfo->nb_desc = rxq->nb_rx_desc;
+    qinfo->conf = rxq->conf;
+    qinfo->scattered_rx = dev->data->scattered_rx;
+    if (rxq->mp != NULL)
+        qinfo->rx_buf_size = (uint16_t)hns5_eth_rx_buf_size(rxq->mp);
+}
+
+static void hns5_eth_txq_info_get(struct rte_eth_dev *dev, uint16_t tx_queue_id,
+                                  struct rte_eth_txq_info *qinfo)
+{
+    struct hns5_eth_tx_queue *txq = dev->data->tx_queues[tx_queue_id];
+
+    qinfo->nb_desc = txq->nb_tx_desc;
+    qinfo->conf = txq->conf;
 }
 
 static int hns5_eth_fec_get_capability(struct rte_eth_dev *dev, struct rte_eth_fec_capa *speed_fec_capa,
     unsigned int num)
 {
-    if (dev == NULL) {
+    if (dev == NULL)
         return -EINVAL;
-    }
-    if (speed_fec_capa == NULL) {
+    if (speed_fec_capa == NULL)
         return RTE_DIM(g_speed_fec_capa_tbl);
-    }
-    if (num < RTE_DIM(g_speed_fec_capa_tbl)) {
+    if (num < RTE_DIM(g_speed_fec_capa_tbl))
         return -EINVAL;
-    }
     memcpy(speed_fec_capa, g_speed_fec_capa_tbl, sizeof(g_speed_fec_capa_tbl));
 
     return 0;
@@ -987,6 +1471,8 @@ static int hns5_eth_fec_get(struct rte_eth_dev *dev, uint32_t *fec_capa)
     int ret = 0;
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     enum hidrv_mag_fec_mode mag_fec_mode_hidrv = HIDRV_MAG_FEC_INVALID;
+
+    HNS5_SECONDARY_EPERM(dev, "fec get");
 
     ret = hidrv_mag_mac_get_fec_mode(priv->mag_pf_devid, priv->param.mport_id, &mag_fec_mode_hidrv);
     if (ret != 0 || mag_fec_mode_hidrv >= HIDRV_MAG_FEC_INVALID) {
@@ -1004,6 +1490,7 @@ static int hns5_eth_fec_set(struct rte_eth_dev *dev, uint32_t fec_capa)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     enum hidrv_mag_fec_mode mag_fec_mode_hidrv = HIDRV_MAG_FEC_INVALID;
 
+    HNS5_SECONDARY_EPERM(dev, "fec_set");
     for (uint32_t i = 0; i < RTE_DIM(g_mag_fec_mode_hidrv_to_rte); i++) {
         if (g_mag_fec_mode_hidrv_to_rte[i] == fec_capa) {
             mag_fec_mode_hidrv = i;
@@ -1033,6 +1520,8 @@ static int hns5_eth_flow_ctrl_get(struct rte_eth_dev *dev, struct rte_eth_fc_con
     unsigned int pause_rx_enable = 0;
     unsigned int pause_tx_enable = 0;
 
+    HNS5_SECONDARY_EPERM(dev, "flow ctrl get");
+
     ret = hidrv_mag_get_pause_enable(priv->mag_pf_devid, priv->param.mport_id, HIDRV_MAG_DIR_RX, &pause_rx_enable);
     if (ret != 0) {
         hns5_err(dev, "failed to hidrv_mag_get_pause_enable, mport:%u dir:rx ret:%d\n", priv->param.mport_id, ret);
@@ -1044,13 +1533,13 @@ static int hns5_eth_flow_ctrl_get(struct rte_eth_dev *dev, struct rte_eth_fc_con
         return ret;
     }
     if (pause_rx_enable == 0 && pause_tx_enable == 0) {
-        fc_conf->mode = RTE_ETH_FC_NONE;
+        fc_conf->mode = RTE_FC_NONE;
     } else if (pause_rx_enable == 1 && pause_tx_enable == 0) {
-        fc_conf->mode = RTE_ETH_FC_RX_PAUSE;
+        fc_conf->mode = RTE_FC_RX_PAUSE;
     } else if (pause_rx_enable == 0 && pause_tx_enable == 1) {
-        fc_conf->mode = RTE_ETH_FC_TX_PAUSE;
+        fc_conf->mode = RTE_FC_TX_PAUSE;
     } else {
-        fc_conf->mode = RTE_ETH_FC_FULL;
+        fc_conf->mode = RTE_FC_FULL;
     }
 
     return 0;
@@ -1065,6 +1554,8 @@ static int hns5_eth_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_con
     unsigned int rx_enable_set = 0;
     unsigned int tx_enable_set = 0;
 
+    HNS5_SECONDARY_EPERM(dev, "flow ctrl set");
+
     ret = hidrv_mag_get_pause_enable(priv->mag_pf_devid, priv->param.mport_id, HIDRV_MAG_DIR_RX, &rx_enable_get);
     if (ret != 0) {
         hns5_err(dev, "failed to hidrv_mag_get_pause_enable, mport:%u dir:rx ret:%d\n", priv->param.mport_id, ret);
@@ -1075,12 +1566,12 @@ static int hns5_eth_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_con
         hns5_err(dev, "failed to hidrv_mag_get_pause_enable, mport:%u dir:tx ret:%d\n", priv->param.mport_id, ret);
         return ret;
     }
-    if (fc_conf->mode == RTE_ETH_FC_FULL) {
+    if (fc_conf->mode == RTE_FC_FULL) {
         rx_enable_set = 1;
         tx_enable_set = 1;
-    } else if (fc_conf->mode == RTE_ETH_FC_RX_PAUSE) {
+    } else if (fc_conf->mode == RTE_FC_RX_PAUSE) {
         rx_enable_set = 1;
-    } else if (fc_conf->mode == RTE_ETH_FC_TX_PAUSE) {
+    } else if (fc_conf->mode == RTE_FC_TX_PAUSE) {
         tx_enable_set = 1;
     }
 
@@ -1103,52 +1594,25 @@ static int hns5_eth_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_con
 }
 
 
+static const char *MZ_RTE_ETH_DEV_RX_QUEUE = "rte_eth_dev_rx_queue";
+static const char *MZ_RTE_ETH_DEV_TX_QUEUE = "rte_eth_dev_tx_queue";
+
 /**
  * @brief Release RX queue
- * @note  Queue objects live in the static priv->rxq[] array, managed with priv lifetime,
- *        no memory freed here; ppe pool/poe group are shared across queues and released
- *        by dev_close, not by single-queue release; the framework
- *        (rte_eth_dev_rx_queue_release) clears dev->data->rx_queues[] references.
- * @param dev      eth device
- * @param queue_id queue index
+ * @param rxq  queue ptr from framework, unused
  */
-static void hns5_eth_rx_queue_release(struct rte_eth_dev *dev, uint16_t queue_id)
+static void hns5_eth_rx_queue_release(void *rxq)
 {
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    struct hns5_eth_rx_queue *queue;
-
-    if (queue_id >= HNS5_POE_CPU_GRP_QUE_NUM)
-        return;
-    queue = priv->rxq + queue_id;
-    if (queue->type == HNS5_ETH_RXQ_TYPE_INVALID)
-        return;
-
-    /* reset queue object state to prevent stale data misuse */
-    memset(queue, 0, sizeof(*queue));
-    queue->type = HNS5_ETH_RXQ_TYPE_INVALID;
-
-    hns5_dbg(dev, "port:%u rxq:%u released\n", dev->data->port_id, queue_id);
+    (void)rxq;
 }
 
 /**
  * @brief Release TX queue
- * @note  txq has no dynamic resources (queue object in static priv->txq[] array),
- *        only reset its state; the framework (rte_eth_dev_tx_queue_release)
- *        clears dev->data->tx_queues[] references.
- * @param dev      eth device
- * @param queue_id queue index
+ * @param txq  queue ptr from framework, unused
  */
-static void hns5_eth_tx_queue_release(struct rte_eth_dev *dev, uint16_t queue_id)
+static void hns5_eth_tx_queue_release(void *txq)
 {
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    struct hns5_eth_tx_queue *queue;
-
-    queue = priv->txq + queue_id;
-
-    /* txq has no dynamic resources, just reset queue object state */
-    memset(queue, 0, sizeof(*queue));
-
-    hns5_dbg(dev, "port:%u txq:%u released\n", dev->data->port_id, queue_id);
+    (void)txq;
 }
 
 /* Packet types recognized on the driver RX path (aligned with hns5_l3_l4_to_ptype L3/L4 maps) */
@@ -1187,8 +1651,14 @@ static const struct eth_dev_ops hns5_eth_dev_ops = {
     .dev_set_link_down = hns5_eth_dev_set_link_down,
     .rx_queue_setup = hns5_eth_rx_queue_setup,
     .rx_queue_release = hns5_eth_rx_queue_release,
+    .rx_queue_start = hns5_eth_rx_queue_start,
+    .rx_queue_stop = hns5_eth_rx_queue_stop,
     .tx_queue_setup = hns5_eth_tx_queue_setup,
+    .tx_queue_start = hns5_eth_tx_queue_start,
+    .tx_queue_stop = hns5_eth_tx_queue_stop,
     .tx_queue_release = hns5_eth_tx_queue_release,
+    .rxq_info_get = hns5_eth_rxq_info_get,
+    .txq_info_get = hns5_eth_txq_info_get,
     .link_update = hns5_eth_link_update,
     .stats_get = hns5_eth_stats_get,
     .stats_reset = hns5_eth_stats_reset,
@@ -1201,7 +1671,7 @@ static const struct eth_dev_ops hns5_eth_dev_ops = {
     .fec_get = hns5_eth_fec_get,
     .fec_set = hns5_eth_fec_set,
     .mtu_set = hns5_eth_dev_mtu_set,
-    .flow_ops_get = hns5_dev_flow_ops_get,   // flow table (rte_flow)
+    .filter_ctrl = hns5_dev_filter_ctrl,   // flow table (rte_flow)
     /* VLAN offload */
     .vlan_offload_set = hns5_vlan_offload_set,
     .vlan_pvid_set = hns5_vlan_pvid_set,
@@ -1215,26 +1685,46 @@ static const struct eth_dev_ops hns5_eth_dev_ops = {
     .allmulticast_enable = hns5_allmulticast_enable,
     .allmulticast_disable = hns5_allmulticast_disable,
     .mac_addr_set = hns5_mac_addr_set,
-    .hairpin_cap_get = hns5_eth_hairpin_cap_get,
-    .rx_hairpin_queue_setup = hns5_eth_rx_hairpin_queue_setup,
-    .tx_hairpin_queue_setup = hns5_eth_tx_hairpin_queue_setup,
-    .hairpin_get_peer_ports = hns5_eth_hairpin_get_peer_ports,
-    .hairpin_bind = hns5_eth_hairpin_bind,
-    .hairpin_unbind = hns5_eth_hairpin_unbind,
+	.hairpin_cap_get = hns5_eth_hairpin_cap_get,
+	.rx_hairpin_queue_setup = hns5_eth_rx_hairpin_queue_setup,
+	.tx_hairpin_queue_setup = hns5_eth_tx_hairpin_queue_setup,
+	.hairpin_get_peer_ports = hns5_eth_hairpin_get_peer_ports,
+	.hairpin_bind = hns5_eth_hairpin_bind,
+	.hairpin_unbind = hns5_eth_hairpin_unbind,
 };
 
 bool hns5_eth_dev_is_hns5(uint16_t port_id)
 {
-    struct rte_eth_dev *dev;
+	struct rte_eth_dev *dev;
 
-    if (!rte_eth_dev_is_valid_port(port_id))
+	if (!rte_eth_dev_is_valid_port(port_id))
+		return false;
+
+	dev = &rte_eth_devices[port_id];
+	if (dev->data == NULL || dev->data->dev_private == NULL)
+		return false;
+
+	return dev->dev_ops == &hns5_eth_dev_ops;
+}
+
+bool hns5_eth_has_ppe_peer(struct rte_eth_dev *dev)
+{
+    struct rte_eth_dev *peer;
+    uint16_t port_id;
+
+    if (dev == NULL || dev->data == NULL)
         return false;
 
-    dev = &rte_eth_devices[port_id];
-    if (dev->data == NULL || dev->data->dev_private == NULL)
-        return false;
+    for (port_id = 0; port_id < RTE_MAX_ETHPORTS; port_id++) {
+        if (port_id == dev->data->port_id || !rte_eth_dev_is_valid_port(port_id))
+            continue;
 
-    return dev->dev_ops == &hns5_eth_dev_ops;
+        peer = &rte_eth_devices[port_id];
+        if (hns5_eth_same_ppe(dev, peer))
+            return true;
+    }
+
+    return false;
 }
 
 static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
@@ -1242,108 +1732,53 @@ static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
     struct rte_eth_dev_data *data = NULL;
     struct rte_eth_dev *dev = NULL;
     struct hns5_eth_priv *priv = NULL;
+    const unsigned flags = 0;
+    const struct rte_memzone *mz_rx = NULL;
+    const struct rte_memzone *mz_tx = NULL;
+    char dev_name[HNS5_ETH_DEV_INFO_NAME_LEN] = {0};
     const char *name = NULL;
 
     name = rte_vdev_device_name(vdev);
-    if (name == NULL) {
+    if (name == NULL)
         return NULL;
-    }
     // private data mounted on eth_dev->data->dev_private
     dev = rte_eth_vdev_allocate(vdev, sizeof(struct hns5_eth_priv));
-    if (dev == NULL) {
+    if (dev == NULL)
         return NULL;
-    }
-    hns5_info(dev, "[BIND] eth_dev allocated: port_id = %u, device_name = %s\n", dev->data->port_id, rte_vdev_device_name(vdev));
     data = dev->data;
     priv = data->dev_private;
+    priv->intr_fd = -1; /* lsc irq not requested yet */
 
-    /*
-     * DPDK 22.11 ethdev owns data->rx_queues / data->tx_queues (they are
-     * allocated by eth_dev_rx_queue_config() during rte_eth_dev_configure)
-     * and frees data->mac_addrs with rte_free() in rte_eth_dev_release_port().
-     * The old penghd layout backed the queue arrays with private memzones and
-     * pointed mac_addrs at dev_private, which made release_port() hand those
-     * non-heap pointers to rte_free() ("EAL: Error: Invalid memory" at exit).
-     * Keep nb_*_queues at 0 so ethdev allocates the arrays itself, and give
-     * mac_addrs a real one-entry allocation.
-     */
-    data->mac_addrs = rte_zmalloc_socket("hns5 mac addrs",
-        sizeof(struct rte_ether_addr), 0, rte_socket_id());
-    if (data->mac_addrs == NULL) {
+    data->mac_addrs = &priv->address;
+    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);
+    mz_rx = rte_memzone_reserve(dev_name, sizeof(void *) * HNS5_ETH_MAX_RXQ_NUM, rte_socket_id(), flags);
+    if (mz_rx == NULL) {
         rte_errno = ENOMEM;
         return NULL;
     }
-    rte_ether_addr_copy(&priv->address, &data->mac_addrs[0]);
+    memset(mz_rx->addr, 0, sizeof(void *) * HNS5_ETH_MAX_RXQ_NUM);
+    data->rx_queues = mz_rx->addr;
 
-    data->nb_rx_queues = 0;
-    data->nb_tx_queues = 0;
+    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, dev->data->port_id);
+    mz_tx = rte_memzone_reserve(dev_name, sizeof(void *) * HNS5_ETH_MAX_TXQ_NUM, rte_socket_id(), flags);
+    if (mz_tx == NULL) {
+        rte_errno = ENOMEM;
+        (void)rte_memzone_free(mz_rx);
+        return NULL;
+    }
+    memset(mz_tx->addr, 0, sizeof(void *) * HNS5_ETH_MAX_TXQ_NUM);
+    data->tx_queues = mz_tx->addr;
+
+    data->nb_rx_queues = (uint16_t)HNS5_ETH_MAX_RXQ_NUM;
+    data->nb_tx_queues = (uint16_t)HNS5_ETH_MAX_TXQ_NUM;
     data->numa_node = rte_socket_id();
 
+    priv->bp_grp = (uint8_t)HNS5_POE_BP_SLOT_INVALID;
     hns5_rss_set_default_args(priv);
 
     dev->dev_ops = &hns5_eth_dev_ops;
 
     return dev;
-}
-
-/* ppe_reset=pf|mam|none: select an extra PPE reset step performed at probe.
- * Kept as a device argument (not an environment variable) so it is explicit in
- * the command line and defaults to none. */
-static int vdev_args_parse_ppe_reset(__rte_unused const char *key, const char *value,
-    void *opaque)
-{
-    uint32_t *val = opaque;
-
-    if (value == NULL || opaque == NULL) {
-        return -EINVAL;
-    }
-    if (strcasecmp(value, "none") == 0) {
-        *val = 0;
-    } else if (strcasecmp(value, "pf") == 0) {
-        /*
-         * Rejected on purpose: hidrv_ppe_pf_unsetup() does close the PF, but the
-         * BSP exposes no way to open it again - hidrv_ppe_pf_setup() then fails
-         * with -EBADF and the port cannot be probed. It also closes the PF for
-         * every other port on the chip, so it is unusable in a multi-port setup.
-         */
-        hns5_log_error("ppe_reset=pf is not supported: hidrv_ppe_pf_unsetup() "
-            "cannot be undone (hidrv_ppe_pf_setup() returns -EBADF)\n");
-        return -EINVAL;
-    } else if (strcasecmp(value, "mam") == 0) {
-        *val = 2;
-    } else {
-        hns5_log_error("ppe_reset=%s unsupported (use none|pf|mam)\n", value);
-        return -EINVAL;
-    }
-    return 0;
-}
-
-/* bsp_log=debug|info|warn|err: set the BSP (libhidrv_api) log level. The BSP
- * keeps its own logger, so DPDK's --log-level cannot quieten it; this argument
- * is the only knob. Omitted => the BSP default is left untouched. */
-static int vdev_args_parse_bsp_log(__rte_unused const char *key, const char *value,
-    void *opaque)
-{
-    uint32_t *val = opaque;
-
-    if (value == NULL || opaque == NULL) {
-        return -EINVAL;
-    }
-    if (strcasecmp(value, "default") == 0) {
-        *val = 0;
-    } else if (strcasecmp(value, "debug") == 0) {
-        *val = 1;
-    } else if (strcasecmp(value, "info") == 0) {
-        *val = 2;
-    } else if (strcasecmp(value, "warn") == 0) {
-        *val = 3;
-    } else if (strcasecmp(value, "err") == 0) {
-        *val = 4;
-    } else {
-        hns5_log_error("bsp_log=%s unsupported (use default|debug|info|warn|err)\n", value);
-        return -EINVAL;
-    }
-    return 0;
 }
 
 static int vdev_args_parse_uint32(__rte_unused const char *key, const char *value, void *opaque)
@@ -1352,19 +1787,30 @@ static int vdev_args_parse_uint32(__rte_unused const char *key, const char *valu
     char *endptr = NULL;
     unsigned long tmp = 0;
 
-    if (value == NULL || opaque == NULL) {
+    if (value == NULL || opaque == NULL)
         return -EINVAL;
-    }
     errno = 0;
     // empty third arg auto-detects number base
     tmp = strtoul(value, &endptr, 0);
 
-    if (errno != 0 || endptr == value || tmp > UINT32_MAX) {
+    if (errno != 0 || endptr == value || tmp > UINT32_MAX)
         return -EINVAL;
-    }
 
     *val = (uint32_t)tmp;
     return 0;
+}
+
+/* Read a u32 devarg; a missing optional key leaves *val untouched. */
+static int hns5_kvargs_read_u32(const struct rte_kvargs *kvlist, const char *key,
+                                uint32_t *val, bool required)
+{
+    int count = rte_kvargs_count(kvlist, key);
+
+    if (count == 0)
+        return required ? -EINVAL : 0;
+    if (count != 1)
+        return -EINVAL;
+    return rte_kvargs_process(kvlist, key, &vdev_args_parse_uint32, val);
 }
 
 static const char *
@@ -1432,128 +1878,74 @@ static int hns5_eth_params_parse(struct rte_vdev_device *vdev, struct rte_eth_de
         hns5_err(dev, "failed to rte_kvargs_parse\n");
         return -EINVAL;
     }
-    if (rte_kvargs_count(kvlist, "port") != 1) {
+    if (hns5_kvargs_read_u32(kvlist, "port", &priv->param.cport_id, true) != 0)
         goto free_kvargs;
-    }
-    ret = rte_kvargs_process(kvlist, "port", &vdev_args_parse_uint32, &priv->param.cport_id);
-    if (ret < 0) {
-        goto free_kvargs;
-    }
 
     /* share_group required, assigned externally to avoid group conflicts across ports */
     if (rte_kvargs_count(kvlist, "share_group") != 1) {
         hns5_err(dev, "share_group must be specified in devargs, assigned externally to avoid group conflicts\n");
         goto free_kvargs;
     }
-    if (rte_kvargs_count(kvlist, "bsp_log") == 1) {
-        ret = rte_kvargs_process(kvlist, "bsp_log", &vdev_args_parse_bsp_log,
-            &priv->param.bsp_log);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-    }
-
-    if (rte_kvargs_count(kvlist, "ppe_reset") == 1) {
-        ret = rte_kvargs_process(kvlist, "ppe_reset", &vdev_args_parse_ppe_reset,
-            &priv->param.ppe_reset);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-    }
-
-    ret = rte_kvargs_process(kvlist, "share_group", &vdev_args_parse_uint32, &priv->param.share_group);
-    if (ret < 0) {
+    if (hns5_kvargs_read_u32(kvlist, "share_group", &priv->param.share_group, true) != 0)
         goto free_kvargs;
-    }
-    /* Platform constraints, checked as early as possible; POE init repeats
-     * them together with the BSP group windows. */
-    if (hns5_poe_check_cpu_group(dev, priv->param.share_group) != 0) {
-        goto free_kvargs;
-    }
     if (priv->param.share_group > HNS5_ETH_GROUP_MAX) {
         hns5_err(dev, "invalid share_group:%u, max:%u\n", priv->param.share_group, HNS5_ETH_GROUP_MAX);
         goto free_kvargs;
     }
 
-    ret = hns5_eth_mac_params_parse(dev, kvlist, priv);
-    if (ret != 0) {
+    /* rxq_mode optional, default queue mode (supports per-queue start/stop) */
+    priv->param.rxq_mode = HNS5_ETH_RXQ_MODE_QUEUE;
+    if (hns5_kvargs_read_u32(kvlist, "rxq_mode", &priv->param.rxq_mode, false) != 0)
+        goto free_kvargs;
+    if (priv->param.rxq_mode != HNS5_ETH_RXQ_MODE_QUEUE &&
+        priv->param.rxq_mode != HNS5_ETH_RXQ_MODE_GROUP) {
+        hns5_err(dev, "invalid rxq_mode:%u, expect 0(queue) or 1(group)\n",
+            priv->param.rxq_mode);
         goto free_kvargs;
     }
 
+    ret = hns5_eth_mac_params_parse(dev, kvlist, priv);
+    if (ret != 0)
+        goto free_kvargs;
+
     /* fw_tnl optional, enabled by default, devargs fw_tnl=0 disables */
     uint32_t fw_tnl_enable = 1;
-    if (rte_kvargs_count(kvlist, "fw_tnl") == 1) {
-        ret = rte_kvargs_process(kvlist, "fw_tnl", &vdev_args_parse_uint32, &fw_tnl_enable);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-        if (fw_tnl_enable != 0 && fw_tnl_enable != 1) {
-            hns5_err(dev, "invalid fw_tnl:%u, expect 0 or 1\n", fw_tnl_enable);
-            goto free_kvargs;
-        }
+    if (hns5_kvargs_read_u32(kvlist, "fw_tnl", &fw_tnl_enable, false) != 0)
+        goto free_kvargs;
+    if (fw_tnl_enable != 0 && fw_tnl_enable != 1) {
+        hns5_err(dev, "invalid fw_tnl:%u, expect 0 or 1\n", fw_tnl_enable);
+        goto free_kvargs;
     }
     priv->param.fw_tnl_enable = (uint8_t)fw_tnl_enable;
     /* base_tnl optional, default=cport_id*8 (step HNS5_POE_CPU_GRP_QUE_NUM, 8 per cport), devargs override */
     priv->param.base_tnl = priv->param.cport_id * HNS5_POE_CPU_GRP_QUE_NUM;
-    if (rte_kvargs_count(kvlist, "base_tnl") == 1) {
-        ret = rte_kvargs_process(kvlist, "base_tnl", &vdev_args_parse_uint32, &priv->param.base_tnl);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-    }
+    if (hns5_kvargs_read_u32(kvlist, "base_tnl", &priv->param.base_tnl, false) != 0)
+        goto free_kvargs;
 
     /* optional args, defaults used if absent */
-    if (rte_kvargs_count(kvlist, "macport") == 1) {
-        ret = rte_kvargs_process(kvlist, "macport", &vdev_args_parse_uint32, &priv->param.mport_id);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-    } else {
-        priv->param.mport_id = priv->param.cport_id;
-    }
+    priv->param.mport_id = priv->param.cport_id;
+    if (hns5_kvargs_read_u32(kvlist, "macport", &priv->param.mport_id, false) != 0)
+        goto free_kvargs;
     /* cport/mport used as port bitmap index in (1U << id) masks, must be < 32 to avoid shift UB */
     if (priv->param.cport_id >= 32 || priv->param.mport_id >= 32) {
         hns5_err(dev, "invalid cport_id:%u/mport_id:%u, must be < 32\n",
             priv->param.cport_id, priv->param.mport_id);
         goto free_kvargs;
     }
-    if (rte_kvargs_count(kvlist, "hw_txq_num") == 1) {
-        ret = rte_kvargs_process(kvlist, "hw_txq_num", &vdev_args_parse_uint32, &priv->param.hw_txq_num);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-    } else {
-        priv->param.hw_txq_num = HNS5_ETH_DEFAULT_HW_TXQ_NUM;
-    }
-    if (rte_kvargs_count(kvlist, "hw_txq_id") == 1) {
-        ret = rte_kvargs_process(kvlist, "hw_txq_id", &vdev_args_parse_uint32, &priv->param.hw_txq_start);
-        if (ret < 0) {
-            goto free_kvargs;
-        }
-    } else {
-        priv->param.hw_txq_start = priv->param.cport_id * 16; /* TM queue maps 16x port, matches default hw_txq_num=16 */
-    }
-
-    /* The TM queue id selects the egress port: queues are grouped per port as
-     * hw_txq_start = 16 * port_id (8 queues per TM "loc", loc = 2 * port).
-     * A hw_txq_id belonging to another port makes TX look successful (the POE
-     * message is accepted) while the packets leave through that other port or
-     * are dropped, so reject the mismatch early instead of failing silently.
-     */
-    if ((priv->param.hw_txq_start / 16) != priv->param.cport_id) {
-        hns5_err(dev, "hw_txq_id=%u does not belong to cport %u: TM groups 16 queues "
-            "per port, expected %u (16 * cport). Packets would be queued to the TM "
-            "port of cport %u and never egress cport %u\n",
-            priv->param.hw_txq_start, priv->param.cport_id, priv->param.cport_id * 16,
-            priv->param.hw_txq_start / 16, priv->param.cport_id);
+    priv->param.hw_txq_num = HNS5_ETH_DEFAULT_HW_TXQ_NUM;
+    if (hns5_kvargs_read_u32(kvlist, "hw_txq_num", &priv->param.hw_txq_num, false) != 0)
         goto free_kvargs;
-    }
+    priv->param.hw_txq_start = priv->param.cport_id * 16; /* TM queue maps 16x port, matches default hw_txq_num=16 */
+    if (hns5_kvargs_read_u32(kvlist, "hw_txq_id", &priv->param.hw_txq_start, false) != 0)
+        goto free_kvargs;
 
     rte_kvargs_free(kvlist);
 
-    hns5_info(dev, "cport:%u macport:%u mode:%u speed:%u share_group:%u base_tnl:%u fw_tnl_enable:%u hw_txq_start:%u hw_txq_num:%u\n",
+    hns5_info(dev, "cport:%u macport:%u mode:%u speed:%u share_group:%u rxq_mode:%s base_tnl:%u fw_tnl_enable:%u hw_txq_start:%u hw_txq_num:%u\n",
         priv->param.cport_id, priv->param.mport_id, priv->param.port_mode, priv->param.port_speed,
-        priv->param.share_group, priv->param.base_tnl, priv->param.fw_tnl_enable,
+        priv->param.share_group,
+        priv->param.rxq_mode == HNS5_ETH_RXQ_MODE_GROUP ? "group" : "queue",
+        priv->param.base_tnl, priv->param.fw_tnl_enable,
         priv->param.hw_txq_start, priv->param.hw_txq_num);
     return 0;
 
@@ -1562,15 +1954,61 @@ free_kvargs:
     return -EINVAL;
 }
 
-static int net_hns5_vdev_probe(struct rte_vdev_device *vdev)
+/* Secondary probe: attach to the primary's port and open this process's handles. */
+static int hns5_eth_dev_init_secondary(struct rte_vdev_device *vdev)
 {
-    int ret = 0;
-    struct rte_eth_dev *dev = NULL;
+    const char *name = rte_vdev_device_name(vdev);
+    struct rte_eth_dev *dev;
+    int ret;
+
+    if (name == NULL)
+        return -EINVAL;
+    dev = rte_eth_dev_attach_secondary(name);
+    if (dev == NULL) {
+        hns5_log_error("secondary: device %s not driven by the primary\n", name);
+        return -ENODEV;
+    }
+    /* attach_secondary only fills dev->data; restore the process-local device link. */
+    dev->device = &vdev->device;
+
+    /* per-process handles (idempotent devid open, no hardware setup) */
+    ret = hns5_proc_init_secondary(dev);
+    if (ret != 0) {
+        hns5_err(dev, "secondary: failed to init process handles, ret:%d\n", ret);
+        return ret;
+    }
+
+    /* per-process read of the endianness used by the rx path */
+    ret = hns5_ppe_endian_mode_init(dev);
+    if (ret != 0) {
+        hns5_err(dev, "secondary: failed to init ppe endian mode, ret:%d\n", ret);
+        return ret;
+    }
+
+    dev->dev_ops = &hns5_eth_dev_ops;
+
+    /* Port already started by primary: dev_start is a no-op, arm the data path. */
+    if (dev->data->dev_started)
+        hns5_mp_arm_datapath(dev);
+
+    ret = hns5_mp_init_secondary(dev);
+    if (ret != 0) {
+        hns5_err(dev, "secondary: failed to register mp action, ret:%d\n", ret);
+        return ret;
+    }
+    rte_eth_dev_probing_finish(dev);
+    hns5_info(dev, "secondary: attached\n");
+    return 0;
+}
+
+static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
+{
+    struct rte_eth_dev *dev;
+    int ret;
 
     dev = hns5_eth_dev_create(vdev);
-    if (dev == NULL) {
+    if (dev == NULL)
         return -EINVAL;
-    }
     ret = hns5_eth_params_parse(vdev, dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_params_parse\n");
@@ -1585,18 +2023,18 @@ static int net_hns5_vdev_probe(struct rte_vdev_device *vdev)
     ret = hns5_eth_ppe_init_lsw(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_ppe_init, ret:%d\n", ret);
-        return ret;
+        goto err_bp_grp;
     }
     ret = hns5_flow_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_flow_init, ret:%d\n", ret);
-        return ret;
+        goto err_bp_grp;
     }
     if (hns5_get_tm_init_status() != true) {
         ret = hns5_tm_platform_dev_probe();
         if (ret != 0) {
             hns5_err(dev, "failed to hns5_tm_platform_dev_probe, ret:%d\n", ret);
-            return ret;
+            goto err_bp_grp;
         }
     }
 
@@ -1604,78 +2042,85 @@ static int net_hns5_vdev_probe(struct rte_vdev_device *vdev)
     ret = hns5_l2_mac_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_l2_mac_init, ret:%d\n", ret);
-        return ret;
+        goto err_bp_grp;
     }
+
+    /* cache the primary handles for the local data path + mp channel */
+    ret = hns5_proc_init_primary(dev);
+    if (ret != 0) {
+        hns5_err(dev, "failed to hns5_proc_init_primary, ret:%d\n", ret);
+        goto err_bp_grp;
+    }
+    ret = hns5_mp_init_primary(dev);
+    if (ret != 0) {
+        hns5_err(dev, "failed to hns5_mp_init_primary, ret:%d\n", ret);
+        goto err_bp_grp;
+    }
+
+    /*
+     * Record the hw counter baseline after all the initialization
+     * traffic, so xstats only report counters that happen from now on.
+     */
+    hns5_eth_xstats_baseline(dev);
 
     rte_eth_dev_probing_finish(dev);
     return 0;
+
+err_bp_grp:
+    /* hns5_eth_poe_init() already claimed a bp slot; give it back on failure. */
+    hns5_poe_bp_grp_release(dev);
+    return ret;
+}
+
+static int net_hns5_vdev_probe(struct rte_vdev_device *vdev)
+{
+    if (hns5_is_secondary())
+        return hns5_eth_dev_init_secondary(vdev);
+    return hns5_eth_dev_init_primary(vdev);
 }
 
 static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
 {
     const char *name = rte_vdev_device_name(vdev);
-    struct rte_eth_dev *dev = NULL;
+    struct rte_eth_dev *dev = (struct rte_eth_dev *)rte_eth_dev_allocated(name);
+    char dev_name[HNS5_ETH_DEV_INFO_NAME_LEN] = {0};
+    const struct rte_memzone *mz_rx = NULL;
+    const struct rte_memzone *mz_tx = NULL;
+    int ret;
 
     if (name == NULL)
         return -EINVAL;
 
-    dev = (struct rte_eth_dev *)rte_eth_dev_allocated(name);
+    /* Secondary: release only the local ethdev slot, never hw or shared memory. */
+    if (hns5_is_secondary()) {
+        if (dev != NULL)
+            rte_eth_dev_release_port(dev);
+        return 0;
+    }
+
     if (dev == NULL)
         return -EINVAL;
 
-    /*
-     * Stop the wire side first, otherwise the PPE keeps queueing received
-     * frames while we drain and the queue ends up full again: that residue is
-     * exactly what the next run has to drop, because its buffers belong to a
-     * pool that is gone by then.
-     *
-     * The order matters: link down -> drain -> stop. Draining must still happen
-     * before hns5_eth_dev_stop() calls hidrv_poe_clear_group(), which unbinds
-     * the VCPU and would make the reads fail with POE_GET_GROUP_FAIL.
-     */
-    (void)hns5_eth_dev_set_link_down(dev);
-    rte_delay_us(2000);                     /* let in-flight frames land */
-    hns5_eth_drain_stale_msgs(dev, true);
+    /* A dead secondary must not leak the port: stop it, then release. */
+    ret = hns5_eth_dev_stop(dev);
+    if (ret != 0) {
+        hns5_err(dev, "failed to stop port:%u, abort remove, ret:%d\n",
+                 dev->data->port_id, ret);
+        return ret;
+    }
 
-    /*
-     * Releasing the PPE pool may make MAM return some of the buffers it
-     * pre-requested ("vpool 预申请 buffer", controlled by
-     * ndrv_ppe_mam_vf_set_vlp_enable) for that pool. Those buffers belong to
-     * the pool that is being destroyed, so consume them here instead of leaving
-     * them for the next process, which could no longer translate them.
-     *
-     * Note: this is buffer pre-request, not the CPU rte_prefetch0()/stash
-     * prefetch (pref_ind/pref_pattern) which only pulls cache lines of an
-     * already allocated buffer and never changes ownership.
-     */
-    (void)hns5_eth_dev_close(dev);
-    rte_delay_us(3000);
-    hns5_eth_drain_stale_msgs(dev, true);
+    /* remove may happen without a prior close; return the bp_ppe slot here too */
+    (void)hns5_poe_bp_grp_release(dev);
 
-    (void)hns5_eth_dev_stop(dev);
-
-    /*
-     * Re-initialize the BMU last. Releasing the PPE pool above makes the
-     * hardware return the buffers it had pre-requested for this pool into the
-     * BMU free list; those buffers belong to a pool that is gone, so without a
-     * reset here the next process would be handed 24~26 dead addresses for its
-     * first packets and lose them.
-     *
-     * The release is asynchronous: the PPE finishes returning the buffers some
-     * time after set_vlp_enable(0). Resetting immediately would let those
-     * returns land in the already-reset free list, which is exactly what the
-     * next process then pops. Wait for the hardware first; applications that
-     * call rte_eth_dev_close() themselves (testpmd) do not hit this because
-     * their close happens seconds before the process exits.
-     */
-    rte_delay_ms(50);
-    hns5_bmu_hw_reset();
-
-    /* rte_eth_dev_release_port() frees dev->data and the queue/mac arrays, so
-     * nothing may touch dev (or its data) afterwards. The private queue
-     * memzones this driver used to create are gone: DPDK 22.11 lets ethdev
-     * allocate and free those arrays itself. */
     rte_eth_dev_release_port(dev);
+    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);
+    mz_rx = rte_memzone_lookup(dev_name);
+    if (mz_rx != NULL)
+        rte_memzone_free(mz_rx);
+    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, dev->data->port_id);
+    mz_tx = rte_memzone_lookup(dev_name);
+    if (mz_tx != NULL)
+        rte_memzone_free(mz_tx);
     return 0;
 }
 
@@ -1685,13 +2130,11 @@ int hns5_set_ppe_bypass_mode(uint8_t port_id, enum hidrv_ppe_bypass_mode mode)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     int ret;
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
 
-    if (mode != HIDRV_PPE_LSW_MODE && mode != HIDRV_PPE_BYPASS_MODE) {
+    if (mode != HIDRV_PPE_LSW_MODE && mode != HIDRV_PPE_BYPASS_MODE)
         return -EINVAL;
-    }
 
     ret = hidrv_ppe_pf_set_bypass(priv->ppe_pf_devid, priv->param.mport_id, HIDRV_PPE_DIR_RX,
         priv->param.cport_id, mode);
@@ -1707,13 +2150,6 @@ int hns5_set_ppe_bypass_mode(uint8_t port_id, enum hidrv_ppe_bypass_mode mode)
         return ret;
     }
 
-    hns5_info(dev,
-        "[PPE_BYPASS] === PPE BYPASS MODE SET OK ===\n"
-        "  port_id:       %u\n"
-        "  ppe_pf_devid:  %d\n"
-        "  mode:          %u\n",
-        port_id, priv->ppe_pf_devid, mode);
-
     return 0;
 }
 
@@ -1721,16 +2157,12 @@ int hns5_lsw_mac_table_write(uint8_t port_id, struct rte_ether_addr *mac)
 {
     struct rte_eth_dev *dev = &rte_eth_devices[port_id];
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    struct hidrv_lsw_l2_key hidrv_key;
-    struct hidrv_lsw_l2_actn hidrv_actn;
+    struct hidrv_lsw_l2_key hidrv_key = {0};
+    struct hidrv_lsw_l2_actn hidrv_actn = {0};
     int ret;
 
-    if (priv == NULL || mac == NULL) {
+    if (priv == NULL || mac == NULL)
         return -EINVAL;
-    }
-
-    memset(&hidrv_key, 0, sizeof(hidrv_key));
-    memset(&hidrv_actn, 0, sizeof(hidrv_actn));
 
     (void)memcpy(hidrv_key.mac, mac->addr_bytes, HNS5_ETH_ALEN);
     hidrv_key.vlan_id = 0;
@@ -1754,13 +2186,13 @@ int hns5_promiscuous_enable(struct rte_eth_dev *dev)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     int ret;
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
 
-    if (priv->promisc_mode == 1) {
+    HNS5_SECONDARY_EPERM(dev, "promiscuous enable");
+
+    if (priv->promisc_mode == 1)
         return 0;
-    }
 
     priv->promisc_mode = 1;
 
@@ -1771,8 +2203,7 @@ int hns5_promiscuous_enable(struct rte_eth_dev *dev)
         return ret;
     }
 
-    hns5_info(dev, "[PROMISC] port:%u promiscuous mode enabled, set PPE to HIDRV_PPE_BYPASS_MODE\n",
-        dev->data->port_id);
+    hns5_dbg(dev, "port:%u promiscuous mode enabled\n", dev->data->port_id);
 
     return 0;
 }
@@ -1782,39 +2213,24 @@ int hns5_promiscuous_disable(struct rte_eth_dev *dev)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     int ret;
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
 
-    if (priv->promisc_mode == 0) {
+    HNS5_SECONDARY_EPERM(dev, "promiscuous disable");
+
+    if (priv->promisc_mode == 0)
         return 0;
-    }
-
-    hns5_info(dev,
-        "[PROMISC] === DISABLE PROMISCUOUS ===\n"
-        "  port_id:       %u\n"
-        "  mac_addr:      %02x:%02x:%02x:%02x:%02x:%02x\n"
-        "  mport_id:      %u\n"
-        "  cport_id:      %u\n"
-        "  current mode:  %u(PROMISC)\n"
-        "  target mode:   %u(NORMAL)\n",
-        dev->data->port_id,
-        priv->address.addr_bytes[0], priv->address.addr_bytes[1], priv->address.addr_bytes[2],
-        priv->address.addr_bytes[3], priv->address.addr_bytes[4], priv->address.addr_bytes[5],
-        priv->param.mport_id,
-        priv->param.cport_id,
-        priv->promisc_mode,
-        HIDRV_PPE_LSW_MODE);
 
     priv->promisc_mode = 0;
 
     ret = hns5_set_ppe_bypass_mode(dev->data->port_id, HIDRV_PPE_LSW_MODE);
     if (ret != 0) {
-        hns5_err(dev, "failed to set lsx mode, ret:%d\n", ret);
+        hns5_err(dev, "failed to set lsw mode, ret:%d\n", ret);
         priv->promisc_mode = 1;
         return ret;
     }
 
+    hns5_dbg(dev, "port:%u promiscuous mode disabled\n", dev->data->port_id);
     return 0;
 }
 
@@ -1824,9 +2240,10 @@ int hns5_allmulticast_enable(struct rte_eth_dev *dev)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     int ret;
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
+
+    HNS5_SECONDARY_EPERM(dev, "allmulticast enable");
 
     ret = hns5_ppe_lsw_mcast_mode_config(dev, 1);
     if (ret != 0) {
@@ -1834,8 +2251,7 @@ int hns5_allmulticast_enable(struct rte_eth_dev *dev)
         return ret;
     }
 
-    hns5_info(dev, "[MCAST] port:%u allmulticast mode enabled, dmac I/G bit flow added\n",
-        dev->data->port_id);
+    hns5_dbg(dev, "port:%u allmulticast mode enabled\n", dev->data->port_id);
 
     return 0;
 }
@@ -1846,9 +2262,10 @@ int hns5_allmulticast_disable(struct rte_eth_dev *dev)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     int ret;
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
+
+    HNS5_SECONDARY_EPERM(dev, "allmulticast disable");
 
     ret = hns5_ppe_lsw_mcast_mode_config(dev, 0);
     if (ret != 0) {
@@ -1856,8 +2273,7 @@ int hns5_allmulticast_disable(struct rte_eth_dev *dev)
         return ret;
     }
 
-    hns5_info(dev, "[MCAST] port:%u allmulticast mode disabled, dmac I/G bit flow deleted\n",
-        dev->data->port_id);
+    hns5_dbg(dev, "port:%u allmulticast mode disabled\n", dev->data->port_id);
 
     return 0;
 }
@@ -1871,7 +2287,8 @@ RTE_PMD_REGISTER_VDEV(net_hns5, net_hns5_pmd);
 RTE_PMD_REGISTER_PARAM_STRING(net_hns5,
     "port=<0-31>"
     "macport=<0-31>"
-    "share_group=<0-23, excluding 1 and 12>"
+    "share_group=<0-31>"
+    "rxq_mode=<0(queue)|1(group)>"
     "fw_tnl=<0|1>"
     "base_tnl=<0-4095>"
     "hw_txq_id=<N>"
@@ -1879,9 +2296,3 @@ RTE_PMD_REGISTER_PARAM_STRING(net_hns5,
     "mode=<100BASE_FX|1000BASE_X|SGMII|QSGMII|2G5BASE_X|10GBASE_R|FLEXMII_5G2P|FLEXMII_10G2P|FLEXMII_20G2P|\
     FLEXMII_10G4P|FLEXMII_20G4P|5GBASE_R|5GBASE_KR|XAUI|25GBASE_R|40GBASE_R|50GBASE_R|100GBASE_R>"
 );
-
-__rte_internal
-int hns5_net_get_version(void)
-{
-    return 0;
-}
