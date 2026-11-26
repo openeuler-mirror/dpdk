@@ -7,6 +7,8 @@
 #ifndef _HINIC3_PMD_MML_QUEUE
 #define _HINIC3_PMD_MML_QUEUE
 
+#include <rte_common.h>
+
 #define OBJ_Q_INFO   0
 #define OBJ_WQE_INFO 1
 #define OBJ_CQE_INFO 2
@@ -207,7 +209,7 @@ typedef struct tag_l2nic_rx_cqe {
 
 		unsigned int value;
 	} dw7;
-} l2nic_rx_cqe_s;
+} __rte_cache_aligned l2nic_rx_cqe_s;
 
 struct nic_rq_bd_sec {
 	unsigned int pkt_buf_addr_high; /* packet buffer address high */
