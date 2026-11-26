@@ -2,7 +2,7 @@
  * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
  */
 
-#include <rte_ethdev_driver.h>
+#include <ethdev_driver.h>
 #include <rte_io.h>
 #include <rte_malloc.h>
 #include "ndrv_ppe_ppp_pf_api.h"

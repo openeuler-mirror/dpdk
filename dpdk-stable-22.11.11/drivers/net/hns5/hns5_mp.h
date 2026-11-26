@@ -22,7 +22,7 @@ struct hns5_mp_param {
     enum hns5_mp_req_type type;
     uint16_t port_id;
     int result;
-    uint32_t link_status;     /* HNS5_MP_REQ_LSC_EVENT: ETH_LINK_UP/DOWN */
+    uint32_t link_status;     /* HNS5_MP_REQ_LSC_EVENT: RTE_ETH_LINK_UP/DOWN */
 };
 
 int hns5_mp_init_primary(struct rte_eth_dev *dev);

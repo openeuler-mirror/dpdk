@@ -314,56 +314,56 @@ static int hns5_rss_ipv4_ipv6_enable_to_ppe(struct rte_eth_dev *dev)
     uint64_t hf = priv->rss.hf;
     unsigned int ret;
 
-    if (hf & (ETH_RSS_NONFRAG_IPV4_TCP | ETH_RSS_IPV4)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV4_TCP | RTE_ETH_RSS_IPV4)) {
         ipv4_en.tcp.src_ip_en = 1;
         ipv4_en.tcp.dst_ip_en = 1;
         ipv4_en.tcp.src_port_en = 1;
         ipv4_en.tcp.dst_port_en = 1;
     }
-    if (hf & (ETH_RSS_NONFRAG_IPV4_UDP | ETH_RSS_IPV4)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV4_UDP | RTE_ETH_RSS_IPV4)) {
         ipv4_en.udp.src_ip_en = 1;
         ipv4_en.udp.dst_ip_en = 1;
         ipv4_en.udp.src_port_en = 1;
         ipv4_en.udp.dst_port_en = 1;
     }
-    if (hf & (ETH_RSS_NONFRAG_IPV4_SCTP | ETH_RSS_IPV4)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV4_SCTP | RTE_ETH_RSS_IPV4)) {
         ipv4_en.sctp.src_ip_en = 1;
         ipv4_en.sctp.dst_ip_en = 1;
         ipv4_en.sctp.veri_tag_en = 1;
     }
-    if (hf & (ETH_RSS_NONFRAG_IPV4_OTHER | ETH_RSS_IPV4)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV4_OTHER | RTE_ETH_RSS_IPV4)) {
         ipv4_en.non_ipv4.src_ip_en = 1;
         ipv4_en.non_ipv4.dst_ip_en = 1;
         ipv4_en.non_ipv4.prot_en = 1;
     }
-    if (hf & (ETH_RSS_FRAG_IPV4 | ETH_RSS_IPV4)) {
+    if (hf & (RTE_ETH_RSS_FRAG_IPV4 | RTE_ETH_RSS_IPV4)) {
         ipv4_en.frag_prot.src_ip_en = 1;
         ipv4_en.frag_prot.dst_ip_en = 1;
     }
 
-    if (hf & (ETH_RSS_NONFRAG_IPV6_TCP | ETH_RSS_IPV6)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV6_TCP | RTE_ETH_RSS_IPV6)) {
         ipv6_en.tcp.src_ip_en = 1;
         ipv6_en.tcp.dst_ip_en = 1;
         ipv6_en.tcp.src_port_en = 1;
         ipv6_en.tcp.dst_port_en = 1;
     }
-    if (hf & (ETH_RSS_NONFRAG_IPV6_UDP | ETH_RSS_IPV6)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV6_UDP | RTE_ETH_RSS_IPV6)) {
         ipv6_en.udp.src_ip_en = 1;
         ipv6_en.udp.dst_ip_en = 1;
         ipv6_en.udp.src_port_en = 1;
         ipv6_en.udp.dst_port_en = 1;
     }
-    if (hf & (ETH_RSS_NONFRAG_IPV6_SCTP | ETH_RSS_IPV6)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV6_SCTP | RTE_ETH_RSS_IPV6)) {
         ipv6_en.sctp.src_ip_en = 1;
         ipv6_en.sctp.dst_ip_en = 1;
         ipv6_en.sctp.src_veri_tag_en = 1;
     }
-    if (hf & (ETH_RSS_NONFRAG_IPV6_OTHER | ETH_RSS_IPV6)) {
+    if (hf & (RTE_ETH_RSS_NONFRAG_IPV6_OTHER | RTE_ETH_RSS_IPV6)) {
         ipv6_en.non_ipv6.src_ip_en = 1;
         ipv6_en.non_ipv6.dst_ip_en = 1;
         ipv6_en.non_ipv6.next_header_en = 1;
     }
-    if (hf & (ETH_RSS_FRAG_IPV6 | ETH_RSS_IPV6)) {
+    if (hf & (RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_IPV6)) {
         ipv6_en.frag_prot.src_ip_en = 1;
         ipv6_en.frag_prot.dst_ip_en = 1;
     }
@@ -392,7 +392,7 @@ static int hns5_rss_non_ip_enable_to_ppe(struct rte_eth_dev *dev)
     union ndrv_ppe_rss_non_ip_en non_ip_en = {0};
     unsigned int ret;
 
-    if (priv->rss.hf & ETH_RSS_L2_PAYLOAD) {
+    if (priv->rss.hf & RTE_ETH_RSS_L2_PAYLOAD) {
         non_ip_en.dmac_en = 1;
         non_ip_en.smac_en = 1;
         non_ip_en.vlan1_en = 1;

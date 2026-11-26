@@ -9,7 +9,7 @@
 #include <rte_mbuf_ptype.h>
 #include <rte_net.h>
 #include <rte_ethdev.h>
-#include <rte_ethdev_driver.h>
+#include <ethdev_driver.h>
 #include <rte_eal.h>
 #include <rte_malloc.h>
 #include <rte_memcpy.h>
@@ -23,7 +23,7 @@
 #include <rte_alarm.h>
 #include <rte_bitops.h>
 #include <rte_atomic.h>
-#include <rte_ethdev_vdev.h>
+#include <ethdev_vdev.h>
 
 #include "hidrv_subctrl_api.h"
 #include "ndrv_ppe_bd_type.h"
@@ -104,41 +104,41 @@ static const char *g_mag_mode_maps[] = {
 };
 
 static uint32_t g_mag_speed_hidrv_to_rte[] = {
-    [HIDRV_MAG_PORT_SPEED_10M] = ETH_SPEED_NUM_10M,
-    [HIDRV_MAG_PORT_SPEED_100M] = ETH_SPEED_NUM_100M,
-    [HIDRV_MAG_PORT_SPEED_1000M] = ETH_SPEED_NUM_1G,
-    [HIDRV_MAG_PORT_SPEED_2G5] = ETH_SPEED_NUM_2_5G,
-    [HIDRV_MAG_PORT_SPEED_5G] = ETH_SPEED_NUM_5G,
-    [HIDRV_MAG_PORT_SPEED_10G] = ETH_SPEED_NUM_10G,
-    [HIDRV_MAG_PORT_SPEED_12G5] = ETH_SPEED_NUM_NONE,
-    [HIDRV_MAG_PORT_SPEED_25G] = ETH_SPEED_NUM_25G,
-    [HIDRV_MAG_PORT_SPEED_40G] = ETH_SPEED_NUM_40G,
-    [HIDRV_MAG_PORT_SPEED_50G] = ETH_SPEED_NUM_50G,
-    [HIDRV_MAG_PORT_SPEED_100G] = ETH_SPEED_NUM_100G,
-    [HIDRV_MAG_PORT_SPEED_NO_USE] = ETH_SPEED_NUM_UNKNOWN,
+    [HIDRV_MAG_PORT_SPEED_10M] = RTE_ETH_SPEED_NUM_10M,
+    [HIDRV_MAG_PORT_SPEED_100M] = RTE_ETH_SPEED_NUM_100M,
+    [HIDRV_MAG_PORT_SPEED_1000M] = RTE_ETH_SPEED_NUM_1G,
+    [HIDRV_MAG_PORT_SPEED_2G5] = RTE_ETH_SPEED_NUM_2_5G,
+    [HIDRV_MAG_PORT_SPEED_5G] = RTE_ETH_SPEED_NUM_5G,
+    [HIDRV_MAG_PORT_SPEED_10G] = RTE_ETH_SPEED_NUM_10G,
+    [HIDRV_MAG_PORT_SPEED_12G5] = RTE_ETH_SPEED_NUM_NONE,
+    [HIDRV_MAG_PORT_SPEED_25G] = RTE_ETH_SPEED_NUM_25G,
+    [HIDRV_MAG_PORT_SPEED_40G] = RTE_ETH_SPEED_NUM_40G,
+    [HIDRV_MAG_PORT_SPEED_50G] = RTE_ETH_SPEED_NUM_50G,
+    [HIDRV_MAG_PORT_SPEED_100G] = RTE_ETH_SPEED_NUM_100G,
+    [HIDRV_MAG_PORT_SPEED_NO_USE] = RTE_ETH_SPEED_NUM_UNKNOWN,
 };
 
 static uint32_t g_mag_mode_support_speeds[] = {
-    [HIDRV_MAG_PORT_MODE_100BASE_FX] = ETH_LINK_SPEED_100M | ETH_LINK_SPEED_100M_HD,
-    [HIDRV_MAG_PORT_MODE_1000BASE_X] = ETH_LINK_SPEED_1G,
-    [HIDRV_MAG_PORT_MODE_SGMII] = ETH_LINK_SPEED_10M | ETH_LINK_SPEED_10M_HD |
-                                    ETH_LINK_SPEED_100M | ETH_LINK_SPEED_100M_HD | ETH_LINK_SPEED_1G,
-    [HIDRV_MAG_PORT_MODE_QSGMII] = ETH_LINK_SPEED_10M | ETH_LINK_SPEED_10M_HD |
-                                    ETH_LINK_SPEED_100M | ETH_LINK_SPEED_100M_HD | ETH_LINK_SPEED_1G,
-    [HIDRV_MAG_PORT_MODE_2G5BASE_X] = ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_10GBASE_R] = ETH_LINK_SPEED_10G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_5G2P] = ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_10G2P] = ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_20G2P] = ETH_LINK_SPEED_10G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_10G4P] = ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_FLEXMII_20G4P] = ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_5GBASE_R] = ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_5GBASE_KR] = ETH_LINK_SPEED_5G,
-    [HIDRV_MAG_PORT_MODE_XAUI] = ETH_LINK_SPEED_2_5G,
-    [HIDRV_MAG_PORT_MODE_25GBASE_R] = ETH_LINK_SPEED_25G,
-    [HIDRV_MAG_PORT_MODE_40GBASE_R] = ETH_LINK_SPEED_40G,
-    [HIDRV_MAG_PORT_MODE_50GBASE_R] = ETH_LINK_SPEED_50G,
-    [HIDRV_MAG_PORT_MODE_100GBASE_R] = ETH_LINK_SPEED_100G
+    [HIDRV_MAG_PORT_MODE_100BASE_FX] = RTE_ETH_LINK_SPEED_100M | RTE_ETH_LINK_SPEED_100M_HD,
+    [HIDRV_MAG_PORT_MODE_1000BASE_X] = RTE_ETH_LINK_SPEED_1G,
+    [HIDRV_MAG_PORT_MODE_SGMII] = RTE_ETH_LINK_SPEED_10M | RTE_ETH_LINK_SPEED_10M_HD |
+                                    RTE_ETH_LINK_SPEED_100M | RTE_ETH_LINK_SPEED_100M_HD | RTE_ETH_LINK_SPEED_1G,
+    [HIDRV_MAG_PORT_MODE_QSGMII] = RTE_ETH_LINK_SPEED_10M | RTE_ETH_LINK_SPEED_10M_HD |
+                                    RTE_ETH_LINK_SPEED_100M | RTE_ETH_LINK_SPEED_100M_HD | RTE_ETH_LINK_SPEED_1G,
+    [HIDRV_MAG_PORT_MODE_2G5BASE_X] = RTE_ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_10GBASE_R] = RTE_ETH_LINK_SPEED_10G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_5G2P] = RTE_ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_10G2P] = RTE_ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_20G2P] = RTE_ETH_LINK_SPEED_10G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_10G4P] = RTE_ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_FLEXMII_20G4P] = RTE_ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_5GBASE_R] = RTE_ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_5GBASE_KR] = RTE_ETH_LINK_SPEED_5G,
+    [HIDRV_MAG_PORT_MODE_XAUI] = RTE_ETH_LINK_SPEED_2_5G,
+    [HIDRV_MAG_PORT_MODE_25GBASE_R] = RTE_ETH_LINK_SPEED_25G,
+    [HIDRV_MAG_PORT_MODE_40GBASE_R] = RTE_ETH_LINK_SPEED_40G,
+    [HIDRV_MAG_PORT_MODE_50GBASE_R] = RTE_ETH_LINK_SPEED_50G,
+    [HIDRV_MAG_PORT_MODE_100GBASE_R] = RTE_ETH_LINK_SPEED_100G
 };
 
 static enum hidrv_mag_port_speed g_mag_mode_default_speed[] = {
@@ -163,23 +163,23 @@ static enum hidrv_mag_port_speed g_mag_mode_default_speed[] = {
 };
 
 static const struct rte_eth_fec_capa g_speed_fec_capa_tbl[] = {
-    { ETH_SPEED_NUM_5G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { RTE_ETH_SPEED_NUM_5G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { ETH_SPEED_NUM_10G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { RTE_ETH_SPEED_NUM_10G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { ETH_SPEED_NUM_25G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { RTE_ETH_SPEED_NUM_25G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { ETH_SPEED_NUM_40G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { RTE_ETH_SPEED_NUM_40G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 
-    { ETH_SPEED_NUM_100G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
+    { RTE_ETH_SPEED_NUM_100G, RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
                 RTE_ETH_FEC_MODE_CAPA_MASK(RS)},
 };
@@ -226,8 +226,8 @@ static int hns5_eth_dev_set_link_down(struct rte_eth_dev *dev)
     if (ret != 0)
         return ret;
 
-    dev->data->dev_link.link_status = ETH_LINK_DOWN;
-    dev->data->dev_link.link_speed = ETH_SPEED_NUM_UNKNOWN;
+    dev->data->dev_link.link_status = RTE_ETH_LINK_DOWN;
+    dev->data->dev_link.link_speed = RTE_ETH_SPEED_NUM_UNKNOWN;
     return 0;
 }
 
@@ -240,15 +240,15 @@ static int hns5_eth_dev_set_link_up(struct rte_eth_dev *dev)
     if (ret != 0)
         return ret;
     
-    dev->data->dev_link.link_status = ETH_LINK_UP;
+    dev->data->dev_link.link_status = RTE_ETH_LINK_UP;
     if (priv->param.port_speed < RTE_DIM(g_mag_speed_hidrv_to_rte)) {
         dev->data->dev_link.link_speed = g_mag_speed_hidrv_to_rte[priv->param.port_speed];
     } else {
-        dev->data->dev_link.link_speed = ETH_SPEED_NUM_NONE;
+        dev->data->dev_link.link_speed = RTE_ETH_SPEED_NUM_NONE;
     }
     dev->data->dev_link.link_duplex = (priv->param.duplex_mode == HIDRV_MAG_DUPLEX_MODE_FULL) ?
-        ETH_LINK_FULL_DUPLEX : ETH_LINK_HALF_DUPLEX;
-    dev->data->dev_link.link_autoneg = (priv->param.autoneg == 0) ? ETH_LINK_SPEED_FIXED : ETH_LINK_SPEED_AUTONEG;
+        RTE_ETH_LINK_FULL_DUPLEX : RTE_ETH_LINK_HALF_DUPLEX;
+    dev->data->dev_link.link_autoneg = (priv->param.autoneg == 0) ? RTE_ETH_LINK_SPEED_FIXED : RTE_ETH_LINK_SPEED_AUTONEG;
     return 0;
 }
 
@@ -311,7 +311,7 @@ static int hns5_eth_link_update(struct rte_eth_dev *dev, int wait_to_complete __
     }
     if (hns5_eth_link_faulted(priv))
         link_status = HIDRV_MAG_LINK_DOWN;
-    link->link_status = (link_status == HIDRV_MAG_LINK_UP) ? ETH_LINK_UP : ETH_LINK_DOWN;
+    link->link_status = (link_status == HIDRV_MAG_LINK_UP) ? RTE_ETH_LINK_UP : RTE_ETH_LINK_DOWN;
     return 0;
 }
 
@@ -325,21 +325,21 @@ static void hns5_lsc_report_link(struct rte_eth_dev *dev, uint32_t cur_status)
      * enable in the lsc path, otherwise a persistent fault irq may trigger
      * repeated enable/disable and make the link flap.
      */
-    if (cur_status == ETH_LINK_UP) {
+    if (cur_status == RTE_ETH_LINK_UP) {
         if (priv->param.port_speed < RTE_DIM(g_mag_speed_hidrv_to_rte))
             dev->data->dev_link.link_speed = g_mag_speed_hidrv_to_rte[priv->param.port_speed];
         else
-            dev->data->dev_link.link_speed = ETH_SPEED_NUM_NONE;
+            dev->data->dev_link.link_speed = RTE_ETH_SPEED_NUM_NONE;
         dev->data->dev_link.link_duplex = (priv->param.duplex_mode == HIDRV_MAG_DUPLEX_MODE_FULL) ?
-            ETH_LINK_FULL_DUPLEX : ETH_LINK_HALF_DUPLEX;
+            RTE_ETH_LINK_FULL_DUPLEX : RTE_ETH_LINK_HALF_DUPLEX;
         dev->data->dev_link.link_autoneg = (priv->param.autoneg == 0) ?
-            ETH_LINK_FIXED : ETH_LINK_AUTONEG;
+            RTE_ETH_LINK_FIXED : RTE_ETH_LINK_AUTONEG;
     } else {
-        dev->data->dev_link.link_speed = ETH_SPEED_NUM_UNKNOWN;
+        dev->data->dev_link.link_speed = RTE_ETH_SPEED_NUM_UNKNOWN;
     }
 
     hns5_info(dev, "port:%u link status changed to %s\n", dev->data->port_id,
-        (cur_status == ETH_LINK_UP) ? "up" : "down");
+        (cur_status == RTE_ETH_LINK_UP) ? "up" : "down");
 
     /* dev_link is shared; secondaries only need the event to run callbacks. */
     (void)hns5_mp_notify_lsc_event(dev, cur_status);
@@ -449,7 +449,7 @@ static void hns5_intr_lsc_teardown(struct rte_eth_dev *dev)
     (void)hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 0);
 
     do {
-        ret = rte_intr_callback_unregister(&priv->intr_handle, hns5_intr_lsc_handler, dev);
+        ret = rte_intr_callback_unregister(priv->intr_handle, hns5_intr_lsc_handler, dev);
         if (ret >= 0) {
             break;
         } else if (ret == -EAGAIN) {
@@ -468,7 +468,8 @@ static void hns5_intr_lsc_teardown(struct rte_eth_dev *dev)
 
     (void)hidrv_mag_mac_free_irq(priv->mag_pf_devid, priv->intr_fd);
     priv->intr_fd = -1;
-    memset(&priv->intr_handle, 0, sizeof(priv->intr_handle));
+    rte_intr_instance_free(priv->intr_handle);
+    priv->intr_handle = NULL;
 }
 
 static int hns5_intr_lsc_setup(struct rte_eth_dev *dev)
@@ -487,12 +488,16 @@ static int hns5_intr_lsc_setup(struct rte_eth_dev *dev)
         goto start_poll;
     }
 
-    memset(&priv->intr_handle, 0, sizeof(priv->intr_handle));
-    priv->intr_handle.type = RTE_INTR_HANDLE_UIO;
-    priv->intr_handle.fd = priv->intr_fd;
-    priv->intr_handle.uio_cfg_fd = -1;
+    priv->intr_handle = rte_intr_instance_alloc(RTE_INTR_INSTANCE_F_PRIVATE);
+    if (priv->intr_handle == NULL) {
+        hns5_warn(dev, "failed to alloc lsc intr handle, fallback to polling\n");
+        goto free_irq;
+    }
+    (void)rte_intr_fd_set(priv->intr_handle, priv->intr_fd);
+    (void)rte_intr_type_set(priv->intr_handle, RTE_INTR_HANDLE_UIO);
+    (void)rte_intr_dev_fd_set(priv->intr_handle, -1);
 
-    ret = rte_intr_callback_register(&priv->intr_handle, hns5_intr_lsc_handler, dev);
+    ret = rte_intr_callback_register(priv->intr_handle, hns5_intr_lsc_handler, dev);
     if (ret != 0) {
         hns5_warn(dev, "failed to register lsc callback, ret:%d, fallback to polling\n", ret);
         goto free_irq;
@@ -502,7 +507,7 @@ static int hns5_intr_lsc_setup(struct rte_eth_dev *dev)
     ret = hidrv_mag_mac_enable_interrupt(priv->mag_pf_devid, priv->intr_fd, 1);
     if (ret != 0) {
         hns5_warn(dev, "failed to enable lsc interrupt, ret:%d, fallback to polling\n", ret);
-        (void)rte_intr_callback_unregister(&priv->intr_handle, hns5_intr_lsc_handler, dev);
+        (void)rte_intr_callback_unregister(priv->intr_handle, hns5_intr_lsc_handler, dev);
         goto free_irq;
     }
 
@@ -512,7 +517,8 @@ static int hns5_intr_lsc_setup(struct rte_eth_dev *dev)
 free_irq:
     (void)hidrv_mag_mac_free_irq(priv->mag_pf_devid, priv->intr_fd);
     priv->intr_fd = -1;
-    memset(&priv->intr_handle, 0, sizeof(priv->intr_handle));
+    rte_intr_instance_free(priv->intr_handle);
+    priv->intr_handle = NULL;
 
 start_poll:
     /* sync the current status so the first poll only reports a real change */
@@ -936,7 +942,7 @@ static int hns5_eth_dev_start(struct rte_eth_dev *dev)
     real_rxq_num = hns5_rss_real_rxq_num(dev);
     if (real_rxq_num == 0) {
         hns5_warn(dev, "no hardware rx queue, skip rss config\n");
-    } else if ((dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG) ||
+    } else if ((dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG) ||
         (real_rxq_num == 1)) {
         ret = hns5_config_rss(dev);
         if (ret != 0) {
@@ -958,7 +964,7 @@ static int hns5_eth_dev_start(struct rte_eth_dev *dev)
         goto err_undo_txq;
     }
 
-    if (dev_conf->rxmode.offloads & DEV_RX_OFFLOAD_SCATTER)
+    if (dev_conf->rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER)
         dev->data->scattered_rx = true;
     /* Publish the data path only after every fallible step succeeded. */
     dev->rx_pkt_burst = hns5_eth_rx_burst;
@@ -1007,36 +1013,36 @@ err_undo_rxq:
 static int hns5_rte_to_hidrv_port_speed(struct hns5_eth_priv *priv, uint32_t input_speed)
 {
     switch (input_speed) {
-        case ETH_LINK_SPEED_10M_HD:
+        case RTE_ETH_LINK_SPEED_10M_HD:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_10M;
             priv->param.duplex_mode = HIDRV_MAG_DUPLEX_MODE_HALF;
             break;
-        case ETH_LINK_SPEED_10M:
+        case RTE_ETH_LINK_SPEED_10M:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_10M;
             break;
-        case ETH_LINK_SPEED_100M_HD:
+        case RTE_ETH_LINK_SPEED_100M_HD:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_100M;
             priv->param.duplex_mode = HIDRV_MAG_DUPLEX_MODE_HALF;
             break;
-        case ETH_LINK_SPEED_100M:
+        case RTE_ETH_LINK_SPEED_100M:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_100M;
             break;
-        case ETH_LINK_SPEED_1G:
+        case RTE_ETH_LINK_SPEED_1G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_1000M;
             break;
-        case ETH_LINK_SPEED_2_5G:
+        case RTE_ETH_LINK_SPEED_2_5G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_2G5;
             break;
-        case ETH_LINK_SPEED_5G:
+        case RTE_ETH_LINK_SPEED_5G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_5G;
             break;
-        case ETH_LINK_SPEED_10G:
+        case RTE_ETH_LINK_SPEED_10G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_10G;
             break;
-        case ETH_LINK_SPEED_25G:
+        case RTE_ETH_LINK_SPEED_25G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_25G;
             break;
-        case ETH_LINK_SPEED_100G:
+        case RTE_ETH_LINK_SPEED_100G:
             priv->param.port_speed = HIDRV_MAG_PORT_SPEED_100G;
             break;
         default:
@@ -1056,8 +1062,8 @@ static int hns5_vlan_offload_set(struct rte_eth_dev *dev, int mask)
     if (mask == 0)
         return 0;
 
-    if (mask & DEV_RX_OFFLOAD_VLAN_STRIP) {
-        uint8_t strip = (dev->data->dev_conf.rxmode.offloads & DEV_RX_OFFLOAD_VLAN_STRIP) ? 1 : 0;
+    if (mask & RTE_ETH_RX_OFFLOAD_VLAN_STRIP) {
+        uint8_t strip = (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP) ? 1 : 0;
 
         /* Use MAC port egress attr as template to configure CPU port VLAN strip */
         ret = ndrv_ppe_lsw_pf_get_port_egress_attr(priv->ppe_pfhandle,
@@ -1154,7 +1160,7 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
         return -EINVAL;
     }
     priv->param.duplex_mode = HIDRV_MAG_DUPLEX_MODE_FULL;
-    if (dev_conf->link_speeds == ETH_LINK_SPEED_AUTONEG) {
+    if (dev_conf->link_speeds == RTE_ETH_LINK_SPEED_AUTONEG) {
         if (priv->param.port_mode == HIDRV_MAG_PORT_MODE_100BASE_FX || priv->param.port_mode == HIDRV_MAG_PORT_MODE_1000BASE_X ||
             priv->param.port_mode == HIDRV_MAG_PORT_MODE_SGMII || priv->param.port_mode == HIDRV_MAG_PORT_MODE_QSGMII)  {
             priv->param.autoneg = 1;
@@ -1162,12 +1168,12 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
         priv->param.port_speed = g_mag_mode_default_speed[priv->param.port_mode];
     } else {
         // invalid input: speed and autoneg passed together
-        if (!(dev_conf->link_speeds & ETH_LINK_SPEED_FIXED)) {
+        if (!(dev_conf->link_speeds & RTE_ETH_LINK_SPEED_FIXED)) {
             hns5_err(dev, "can not input speed in autoneg mode\n");
             return -EINVAL;
         }
         // invalid input: multiple speeds passed
-        input_speed = dev_conf->link_speeds & ~ETH_LINK_SPEED_FIXED;
+        input_speed = dev_conf->link_speeds & ~RTE_ETH_LINK_SPEED_FIXED;
         if (input_speed & (input_speed - 1)) {
             hns5_err(dev, "can only input one speed\n");
             return -EINVAL;
@@ -1186,7 +1192,7 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
     hns5_info(dev, "mode:%u speed:%u autoneg:%u duplex_mode:%u\n", priv->param.port_mode, priv->param.port_speed,
         priv->param.autoneg, priv->param.duplex_mode);
 
-    if (dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG) {
+    if (dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG) {
         ret = hns5_rss_apply_conf(dev);
         if (ret != 0) {
             hns5_err(dev, "failed to apply RSS conf, ret:%d\n", ret);
@@ -1194,17 +1200,17 @@ static int hns5_eth_dev_configure(struct rte_eth_dev *dev)
         }
     }
 
-    priv->crc_offload = (dev_conf->rxmode.offloads & DEV_RX_OFFLOAD_KEEP_CRC) ? 0 : 1;
+    priv->crc_offload = (dev_conf->rxmode.offloads & RTE_ETH_RX_OFFLOAD_KEEP_CRC) ? 0 : 1;
 
     /* Apply VLAN offload: keep hw consistent with dev_conf when app skips vlan_offload_set */
-    ret = hns5_vlan_offload_set(dev, DEV_RX_OFFLOAD_VLAN_STRIP);
+    ret = hns5_vlan_offload_set(dev, RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
     if (ret != 0) {
         hns5_err(dev, "failed to apply VLAN offload config, ret:%d\n", ret);
         return ret;
     }
 
     /* Configure VLAN insert per txmode offloads, diff against flow table add state */
-    uint8_t vlan_insert_en = (dev_conf->txmode.offloads & DEV_TX_OFFLOAD_VLAN_INSERT) ? 1 : 0;
+    uint8_t vlan_insert_en = (dev_conf->txmode.offloads & RTE_ETH_TX_OFFLOAD_VLAN_INSERT) ? 1 : 0;
     if (vlan_insert_en != priv->vlan_insert_flow_added) {
         ret = hns5_ppe_vlan_insert_config(dev, vlan_insert_en);
         if (ret != 0) {
@@ -1228,11 +1234,11 @@ static int hns5_eth_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_in
     dev_info->max_rx_queues = HNS5_POE_CPU_GRP_QUE_NUM;
     dev_info->max_tx_queues = (uint16_t)HNS5_ETH_MAX_TXQ_NUM;
     dev_info->min_rx_bufsize = 256;     // bmu buf granule 256 bytes
-    dev_info->rx_offload_capa = DEV_RX_OFFLOAD_SCATTER | DEV_RX_OFFLOAD_RSS_HASH |
-                                DEV_RX_OFFLOAD_KEEP_CRC | DEV_RX_OFFLOAD_VLAN_STRIP |
-                                DEV_RX_OFFLOAD_CHECKSUM;
-    dev_info->tx_offload_capa = DEV_TX_OFFLOAD_IPV4_CKSUM | DEV_TX_OFFLOAD_UDP_CKSUM |
-                                DEV_TX_OFFLOAD_TCP_CKSUM | DEV_TX_OFFLOAD_VLAN_INSERT;
+    dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_SCATTER | RTE_ETH_RX_OFFLOAD_RSS_HASH |
+                                RTE_ETH_RX_OFFLOAD_KEEP_CRC | RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
+                                RTE_ETH_RX_OFFLOAD_CHECKSUM;
+    dev_info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
+                                RTE_ETH_TX_OFFLOAD_TCP_CKSUM | RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
     dev_info->dev_capa = 0;
     dev_info->speed_capa = g_mag_mode_support_speeds[priv->param.port_mode];
     /* RSS capability */
@@ -1533,13 +1539,13 @@ static int hns5_eth_flow_ctrl_get(struct rte_eth_dev *dev, struct rte_eth_fc_con
         return ret;
     }
     if (pause_rx_enable == 0 && pause_tx_enable == 0) {
-        fc_conf->mode = RTE_FC_NONE;
+        fc_conf->mode = RTE_ETH_FC_NONE;
     } else if (pause_rx_enable == 1 && pause_tx_enable == 0) {
-        fc_conf->mode = RTE_FC_RX_PAUSE;
+        fc_conf->mode = RTE_ETH_FC_RX_PAUSE;
     } else if (pause_rx_enable == 0 && pause_tx_enable == 1) {
-        fc_conf->mode = RTE_FC_TX_PAUSE;
+        fc_conf->mode = RTE_ETH_FC_TX_PAUSE;
     } else {
-        fc_conf->mode = RTE_FC_FULL;
+        fc_conf->mode = RTE_ETH_FC_FULL;
     }
 
     return 0;
@@ -1566,12 +1572,12 @@ static int hns5_eth_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_con
         hns5_err(dev, "failed to hidrv_mag_get_pause_enable, mport:%u dir:tx ret:%d\n", priv->param.mport_id, ret);
         return ret;
     }
-    if (fc_conf->mode == RTE_FC_FULL) {
+    if (fc_conf->mode == RTE_ETH_FC_FULL) {
         rx_enable_set = 1;
         tx_enable_set = 1;
-    } else if (fc_conf->mode == RTE_FC_RX_PAUSE) {
+    } else if (fc_conf->mode == RTE_ETH_FC_RX_PAUSE) {
         rx_enable_set = 1;
-    } else if (fc_conf->mode == RTE_FC_TX_PAUSE) {
+    } else if (fc_conf->mode == RTE_ETH_FC_TX_PAUSE) {
         tx_enable_set = 1;
     }
 
@@ -1599,20 +1605,24 @@ static const char *MZ_RTE_ETH_DEV_TX_QUEUE = "rte_eth_dev_tx_queue";
 
 /**
  * @brief Release RX queue
- * @param rxq  queue ptr from framework, unused
+ * @param dev  ethdev instance
+ * @param rx_queue_id  RX queue index from framework, unused
  */
-static void hns5_eth_rx_queue_release(void *rxq)
+static void hns5_eth_rx_queue_release(struct rte_eth_dev *dev, uint16_t rx_queue_id)
 {
-    (void)rxq;
+    (void)dev;
+    (void)rx_queue_id;
 }
 
 /**
  * @brief Release TX queue
- * @param txq  queue ptr from framework, unused
+ * @param dev  ethdev instance
+ * @param tx_queue_id  TX queue index from framework, unused
  */
-static void hns5_eth_tx_queue_release(void *txq)
+static void hns5_eth_tx_queue_release(struct rte_eth_dev *dev, uint16_t tx_queue_id)
 {
-    (void)txq;
+    (void)dev;
+    (void)tx_queue_id;
 }
 
 /* Packet types recognized on the driver RX path (aligned with hns5_l3_l4_to_ptype L3/L4 maps) */
@@ -1671,7 +1681,7 @@ static const struct eth_dev_ops hns5_eth_dev_ops = {
     .fec_get = hns5_eth_fec_get,
     .fec_set = hns5_eth_fec_set,
     .mtu_set = hns5_eth_dev_mtu_set,
-    .filter_ctrl = hns5_dev_filter_ctrl,   // flow table (rte_flow)
+    .flow_ops_get = hns5_dev_flow_ops_get,   // flow table (rte_flow)
     /* VLAN offload */
     .vlan_offload_set = hns5_vlan_offload_set,
     .vlan_pvid_set = hns5_vlan_pvid_set,
@@ -1748,6 +1758,7 @@ static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
     data = dev->data;
     priv = data->dev_private;
     priv->intr_fd = -1; /* lsc irq not requested yet */
+    priv->intr_handle = NULL;
 
     data->mac_addrs = &priv->address;
     snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);

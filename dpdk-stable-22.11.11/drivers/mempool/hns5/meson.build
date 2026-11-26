@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+# Copyright(c) 2017 Cavium, Inc
 
 if not is_linux or not dpdk_conf.get('RTE_ARCH_64')
     build = false
@@ -7,10 +7,10 @@ if not is_linux or not dpdk_conf.get('RTE_ARCH_64')
     subdir_done()
 endif
 
-includes += include_directories('../../../lib/librte_ethdev')
-includes += include_directories('../../../lib/librte_net')
-includes += include_directories('../../../lib/librte_meter')
-includes += include_directories('../../../lib/librte_eal/include')
+includes += include_directories('../../../lib/ethdev')
+includes += include_directories('../../../lib/net')
+includes += include_directories('../../../lib/meter')
+includes += include_directories('../../../lib/eal/include')
 includes += include_directories('../../net/hns5/dependency/hidrv')
 includes += include_directories('../../net/hns5/dependency/native')
 
@@ -27,6 +27,5 @@ hidrv_dep = declare_dependency(
         '-Wl,-rpath,' + so_dir
     ]
 )
-deps += ['mbuf', 'bus_pci']
-# Only add the dependency object; do not mix in strings
+deps += ['mbuf', 'bus_vdev', 'cryptodev']
 ext_deps  += hidrv_dep

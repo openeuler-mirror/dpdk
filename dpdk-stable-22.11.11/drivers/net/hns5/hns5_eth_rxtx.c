@@ -65,7 +65,7 @@
 #define HNS5_ETH_CLEAR_PPE_BD(bd)      dcbz_64((void *)(bd))
 #define HNS5_POE_INVALID_SOURCE_PORT   (0x7f)
 
-#define HNS5_TX_CKSUM_OFFLOAD_MASK (PKT_TX_IPV4 | PKT_TX_IPV6 | PKT_TX_L4_MASK)
+#define HNS5_TX_CKSUM_OFFLOAD_MASK (RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IPV6 | RTE_MBUF_F_TX_L4_MASK)
 #define HNS5_L2_LEN_UNIT 2
 #define HNS5_L3_LEN_UNIT 4
 #define HNS5_L4_LEN_UNIT 4
@@ -115,16 +115,16 @@ static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd
 
 static __rte_always_inline int hns5_txd_L3_enable_checksum(void *txd_head, struct rte_mbuf *pkt) {
     ppe_tx_desc_t* ppe_txd_head = (ppe_tx_desc_t*)txd_head;
-    if (pkt->ol_flags & PKT_TX_IPV4) {
+    if (pkt->ol_flags & RTE_MBUF_F_TX_IPV4) {
         ppe_txd_head->head.l3_len = pkt->l3_len / HNS5_L3_LEN_UNIT;
-        if (unlikely(pkt->ol_flags & PKT_TX_IP_CKSUM)) {
+        if (unlikely(pkt->ol_flags & RTE_MBUF_F_TX_IP_CKSUM)) {
             ppe_txd_head->head.l3t = HNS5_L3T_IPV4;
             ppe_txd_head->head.l3_cs = 1;
         } else {
             ppe_txd_head->head.l3t = 0x3;
             ppe_txd_head->head.l3_cs = 0;
         }
-    } else if (pkt->ol_flags & PKT_TX_IPV6) {
+    } else if (pkt->ol_flags & RTE_MBUF_F_TX_IPV6) {
         ppe_txd_head->head.l3_len = pkt->l3_len / HNS5_L3_LEN_UNIT;
         ppe_txd_head->head.l3t = HNS5_L3T_IPV6;
         ppe_txd_head->head.l3_cs = 0;
@@ -136,14 +136,14 @@ static __rte_always_inline int hns5_txd_L4_enable_checksum(void *txd_head, struc
     ppe_tx_desc_t* ppe_txd_head = (ppe_tx_desc_t*)txd_head;
     uint8_t l4t;
 
-    switch (pkt->ol_flags & PKT_TX_L4_MASK) {
-        case PKT_TX_TCP_CKSUM:
+    switch (pkt->ol_flags & RTE_MBUF_F_TX_L4_MASK) {
+        case RTE_MBUF_F_TX_TCP_CKSUM:
             l4t = HNS5_L4T_TCP;
             break;
-        case PKT_TX_UDP_CKSUM:
+        case RTE_MBUF_F_TX_UDP_CKSUM:
             l4t = HNS5_L4T_UDP;
             break;
-        case PKT_TX_SCTP_CKSUM:
+        case RTE_MBUF_F_TX_SCTP_CKSUM:
             l4t = HNS5_L4T_SCTP;
             break;
         default:
@@ -596,10 +596,10 @@ construct_mbuf_with_poe_msg(const union ndrv_poe_msg *get_msg, ppe_rx_desc_t *rx
     mbuf->data_len = data_len;
     mbuf->pkt_len = pkt_len;
     mbuf->hash.rss = get_msg->packet_msg.vqi;
-    mbuf->ol_flags = (rxd->head.l3e ? PKT_RX_IP_CKSUM_BAD :
-                      PKT_RX_IP_CKSUM_GOOD) |
-                     (rxd->head.l4e ? PKT_RX_L4_CKSUM_BAD :
-                      PKT_RX_L4_CKSUM_GOOD);
+    mbuf->ol_flags = (rxd->head.l3e ? RTE_MBUF_F_RX_IP_CKSUM_BAD :
+                      RTE_MBUF_F_RX_IP_CKSUM_GOOD) |
+                     (rxd->head.l4e ? RTE_MBUF_F_RX_L4_CKSUM_BAD :
+                      RTE_MBUF_F_RX_L4_CKSUM_GOOD);
     mbuf->packet_type = hns5_l3_l4_to_ptype(rxd->head.l3_id, rxd->head.l4_id);
     *ppmbuf = mbuf;
 

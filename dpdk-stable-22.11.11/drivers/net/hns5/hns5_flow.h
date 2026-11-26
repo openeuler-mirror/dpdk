@@ -6,7 +6,7 @@
 #define _HNS5_FLOW_H_
 
 #include <rte_flow.h>
-#include <rte_ethdev_driver.h>
+#include <ethdev_driver.h>
 #include <rte_flow_driver.h>
 #include "hns5_fdir.h"
 
@@ -42,10 +42,8 @@ struct hns5_filter_info {
     union hns5_filter_conf conf;
 };
 
-int hns5_dev_filter_ctrl(struct rte_eth_dev *dev,
-                         enum rte_filter_type filter_type,
-                         enum rte_filter_op filter_op,
-                         void *arg);
+int hns5_dev_flow_ops_get(struct rte_eth_dev *dev,
+                          const struct rte_flow_ops **ops);
 int hns5_flow_init(struct rte_eth_dev *dev);
 void hns5_flow_uninit(struct rte_eth_dev *dev);
 

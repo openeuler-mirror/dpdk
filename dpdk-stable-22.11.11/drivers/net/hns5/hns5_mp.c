@@ -116,7 +116,7 @@ hns5_mp_secondary_handle(const struct rte_mp_msg *mp_msg, const void *peer)
         /* Primary is the only link sensor: just report the status carried here. */
         hns5_log_info("port %u link status changed to %s\n",
             dev->data->port_id,
-            (param->link_status == ETH_LINK_UP) ? "up" : "down");
+            (param->link_status == RTE_ETH_LINK_UP) ? "up" : "down");
         return 0;
     default:
         /* Reply an error so the primary does not wait for the full timeout */

@@ -1,7 +1,3 @@
-/* SPDX-License-Identifier: BSD-3-Clause
- * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
- */
-
 
 #ifndef _HNS5_MEMPOOL_H_
 #define _HNS5_MEMPOOL_H_
@@ -130,5 +126,30 @@ static __rte_always_inline uint32_t hns5_get_lcore_id(void)
 }
 
 void __rte_internal hns5_mp_clean_addr_trans_tbl(void);
+
+/**
+ * @brief Re-initialize the BMU hardware (PF + VF), dropping all pool state
+ *
+ * Used on the net driver's teardown path: releasing the PPE pool makes the
+ * hardware return the buffers it pre-allocated into the BMU free list, and
+ * those buffers belong to a pool that is being destroyed. Resetting here keeps
+ * them from being handed out to the next process.
+ */
+void __rte_internal hns5_bmu_hw_reset(void);
+
+/**
+ * @brief Log the physical->virtual block ranges currently registered
+ *
+ * Diagnostic helper: makes it possible to tell whether an address reported as
+ * "ppe rxd fail" simply was never injected by this process.
+ */
+void __rte_internal hns5_bmu_dump_addr_trans(const char *tag);
+
+/**
+ * @brief Read back the first registered block range (for diagnostics)
+ * @return 0 when a block is registered, -ENOENT otherwise
+ */
+int __rte_internal hns5_bmu_get_first_blk(uint64_t *phys, uint64_t *virt,
+                                          uint64_t *size);
 
 #endif /* _HNS5_MEMPOOL_H_ */

@@ -7,10 +7,10 @@ if not is_linux or not dpdk_conf.get('RTE_ARCH_64')
     subdir_done()
 endif
 
-includes += include_directories('../../../lib/librte_ethdev')
-includes += include_directories('../../../lib/librte_net')
-includes += include_directories('../../../lib/librte_meter')
-includes += include_directories('../../../lib/librte_eal/include')
+includes += include_directories('../../../lib/ethdev')
+includes += include_directories('../../../lib/net')
+includes += include_directories('../../../lib/meter')
+includes += include_directories('../../../lib/eal/include')
 includes += include_directories('dependency/hidrv')
 includes += include_directories('dependency/native')
 includes += include_directories('../../mempool/hns5')
@@ -41,6 +41,6 @@ hidrv_dep = declare_dependency(
         '-Wl,-rpath,' + so_dir
     ]
 )
-deps += ['mbuf', 'bus_pci', 'mempool_hns5']
+deps += ['mbuf', 'bus_vdev', 'mempool_hns5']
 # Add only the dependency object, do not mix in strings
 ext_deps  += hidrv_dep

@@ -7,7 +7,7 @@
 
 #include <rte_eal.h>
 #include <rte_ethdev.h>
-#include <rte_ethdev_driver.h>
+#include <ethdev_driver.h>
 #include <rte_spinlock.h>
 
 #include "native.h"
@@ -237,7 +237,7 @@ struct hns5_eth_priv {
     handle mag_handle;
     /* link status interrupts */
     int intr_fd;                        /* LSC中断fd，小于0表示未申请 */
-    struct rte_intr_handle intr_handle; /* LSC中断句柄 */
+    struct rte_intr_handle *intr_handle; /* LSC中断句柄 */
     uint32_t last_link_status;          /* 已上报的链路状态 */
     int alarm_cancel;                   /* teardown flag, accessed via __atomic */
     /* promiscuous mode */

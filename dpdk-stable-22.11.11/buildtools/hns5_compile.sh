@@ -199,8 +199,12 @@ placeholder_stub() {
 
 rebuild_stub() {   # $1: build dir
     local objs syms undef defined
+    # pmd objects are included on purpose: crypto/hns5's probe calls
+    # hidrv_set_log_level and only hns5_crypto_pmd.c references it, so
+    # filtering pmd out would leave the symbol unstubbed and the crypto
+    # driver would fail to link.
     objs=$(find "$1/drivers" -name '*.c.o' \( -path '*net_hns5*' -o -path '*mempool_hns5*' -o -path '*crypto_hns5*' \) \
-           | grep -v 'pmd\.c\.o' || true)
+           || true)
     [ -n "$objs" ] || die "no hns5 objects found in $1 for stub generation"
     undef=$(nm $objs | awk '$1=="U"||$2=="U"{print $NF}' | sed 's/@.*//' | sort -u)
     defined=$(nm $objs | grep -E '^[0-9a-f]+ [TDBRWC] ' | awk '{print $3}' | sed 's/@.*//' | sort -u)
@@ -285,7 +289,7 @@ main() {
     # 1) compile only the hns5 objects
     local obj_targets
     obj_targets=$(ninja -C "$BUILD_DIR" -t targets all 2>/dev/null \
-        | awk -F: '$1 ~ /(net_hns5|mempool_hns5|crypto_hns5).*\.c\.o$/ && $1 !~ /pmd\.c\.o$/ {print $1}' \
+        | awk -F: '$1 ~ /(net_hns5|mempool_hns5|crypto_hns5).*\.c\.o$/ {print $1}' \
         | sort -u)
     [ -n "$obj_targets" ] || die "no hns5 object targets found in ninja manifest"
     ninja -C "$BUILD_DIR" $obj_targets || die "failed to compile hns5 objects"

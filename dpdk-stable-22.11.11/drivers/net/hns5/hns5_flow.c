@@ -1210,23 +1210,14 @@ static const struct rte_flow_ops hns5_flow_ops = {
     .isolate = NULL,
 };
 
-int hns5_dev_filter_ctrl(struct rte_eth_dev *dev,
-                         enum rte_filter_type filter_type,
-                         enum rte_filter_op filter_op,
-                         void *arg)
+int hns5_dev_flow_ops_get(struct rte_eth_dev *dev,
+                          const struct rte_flow_ops **ops)
 {
     /* Secondary refuses the whole rte_flow API: it writes shared hw tables. */
     HNS5_SECONDARY_EPERM(dev, "rte_flow ops");
 
-    switch (filter_type) {
-    case RTE_ETH_FILTER_GENERIC:
-        if (filter_op != RTE_ETH_FILTER_GET)
-            return -EINVAL;
-        *(const void **)arg = &hns5_flow_ops;
-        return 0;
-    default:
-        return -EINVAL;
-    }
+    *ops = &hns5_flow_ops;
+    return 0;
 }
 
 int hns5_flow_init(struct rte_eth_dev *dev)

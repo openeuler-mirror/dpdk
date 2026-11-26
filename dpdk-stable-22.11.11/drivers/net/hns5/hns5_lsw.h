@@ -6,7 +6,7 @@
 #define _HNS5_LSW_H_
 
 #include <rte_ethdev.h>
-#include <rte_ethdev_driver.h>
+#include <ethdev_driver.h>
 
 #include "hns5_eth.h"
 
