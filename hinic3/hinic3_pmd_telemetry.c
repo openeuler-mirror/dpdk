@@ -24,7 +24,7 @@ hinic3_get_mbox_info(struct rte_eth_dev *eth_dev, struct mbox_cnt_info *mbox_cnt
 	}
 
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
-	if (nic_dev == NULL) {
+	if (nic_dev == NULL || nic_dev->hwdev == NULL || nic_dev->hwdev->func_to_func == NULL) {
 		PMD_DRV_LOG(ERR, "Get nic device failed.");
 		return -1;
 	}

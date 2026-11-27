@@ -1359,5 +1359,6 @@ void hinic3_func_to_func_free(struct hinic3_hwdev *hwdev)
 	(void)hinic3_mutex_destroy(&func_to_func->msg_send_mutex);
 	rte_free(func_to_func->save_mbox);
 	rte_free(func_to_func);
+	hwdev->func_to_func = NULL;
 }
 
