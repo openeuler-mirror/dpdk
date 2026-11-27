@@ -3339,6 +3339,8 @@ en_vport_fail:
 	rte_delay_ms(DEV_START_DELAY_MS);
 	for (i = 0; i < nic_dev->num_rqs; i++) {
 		rxq = nic_dev->rxqs[i];
+		if (rxq == NULL || rxq->is_hairpin)
+			continue;
 		hinic3_remove_rq_from_rx_queue_list(nic_dev, rxq->q_id);
 		hinic3_free_rxq_mbufs(rxq);
 		hinic3_dev_rx_queue_intr_disable(eth_dev, rxq->q_id);
