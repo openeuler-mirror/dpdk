@@ -4223,6 +4223,15 @@ static int hinic3_get_eeprom(__rte_unused struct rte_eth_dev *dev, struct rte_de
 {
 #define MAX_BUF_OUT_LEN 2048
 
+	/* The MML lib writes up to MAX_BUF_OUT_LEN bytes into info->data,
+	 * so the caller-provided buffer must be at least that large.
+	 */
+	if (info->length < MAX_BUF_OUT_LEN) {
+		PMD_DRV_LOG(ERR, "Invalid eeprom buffer length %u, require >= %d",
+			    info->length, MAX_BUF_OUT_LEN);
+		return -EINVAL;
+	}
+
 	return hinic3_pmd_mml_lib(info->data, info->offset, info->data,
 		&info->length, MAX_BUF_OUT_LEN);
 }
