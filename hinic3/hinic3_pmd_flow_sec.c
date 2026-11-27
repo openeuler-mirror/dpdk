@@ -1091,7 +1091,7 @@ hinic3_sec_fdir_tcam_key_init_ipv6_ipv6(struct rte_eth_dev *dev,
 		HINIC3_32_UPPER_16_BITS(sec_fdir->key_mask.ipv6.dst_ip[3]);
 	key_mask->outer_dip3_l =
 		HINIC3_32_LOWER_16_BITS(sec_fdir->key_mask.ipv6.dst_ip[3]);
-	key_mask->outer_dip3_l =
+	key_mask->outer_dip1_l =
 		HINIC3_32_LOWER_16_BITS(sec_fdir->key_mask.ipv6.dst_ip[1]);
 	key_mask->outer_dip1_h =
 		(u8)((sec_fdir->key_mask.ipv6.dst_ip[1] >> 16) & 0xFF);
