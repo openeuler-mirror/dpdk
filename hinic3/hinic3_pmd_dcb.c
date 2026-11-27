@@ -545,7 +545,11 @@ hinic3_configure_dcb_hw(struct hinic3_nic_dev *nic_dev, u8 dcb_en)
 		nic_dev->dcb->dcb_on = 0;
 		return err;
 	}
-
+	if (user_cos_num != 0 && nic_dev->num_sqs < user_cos_num) {
+		PMD_DRV_LOG(ERR, "tx queues(%u) is less than user cos num(%u).",
+			nic_dev->num_sqs, user_cos_num);
+		return -EINVAL
+	}
 	memcpy(&nic_dev->dcb->wanted_dcb_cfg, hw_dcb_cfg,
 	       sizeof(struct hinic3_dcb_config));
 
