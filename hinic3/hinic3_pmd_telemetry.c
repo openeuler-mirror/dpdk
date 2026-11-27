@@ -2,6 +2,7 @@
  * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd
  */
 
+#include <string.h>
 #include <rte_os.h>
 #include <rte_telemetry.h>
 #include "base/hinic3_compat.h"
@@ -44,6 +45,7 @@ static int
 hinic3_telemetry_info(const char *cmd __rte_unused, const char *params __rte_unused, struct rte_tel_data *d)
 {
 	struct rte_eth_dev *eth_dev = NULL;
+	struct rte_eth_dev_info dev_info;
 	struct rte_tel_data *i_data = NULL;
 	struct rte_tel_data *func_data = NULL;
 	struct mbox_cnt_info mbox_cnt;
@@ -55,6 +57,10 @@ hinic3_telemetry_info(const char *cmd __rte_unused, const char *params __rte_unu
 	for (i = 0; i < RTE_MAX_ETHPORTS; i++) {
 		/* Skip if port is unused */
 		if (!rte_eth_dev_is_valid_port(i))
+			continue;
+
+		if (rte_eth_dev_info_get(i, &eth_dev_info) != 0 ||
+			strcmp(eth_dev_info.driver_name, "net_hinic3") != 0)
 			continue;
 
 		eth_dev = &rte_eth_devices[i];
