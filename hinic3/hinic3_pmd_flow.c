@@ -1071,6 +1071,7 @@ static enum rte_flow_item_type sec_first_items[] = {
 	HINIC3_FLOW_ITEM_TYPE_TCP,
 	HINIC3_FLOW_ITEM_TYPE_UDP,
 	HINIC3_FLOW_ITEM_TYPE_VXLAN,
+	HINIC3_FLOW_ITEM_TYPE_VXLAN_GPE,
 	HINIC3_FLOW_ITEM_TYPE_GENEVE
 };
 
@@ -1085,8 +1086,35 @@ static enum rte_flow_item_type sec_l3_next_items[] = {
 	HINIC3_FLOW_ITEM_TYPE_UDP
 };
 
+/*
+ * IP tunnel: the first (outer) IP may be followed by the second IP, a GRE
+ * header or L4.
+ */
+static enum rte_flow_item_type sec_ipip_first_ip_next_items[] = {
+	HINIC3_FLOW_ITEM_TYPE_TCP,
+	HINIC3_FLOW_ITEM_TYPE_UDP,
+	HINIC3_FLOW_ITEM_TYPE_IPV4,
+	HINIC3_FLOW_ITEM_TYPE_IPV6,
+	HINIC3_FLOW_ITEM_TYPE_GRE
+};
+
+/*
+ * After the second (inner) IP only L4 is allowed.
+ */
+static enum rte_flow_item_type sec_ipip_second_ip_next_items[] = {
+	HINIC3_FLOW_ITEM_TYPE_TCP,
+	HINIC3_FLOW_ITEM_TYPE_UDP
+};
+
+/* GRE must be followed by an inner IP. */
+static enum rte_flow_item_type sec_gre_next_items[] = {
+	HINIC3_FLOW_ITEM_TYPE_IPV4,
+	HINIC3_FLOW_ITEM_TYPE_IPV6
+};
+
 static enum rte_flow_item_type sec_l4_next_items[] = {
 	HINIC3_FLOW_ITEM_TYPE_VXLAN,
+	HINIC3_FLOW_ITEM_TYPE_VXLAN_GPE,
 	HINIC3_FLOW_ITEM_TYPE_GENEVE
 };
 
@@ -1113,17 +1141,22 @@ hinic3_item_in_step(enum rte_flow_item_type type,
 }
 
 static bool
-hinic3_match_sec_pattern(const struct rte_flow_item *pattern)
+hinic3_match_sec_pattern(const struct rte_flow_item *pattern,
+			 bool is_sem_fdir)
 {
 	const struct rte_flow_item *item = pattern;
 	enum rte_flow_item_type *items = sec_first_items;
 	size_t count = RTE_DIM(sec_first_items);
+	u8 ip_num = 0;
 
 	for (; item->type != HINIC3_FLOW_ITEM_TYPE_END; item++) {
 		if (item->type == HINIC3_FLOW_ITEM_TYPE_VOID)
 			continue;
 
 		if (!hinic3_item_in_step(item->type, items, count))
+			return false;
+
+		if (item->type == HINIC3_FLOW_ITEM_TYPE_VXLAN_GPE && !is_sem_fdir)
 			return false;
 
 		switch (item->type) {
@@ -1134,8 +1167,17 @@ hinic3_match_sec_pattern(const struct rte_flow_item *pattern)
 			break;
 		case HINIC3_FLOW_ITEM_TYPE_IPV4:
 		case HINIC3_FLOW_ITEM_TYPE_IPV6:
-			items = sec_l3_next_items;
-			count = RTE_DIM(sec_l3_next_items);
+			if (!is_sem_fdir) {
+				items = sec_l3_next_items;
+				count = RTE_DIM(sec_l3_next_items);
+			} else if (ip_num == 0) {
+				items = sec_ipip_first_ip_next_items;
+				count = RTE_DIM(sec_ipip_first_ip_next_items);
+			} else {
+				items = sec_ipip_second_ip_next_items;
+				count = RTE_DIM(sec_ipip_second_ip_next_items);
+			}
+			ip_num++;
 			break;
 		case HINIC3_FLOW_ITEM_TYPE_TCP:
 		case HINIC3_FLOW_ITEM_TYPE_UDP:
@@ -1143,10 +1185,23 @@ hinic3_match_sec_pattern(const struct rte_flow_item *pattern)
 			count = RTE_DIM(sec_l4_next_items);
 			break;
 		case HINIC3_FLOW_ITEM_TYPE_VXLAN:
+		case HINIC3_FLOW_ITEM_TYPE_VXLAN_GPE:
 		case HINIC3_FLOW_ITEM_TYPE_GENEVE:
 			items = sec_tunnel_next_items;
 			count = RTE_DIM(sec_tunnel_next_items);
 			break;
+		case HINIC3_FLOW_ITEM_TYPE_GRE: {
+			const struct rte_flow_item *next = item + 1;
+
+			while (next->type == HINIC3_FLOW_ITEM_TYPE_VOID)
+				next++;
+			if (next->type != HINIC3_FLOW_ITEM_TYPE_IPV4 &&
+			    next->type != HINIC3_FLOW_ITEM_TYPE_IPV6)
+				return false;
+			items = sec_gre_next_items;
+			count = RTE_DIM(sec_gre_next_items);
+			break;
+		}
 		default:
 			return false;
 		}
@@ -1186,11 +1241,15 @@ static hinic3_parse_filter_t hinic3_find_parse_filter_func(struct rte_eth_dev *d
 		if (hinic3_match_pattern(pattern_ethertype, pattern))
 			return hinic3_flow_parse_ethertype_filter;
 
-		if (hinic3_match_sec_pattern(pattern))
+		/*
+		 * IP-in-IP, GRE and VXLAN-GPE are only supported by the semantic
+		 * rule path; the SP620 SEC fallback must not select these patterns.
+		 */
+		if (hinic3_match_sec_pattern(pattern, true))
 			parse_filter = hinic3_flow_parse_sec_fdir_filter;
 		return parse_filter;
 	case HINIC3_FDIR_MODE_SEC:
-		if (hinic3_match_sec_pattern(pattern))
+		if (hinic3_match_sec_pattern(pattern, false))
 			parse_filter = hinic3_flow_parse_sec_fdir_filter;
 		return parse_filter;
 	default:
