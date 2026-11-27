@@ -4774,6 +4774,10 @@ static void hinic3_txq_info_get(struct rte_eth_dev *dev, uint16_t queue_id,
 {
 	struct hinic3_txq *txq = dev->data->tx_queues[queue_id];
 
+	if (txq == NULL) {
+		PMD_DRV_LOG(ERR, "txq is NULL for queue_id %u", queue_id);
+		return;
+	}
 	txq_qinfo->nb_desc = txq->q_depth;
 }
 
