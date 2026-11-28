@@ -3080,21 +3080,29 @@ static int hinic3_dev_start_qpool(struct rte_eth_dev *eth_dev)
 
 	hinic3_get_func_rx_buf_size(nic_dev);
 	err = hinic3_get_kernel_mtu(eth_dev);
-	if (err)
+	if (err) {
+		PMD_DRV_LOG(ERR, "Get kernel mtu failed, dev_name: %s",
+			    eth_dev->data->name);
 		return err;
+	}
 
 	/* reset rx and tx queue */
 	hinic3_reset_rx_queue(eth_dev);
 	hinic3_reset_tx_queue(eth_dev);
 
 	/* Init txq and rxq context */
-	hinic3_flush_assign_qps_res(nic_dev->hwdev);
+	err = hinic3_flush_assign_qps_res(nic_dev->hwdev);
+	if (err) {
+		PMD_DRV_LOG(ERR, "Flush assign qp resources failed, dev_name: %s",
+			    eth_dev->data->name);
+		return err;
+	}
 
 	err = hinic3_init_qp_ctxts(nic_dev);
 	if (err) {
 		PMD_DRV_LOG(ERR, "Init qp context failed, dev_name: %s",
 			    eth_dev->data->name);
-		goto init_qp_fail;
+		return err;
 	}
 
 	/* Set rx configuration: rss/checksum/rxmode/lro */
@@ -3154,9 +3162,6 @@ scatter_mtu_conflict:
 	hinic3_remove_rxtx_configure(eth_dev);
 
 	hinic3_free_qp_ctxts(nic_dev->hwdev);
-
-init_qp_fail:
-	hinic3_copy_mempool_uninit(nic_dev);
 
 	return err;
 }

@@ -537,6 +537,10 @@ int hinic3_flush_assign_qps_res(void *hwdev)
 	sq_res.func_id = hinic3_global_func_id(hwdev);
 	sq_res.qp_num = nic_dev->num_sqs;
 	for (q_id = 0; q_id < nic_dev->num_sqs; q_id++) {
+		if (nic_dev->txqs[q_id] == NULL) {
+			PMD_DRV_LOG(ERR, "txq%u is NULL", q_id);
+			return -EINVAL;
+		}
 		sq_res.qp[q_id] = nic_dev->txqs[q_id]->local_qid;
 	}
 
