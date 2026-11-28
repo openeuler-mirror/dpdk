@@ -34,6 +34,11 @@ hinic3_dbg_get_rq_info(void *hwdev, uint16_t q_id,
 	rq_info->q_id = q_id;
 	rxq = nic_dev->rxqs[q_id];
 
+	if (rxq == NULL || rxq->is_hairpin == false) {
+		PMD_DRV_LOG(ERR, "rxq is NULL or hairpin, q_id: %u\n", q_id);
+		return -EFAULT;
+	}
+
 	rq_info->hw_pi = (u16)cpu_to_be16(*(rxq->pi_virt_addr));
 	rq_info->ci = rxq->cons_idx & rxq->q_mask;
 	rq_info->sw_pi = rxq->prod_idx & rxq->q_mask;
@@ -55,15 +60,19 @@ hinic3_dbg_get_rx_cqe_info(void *hwdev, uint16_t q_id, uint16_t idx, void *buf_o
 {
 	struct hinic3_hwdev *dev = (struct hinic3_hwdev *)hwdev;
 	struct hinic3_nic_dev *nic_dev = (struct hinic3_nic_dev *)dev->dev_handle;
+	struct hinic3_rxq *rxq = NULL;
 
 	if (*out_size < sizeof(struct hinic3_rq_cqe))
 		return -EINVAL;
 
-	if (q_id >= nic_dev->num_rqs || idx >= nic_dev->rxqs[q_id]->q_depth)
+	if (q_id >= nic_dev->num_rqs)
 		return -EFAULT;
 
-	(void)memcpy(buf_out, (void *)&(nic_dev->rxqs[q_id]->rx_cqe[idx]),
-		     sizeof(struct hinic3_rq_cqe));
+	rxq = nic_dev->rxqs[q_id];
+	if (rxq == NULL || idx >= rxq->q_depth)
+		return -EFAULT;
+
+	(void)memcpy(buf_out, (void *)&(rxq->rx_cqe[idx]), sizeof(struct hinic3_rq_cqe));
 	*out_size = sizeof(struct hinic3_rq_cqe);
 
 	return 0;
@@ -85,6 +94,11 @@ hinic3_dbg_get_sq_info(void *dev, u16 q_id,
 
 	sq_info->q_id = q_id;
 	txq = nic_dev->txqs[q_id];
+
+	if (txq == NULL || txq->is_hairpin == false) {
+		PMD_DRV_LOG(ERR, "txq is NULL or hairpin, q_id: %u\n", q_id);
+		return -EFAULT;
+	}
 
 	sq_info->pi = txq->prod_idx & txq->q_mask;
 	sq_info->ci = txq->cons_idx & txq->q_mask;
@@ -118,10 +132,14 @@ hinic3_dbg_get_sq_wqe_info(void *dev, u16 q_id, u16 idx, u16 wqebb_cnt, u8 *wqe,
 	}
 
 	txq = nic_dev->txqs[q_id];
+	if (txq == NULL || txq->is_hairpin == false) {
+		PMD_DRV_LOG(ERR, "txq is NULL or hairpin, q_id: %u\n", q_id);
+		return -EFAULT;
+	}
 	if ((u32)idx + (u32)wqebb_cnt > (u32)txq->q_depth) {
 		return -EFAULT;
 	}
-	copy_len = (size_t)wqebb_cnt << txq->wqebb_shift;
+	copy_len = wqebb_cnt << txq->wqebb_shift;
 	if (copy_len > *wqe_size) {
 		PMD_DRV_LOG(ERR, "SQ WQE copy len %zu exceeds buf size %u\n",
 			    copy_len, *wqe_size);
@@ -154,13 +172,17 @@ hinic3_dbg_get_rq_wqe_info(void *dev, u16 q_id, u16 idx, u16 wqebb_cnt, u8 *wqe,
 	}
 
 	rxq = nic_dev->rxqs[q_id];
+	if (rxq == NULL || rxq->is_hairpin == false) {
+		PMD_DRV_LOG(ERR, "rxq is NULL or hairpin, q_id: %u\n", q_id);
+		return -EFAULT;
+	}
 	if (idx + wqebb_cnt > rxq->q_depth) {
 		return -EFAULT;
 	}
 
-	copy_len = (size_t)wqebb_cnt << rxq->wqebb_shift;
+	copy_len = wqebb_cnt << rxq->wqebb_shift;
 	if (copy_len > *wqe_size) {
-		PMD_DRV_LOG(ERR, "RQ WQE copy len %u exceeds buf size %u\n",
+		PMD_DRV_LOG(ERR, "RQ WQE copy len %zu exceeds buf size %u\n",
 			    copy_len, *wqe_size);
 		return -EINVAL;
 	}

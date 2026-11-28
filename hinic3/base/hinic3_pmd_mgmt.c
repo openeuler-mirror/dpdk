@@ -405,5 +405,6 @@ void hinic3_pf_to_mgmt_free(struct hinic3_hwdev *hwdev)
 	free_msg_buf(pf_to_mgmt);
 	hinic3_mutex_destroy(&pf_to_mgmt->sync_msg_mutex);
 	rte_free(pf_to_mgmt);
+	hwdev->pf_to_mgmt = NULL;
 }
 
