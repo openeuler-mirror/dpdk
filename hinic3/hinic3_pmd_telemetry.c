@@ -59,8 +59,8 @@ hinic3_telemetry_info(const char *cmd __rte_unused, const char *params __rte_unu
 		if (!rte_eth_dev_is_valid_port(i))
 			continue;
 
-		if (rte_eth_dev_info_get(i, &eth_dev_info) != 0 ||
-			strcmp(eth_dev_info.driver_name, "net_hinic3") != 0)
+		if (rte_eth_dev_info_get(i, &dev_info) != 0 ||
+			strcmp(dev_info.driver_name, "net_hinic3") != 0)
 			continue;
 
 		eth_dev = &rte_eth_devices[i];
