@@ -91,16 +91,38 @@ static int dpak_mempool_create(struct dpak_mempool *mp, uint32_t ele_size, uint3
         return -1;
     }
 
+    if (ele_count == 0) {
+        HINIC3_LOG(ERR, AGENT, "Memory pool element count can not be 0, mempool create failed!");
+        return -1;
+    }
+
     uint32_t need_size = dpak_mp_align_up(ele_size + MP_CK_HEADER_LEN);
-    ret = dpak_mp_insert_blocks(mp, need_size, ele_count, module_id);
-    if (ret != 0) {
-        HINIC3_LOG(ERR, AGENT, "Init block failed, err is %d!", ret);
-        return ret;
+    /*
+     * hinic3_calloc() rejects a single request larger than HINIC3_ALLOC_SIZE_MAX, so split the
+     * elements into blocks of the same size that each stay within the limit.  All blocks must
+     * hold per_block_ele_count elements, because dpak_mp_find_block() and dpak_mempool_flush()
+     * compute every block's range from it.
+     */
+    uint32_t blk_ele_max = HINIC3_ALLOC_SIZE_MAX / need_size;
+    if (blk_ele_max == 0) {
+        HINIC3_LOG(ERR, AGENT, "Memory pool element size %u exceeds the block limit!", need_size);
+        return -1;
+    }
+    uint32_t blk_num = ele_count / blk_ele_max + ((ele_count % blk_ele_max) != 0);
+    uint32_t blk_ele_count = ele_count / blk_num + ((ele_count % blk_num) != 0);
+
+    for (uint32_t i = 0; i < blk_num; i++) {
+        /* On failure the caller destroys the pool, which frees the blocks inserted so far. */
+        ret = dpak_mp_insert_blocks(mp, need_size, blk_ele_count, module_id);
+        if (ret != 0) {
+            HINIC3_LOG(ERR, AGENT, "Init block %u of %u failed, err is %d!", i + 1, blk_num, ret);
+            return ret;
+        }
     }
 
     mp->ele_size = ele_size;
     mp->ele_need_size = need_size;
-    mp->per_block_ele_count = ele_count;
+    mp->per_block_ele_count = blk_ele_count;
     ret = pthread_mutex_init(&mp->lock, NULL);
     if (ret != 0) {
         HINIC3_LOG(ERR, AGENT, "Init lock failed. errno is %d!", ret);

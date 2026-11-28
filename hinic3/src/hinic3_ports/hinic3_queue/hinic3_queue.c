@@ -63,13 +63,17 @@ hinic3_queue_valid(struct hinic3_queue *queue)
     if (HINIC3_UNLIKELY(queue->dpdk_port_id == INVALID_DPDK_PORT_ID))
         return -EINVAL;
 
-    if (queue->type == HINIC3_TX_QUEUE)
-        return 0;
-
-    if (g_virtual_queue_mode_enabled == false)
-        return hinic3_standard_queue_valid(queue->variant.stdqueue);
-    else
-        return hinic3_virtual_queue_valid(queue->variant.virtqueue);
+    /* 按队列类型校验，虚拟队列模式下bond的upcall队列仍是硬件标准队列 */
+    switch (queue->type) {
+        case HINIC3_TX_QUEUE:
+            return 0;
+        case HINIC3_STANDARD_RX_QUEUE:
+            return hinic3_standard_queue_valid(queue->variant.stdqueue);
+        case HINIC3_VIRTUAL_RX_QUEUE:
+            return hinic3_virtual_queue_valid(queue->variant.virtqueue);
+        default:
+            return -EINVAL;
+    }
 }
 
 int
@@ -135,8 +139,12 @@ hinic3_queue_get_hiovs_queue_id(struct hinic3_queue *queue)
     if (hinic3_queue_valid(queue) != 0)
         return INVALID_UPCALL_QUEUE_ID;
 
-    if (g_virtual_queue_mode_enabled == false)
-        return queue->variant.stdqueue->hiovs_queue_id;
-    else
-        return queue->variant.virtqueue->physical_queue->hiovs_queue_id;
+    switch (queue->type) {
+        case HINIC3_STANDARD_RX_QUEUE:
+            return queue->variant.stdqueue->hiovs_queue_id;
+        case HINIC3_VIRTUAL_RX_QUEUE:
+            return queue->variant.virtqueue->physical_queue->hiovs_queue_id;
+        default:
+            return INVALID_UPCALL_QUEUE_ID;
+    }
 }

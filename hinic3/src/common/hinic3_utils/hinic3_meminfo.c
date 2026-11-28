@@ -9,7 +9,6 @@
 #include "hinic3_meminfo.h"
 
 #define HINIC3_CALLOC_DEFAULT_NUM 1
-#define HINIC3_ALLOC_SIZE_MAX (1 << 30)
 
 static struct hinic3_mem_statistics g_mem_statistics = { 0 };
 
@@ -68,13 +67,14 @@ void *hinic3_calloc(size_t num, size_t size, enum hinic3_module module_id)
     size_t total_size = num * size;
 
     if (total_size > HINIC3_ALLOC_SIZE_MAX) {
-        HINIC3_LOG(ERR, AGENT, "Failed to allocate %" PRIu64 " bytes, exceeded 1 GB, module_id: %d!", size, module_id);
+        HINIC3_LOG(ERR, AGENT, "Failed to allocate %zu * %zu bytes, exceeded 1 GB, module_id: %d!",
+            num, size, module_id);
         return NULL;
     }
 
     ptr = calloc(HINIC3_CALLOC_DEFAULT_NUM, sizeof(struct hinic3_module_id) + total_size);
     if (ptr == NULL) {
-        HINIC3_LOG(ERR, AGENT, "Failed to allocate %" PRIu64 " bytes, module_id: %d!", size, module_id);
+        HINIC3_LOG(ERR, AGENT, "Failed to allocate %zu * %zu bytes, module_id: %d!", num, size, module_id);
         return NULL;
     }
     hinic3_mark_mem_header(ptr, module_id);

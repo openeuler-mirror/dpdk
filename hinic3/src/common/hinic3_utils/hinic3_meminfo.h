@@ -10,6 +10,9 @@
 #include "hinic3_mutex.h"
 #include "hinic3_flow_agent_enum.h"
 
+/* Upper bound of a single hinic3_malloc() or hinic3_calloc() request. */
+#define HINIC3_ALLOC_SIZE_MAX (1 << 30)
+
 struct hinic3_module_id {
     enum hinic3_module module_id;
 } __attribute__((__aligned__(8)));
