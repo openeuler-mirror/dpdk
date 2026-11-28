@@ -523,11 +523,19 @@ int hinic3_init_qp_ctxts(void *dev)
 			return err;
 		}
 
-		if (nic_dev->num_rqs != 0)
-			rq_depth = ((u32)nic_dev->rxqs[0]->q_depth) << nic_dev->rxqs[0]->wqe_type;
+		if (nic_dev->num_rqs != 0) {
+			for (qid = 0; qid < nic_dev->num_rqs; qid++) {
+				if(nic_dev->rxqs[qid] != NULL)
+					rq_depth = ((u32)nic_dev->rxqs[0]->q_depth) << nic_dev->rxqs[0]->wqe_type;
+			}
+		}
 
-		if (nic_dev->num_sqs != 0)
-			sq_depth = nic_dev->txqs[0]->q_depth;
+		if (nic_dev->num_sqs != 0) {
+			for (qid = 0; qid < nic_dev->num_sqs; qid++) {
+				if(nic_dev->txqs[qid] != NULL)
+					sq_depth = nic_dev->txqs[qid]->q_depth;
+			}
+		}
 
 		err = hinic3_set_root_ctxt(hwdev, rq_depth, sq_depth, nic_dev->rx_buff_len);
 		if (err) {

@@ -34,13 +34,13 @@ static int
 get_tx_wqe_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 		void *buf_out, uint16_t *out_size)
 {
-	struct hinic_wqe_info *wqe_info = (struct hinic_wqe_info *)buf_in;
+	struct hinic3_wqe_info *wqe_info = (struct hinic3_wqe_info *)buf_in;
 	uint16_t q_id = (uint16_t)wqe_info->q_id;
 	uint16_t idx = (uint16_t)wqe_info->wqe_id;
 	uint16_t wqebb_cnt = (uint16_t)wqe_info->wqebb_cnt;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(struct hinic_wqe_info)) {
+	if (in_size != sizeof(struct hinic3_wqe_info)) {
 		return -UDA_EINVAL;
 	}
 
@@ -65,13 +65,13 @@ static int
 get_rx_wqe_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 		void *buf_out, uint16_t *out_size)
 {
-	struct hinic_wqe_info *wqe_info = (struct hinic_wqe_info *)buf_in;
+	struct hinic3_wqe_info *wqe_info = (struct hinic3_wqe_info *)buf_in;
 	uint16_t q_id = (uint16_t)wqe_info->q_id;
 	uint16_t idx = (uint16_t)wqe_info->wqe_id;
 	uint16_t wqebb_cnt = (uint16_t)wqe_info->wqebb_cnt;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(struct hinic_wqe_info)) {
+	if (in_size != sizeof(struct hinic3_wqe_info)) {
 		return -UDA_EINVAL;
 	}
 
@@ -84,12 +84,12 @@ get_rx_cqe_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 {
 	if (buf_in == NULL || buf_out == NULL || out_size == NULL)
 		return -UDA_EINVAL;
-	struct hinic_wqe_info *wqe_info = (struct hinic_wqe_info *)buf_in;
+	struct hinic3_wqe_info *wqe_info = (struct hinic3_wqe_info *)buf_in;
 	uint16_t q_id = (uint16_t)wqe_info->q_id;
 	uint16_t idx = (uint16_t)wqe_info->wqe_id;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(struct hinic_wqe_info)) {
+	if (in_size != sizeof(struct hinic3_wqe_info)) {
 		return -UDA_EINVAL;
 	}
 

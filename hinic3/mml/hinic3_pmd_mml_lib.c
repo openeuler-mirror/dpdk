@@ -68,7 +68,7 @@ lib_tx_wqe_info_get(struct tool_target target,
 		    struct nic_sq_info *sq_info, int sq_id, int wqe_id, void *nwqe, int nwqe_size)
 {
 	struct msg_module msg_to_kernel;
-	struct hinic_wqe_info wqe = {0};
+	struct hinic3_wqe_info wqe = {0};
 
 	if (sq_info->sq_wqebb_size == 0) {
 		PMD_DRV_LOG(ERR, "sq_wqebb_size is zero");
@@ -81,7 +81,7 @@ lib_tx_wqe_info_get(struct tool_target target,
 
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	fill_ioctl_msg_hd(&msg_to_kernel, SEND_TO_NIC_DRIVER, TX_WQE_INFO,
-			  (unsigned int)(sizeof(struct hinic_wqe_info)), nwqe_size,
+			  (unsigned int)(sizeof(struct hinic3_wqe_info)), nwqe_size,
 			  target.dev_name, target.bus_num);
 	msg_to_kernel.in_buf = (void *)&wqe;
 
@@ -107,7 +107,7 @@ lib_rx_wqe_info_get(struct tool_target target,
 		    struct nic_rq_info *rq_info, int rq_id, int wqe_id, void *nwqe, int nwqe_size)
 {
 	struct msg_module msg_to_kernel;
-	struct hinic_wqe_info wqe = {0};
+	struct hinic3_wqe_info wqe = {0};
 
 	if (rq_info->rq_wqebb_size == 0) {
 		PMD_DRV_LOG(ERR, "rq_wqebb_size is zero");
@@ -120,7 +120,7 @@ lib_rx_wqe_info_get(struct tool_target target,
 
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	fill_ioctl_msg_hd(&msg_to_kernel, SEND_TO_NIC_DRIVER, RX_WQE_INFO,
-			  (unsigned int)(sizeof(struct hinic_wqe_info)), nwqe_size,
+			  (unsigned int)(sizeof(struct hinic3_wqe_info)), nwqe_size,
 			  target.dev_name, target.bus_num);
 	msg_to_kernel.in_buf = (void *)&wqe;
 
@@ -132,14 +132,14 @@ lib_rx_cqe_info_get(struct tool_target target, __rte_unused struct nic_rq_info *
 		    int rq_id, int wqe_id, void *nwqe, int nwqe_size)
 {
 	struct msg_module msg_to_kernel;
-	struct hinic_wqe_info wqe = {0};
+	struct hinic3_wqe_info wqe = {0};
 
 	wqe.wqe_id = wqe_id;
 	wqe.q_id = rq_id;
 
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	fill_ioctl_msg_hd(&msg_to_kernel, SEND_TO_NIC_DRIVER, RX_CQE_INFO,
-			  (unsigned int)(sizeof(struct hinic_wqe_info)), nwqe_size,
+			  (unsigned int)(sizeof(struct hinic3_wqe_info)), nwqe_size,
 			  target.dev_name, target.bus_num);
 	msg_to_kernel.in_buf = (void *)&wqe;
 
