@@ -392,6 +392,11 @@ hinic3_vf_fillout_indir_tbl(struct hinic3_nic_dev *nic_dev, u8 num_cos, u32 *ind
 			qp_num = dcb->hw_dcb_cfg.cos_qp_num[cur_cos];
 		}
 
+		if (qp_num == 0) {
+			PMD_DRV_LOG(ERR, "Cos qp num is 0, skip fillout indir tbl group");
+			continue;
+		}
+
 		for (k = 0; k < group_size; k++) {
 			indir[i] = start_qid + k % qp_num;
 			indir[i + vf_indir_num] = start_qid + k % qp_num;
@@ -437,6 +442,11 @@ hinic3_fillout_indir_tbl(struct hinic3_nic_dev *nic_dev, u8 num_cos, u32 *indir)
 		} else {
 			start_qid = dcb->hw_dcb_cfg.cos_qp_offset[cur_cos];
 			qp_num = dcb->hw_dcb_cfg.cos_qp_num[cur_cos];
+		}
+
+		if (qp_num == 0) {
+			PMD_DRV_LOG(ERR, "Cos qp num is 0, skip fillout indir tbl group");
+			continue;
 		}
 
 		for (k = 0; k < group_size; k++)
