@@ -56,9 +56,6 @@ hinic3_dbg_get_rx_cqe_info(void *hwdev, uint16_t q_id, uint16_t idx, void *buf_o
 	struct hinic3_hwdev *dev = (struct hinic3_hwdev *)hwdev;
 	struct hinic3_nic_dev *nic_dev = (struct hinic3_nic_dev *)dev->dev_handle;
 
-	if (buf_out == NULL || out_size == NULL)
-		return -EINVAL;
-
 	if (*out_size < sizeof(struct hinic3_rq_cqe))
 		return -EINVAL;
 
@@ -112,6 +109,7 @@ hinic3_dbg_get_sq_wqe_info(void *dev, u16 q_id, u16 idx, u16 wqebb_cnt, u8 *wqe,
 	struct hinic3_txq *txq = NULL;
 	void *src_wqe = NULL;
 	u32 offset;
+	size_t copy_len;
 
 	if (q_id >= nic_dev->num_sqs) {
 		PMD_DRV_LOG(ERR, "Inputting tx queue id is larger than actual tx queue number, qid: %d, num_sqs: %d\n",
@@ -123,14 +121,19 @@ hinic3_dbg_get_sq_wqe_info(void *dev, u16 q_id, u16 idx, u16 wqebb_cnt, u8 *wqe,
 	if ((u32)idx + (u32)wqebb_cnt > (u32)txq->q_depth) {
 		return -EFAULT;
 	}
+	copy_len = (size_t)wqebb_cnt << txq->wqebb_shift;
+	if (copy_len > *wqe_size) {
+		PMD_DRV_LOG(ERR, "SQ WQE copy len %zu exceeds buf size %u\n",
+			    copy_len, *wqe_size);
+		return -EINVAL;
+	}
 
 	src_wqe = (void *)txq->queue_buf_vaddr;
 	offset = (u32)idx << txq->wqebb_shift;
 
-	(void)memcpy((void *)wqe, (void *)((u8 *)src_wqe + offset),
-		     (size_t)((u32)wqebb_cnt << txq->wqebb_shift));
+	(void)memcpy((void *)wqe, (void *)((u8 *)src_wqe + offset), copy_len);
 
-	*wqe_size = (u16)((u32)wqebb_cnt << txq->wqebb_shift);
+	*wqe_size = (u16)copy_len;
 	return 0;
 }
 
@@ -142,8 +145,7 @@ hinic3_dbg_get_rq_wqe_info(void *dev, u16 q_id, u16 idx, u16 wqebb_cnt, u8 *wqe,
 	struct hinic3_rxq *rxq = NULL;
 	void *src_wqe = NULL;
 	u32 offset;
-	u32 copy_len;
-	u16 buf_size = *wqe_size;
+	size_t copy_len;
 
 	if (q_id >= nic_dev->num_rqs) {
 		PMD_DRV_LOG(ERR, "Inputting rx queue id is larger than actual rx queue number, qid: %d, num_rqs: %d\n",
@@ -156,18 +158,17 @@ hinic3_dbg_get_rq_wqe_info(void *dev, u16 q_id, u16 idx, u16 wqebb_cnt, u8 *wqe,
 		return -EFAULT;
 	}
 
-	copy_len = (u32)wqebb_cnt << rxq->wqebb_shift;
-	if (copy_len > buf_size) {
+	copy_len = (size_t)wqebb_cnt << rxq->wqebb_shift;
+	if (copy_len > *wqe_size) {
 		PMD_DRV_LOG(ERR, "RQ WQE copy len %u exceeds buf size %u\n",
-			    copy_len, buf_size);
+			    copy_len, *wqe_size);
 		return -EINVAL;
 	}
 
 	src_wqe = (void *)rxq->queue_buf_vaddr;
 	offset = (u32)idx << rxq->wqebb_shift;
 
-	(void)memcpy((void *)wqe, (void *)((u8 *)src_wqe + offset),
-		     (size_t)copy_len);
+	(void)memcpy((void *)wqe, (void *)((u8 *)src_wqe + offset), copy_len);
 
 	*wqe_size = (u16)copy_len;
 	return 0;

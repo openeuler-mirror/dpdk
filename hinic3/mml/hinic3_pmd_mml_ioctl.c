@@ -23,9 +23,8 @@ get_tx_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 	uint16_t q_id = *((uint16_t *)buf_in);
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(int)) {
+	if (in_size != sizeof(int))
 		return -UDA_EINVAL;
-	}
 
 	return hinic3_dbg_get_sq_info(nic_dev->hwdev, q_id, buf_out, out_size);
 }
@@ -40,9 +39,8 @@ get_tx_wqe_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 	uint16_t wqebb_cnt = (uint16_t)wqe_info->wqebb_cnt;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(struct hinic3_wqe_info)) {
+	if (in_size != sizeof(struct hinic3_wqe_info))
 		return -UDA_EINVAL;
-	}
 
 	return hinic3_dbg_get_sq_wqe_info(nic_dev->hwdev, q_id, idx, wqebb_cnt, buf_out, out_size);
 }
@@ -54,9 +52,8 @@ get_rx_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 	uint16_t q_id = *((uint16_t *)buf_in);
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(int)) {
+	if (in_size != sizeof(int))
 		return -UDA_EINVAL;
-	}
 
 	return hinic3_dbg_get_rq_info(nic_dev->hwdev, q_id, buf_out, out_size);
 }
@@ -71,9 +68,8 @@ get_rx_wqe_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 	uint16_t wqebb_cnt = (uint16_t)wqe_info->wqebb_cnt;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(struct hinic3_wqe_info)) {
+	if (in_size != sizeof(struct hinic3_wqe_info))
 		return -UDA_EINVAL;
-	}
 
 	return hinic3_dbg_get_rq_wqe_info(nic_dev->hwdev, q_id, idx, wqebb_cnt, buf_out, out_size);
 }
@@ -82,16 +78,13 @@ static int
 get_rx_cqe_info(struct rte_eth_dev *dev, void *buf_in, uint16_t in_size,
 		void *buf_out, uint16_t *out_size)
 {
-	if (buf_in == NULL || buf_out == NULL || out_size == NULL)
-		return -UDA_EINVAL;
 	struct hinic3_wqe_info *wqe_info = (struct hinic3_wqe_info *)buf_in;
 	uint16_t q_id = (uint16_t)wqe_info->q_id;
 	uint16_t idx = (uint16_t)wqe_info->wqe_id;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (in_size != sizeof(struct hinic3_wqe_info)) {
+	if (in_size != sizeof(struct hinic3_wqe_info))
 		return -UDA_EINVAL;
-	}
 
 	return hinic3_dbg_get_rx_cqe_info(nic_dev->hwdev, q_id, idx, buf_out, out_size);
 }
@@ -122,8 +115,16 @@ send_to_nic_driver(struct rte_eth_dev *dev, struct msg_module *nt_msg)
 
 	for (index = 0; index < num_cmds; index++) {
 		if (cmd_type == g_nic_drv_module_cmd_handle[index].drv_cmd_name) {
+			if (nt_msg->in_buf == NULL || nt_msg->out_buf == NULL) {
+				PMD_DRV_LOG(ERR, "In buf or out buf is NULL\n");
+				return -UDA_EINVAL;
+			}
 			err = g_nic_drv_module_cmd_handle[index].drv_func(dev, nt_msg->in_buf, (uint16_t)nt_msg->buf_in_size,
 									  nt_msg->out_buf, (uint16_t *)&nt_msg->buf_out_size);
+			if (err != 0) {
+				PMD_DRV_LOG(ERR, "Send message to driver failed, err: %d\n", err);
+				return err;
+			}
 			break;
 		}
 	}
@@ -144,9 +145,6 @@ hinic3_msg_handle(struct rte_eth_dev *dev, struct msg_module *nt_msg)
 	switch (nt_msg->module) {
 	case SEND_TO_NIC_DRIVER:
 		err = send_to_nic_driver(dev, nt_msg);
-		if (err != 0) {
-			PMD_DRV_LOG(ERR, "Send message to driver failed\n");
-		}
 		break;
 	default:
 		PMD_DRV_LOG(ERR, "Unkown message module: %d\n", nt_msg->module);
