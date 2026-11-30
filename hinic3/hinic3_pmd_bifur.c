@@ -701,14 +701,14 @@ hinic3_bifur_work_pci_pre_probe(struct rte_pci_driver *dr, struct rte_pci_device
 	return 0;
 }
 
-enum MAPPED_DEV_OP_OODE {
+enum MAPPED_DEV_OP_MODE {
 	DEV_ADD = 0x1,
 	DEV_DEL = 0x2,
 	DEV_QUERY = 0x4,
 };
 
 static int
-hinic3_bifur_mapped_dev_op(struct rte_pci_device *mapped_pci_dev, enum MAPPED_DEV_OP_OODE opcode)
+hinic3_bifur_mapped_dev_op(struct rte_pci_device *mapped_pci_dev, enum MAPPED_DEV_OP_MODE opcode)
 {
 	struct hinic3_bifur_mapped_dev *mapped_dev = NULL;
 
@@ -805,7 +805,8 @@ hinic3_bifur_remove_pcidev_pairs(struct rte_pci_device *origin_pci_dev)
 	struct hinic3_bifur_dev_pair *dev_pair = NULL;
 	TAILQ_FOREACH (dev_pair, &g_hinic3_bifur_mgr.pair_list, entries) {
 		if (dev_pair->origin_pci_dev == origin_pci_dev) {
-			hinic3_bifur_pci_unmap_device(dev_pair->work_pci_dev);
+			if (hinic3_bifur_mapped_dev_op(dev_pair->work_pci_dev, DEV_DEL | DEV_QUERY) != 0)
+				hinic3_bifur_pci_unmap_device(dev_pair->work_pci_dev);
 			close(dev_pair->work_func_fd);
 			rte_free(dev_pair->work_pci_dev);
 			TAILQ_REMOVE(&g_hinic3_bifur_mgr.pair_list, dev_pair, entries);
@@ -938,8 +939,12 @@ hinic3_bifur_pre_probe(struct rte_pci_driver *pci_drv, struct rte_pci_device *or
 
 	if (*bifur_action == BIFUR_CONTINUE) {
 		ret = hinic3_bifur_pci_map_device(*work_pci_dev);
+		if (ret != 0)
+			return ret;
 		if (hinic3_bifur_mapped_dev_op(*work_pci_dev, DEV_ADD) != 0) {
-			PMD_DRV_LOG(WARNING, "Record mapped device failed, may cause error while release");
+			PMD_DRV_LOG(ERR, "Record mapped device failed, rollback device map.");
+			hinic3_bifur_pci_unmap_device(*work_pci_dev);
+			return -ENOMEM;
 		}
 	}
 

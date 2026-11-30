@@ -240,6 +240,10 @@ int hinic3_mgmt_msg_aeqe_handler(void *hwdev, u8 *header, u8 size, void *param)
 	}
 
 	pf_to_mgmt = dev->pf_to_mgmt;
+	if (!pf_to_mgmt) {
+		PMD_DRV_LOG(ERR, "pf_to_mgmt is NULL");
+		return -EINVAL;
+	}
 
 	is_send_dir = (HINIC3_MSG_HEADER_GET(*(u64 *)header, DIRECTION) ==
 		       HINIC3_MSG_DIRECT_SEND) ? true : false;
@@ -401,5 +405,6 @@ void hinic3_pf_to_mgmt_free(struct hinic3_hwdev *hwdev)
 	free_msg_buf(pf_to_mgmt);
 	hinic3_mutex_destroy(&pf_to_mgmt->sync_msg_mutex);
 	rte_free(pf_to_mgmt);
+	hwdev->pf_to_mgmt = NULL;
 }
 

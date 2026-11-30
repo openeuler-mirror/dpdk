@@ -20,7 +20,7 @@
 #define CI_TABLE_SIZE(num_qps, pg_sz)	\
 			(RTE_ALIGN((num_qps) * HINIC3_CI_Q_ADDR_SIZE, pg_sz))
 
-#define HINIC3_CI_VADDR(base_addr, q_id)	((u8 *)(base_addr) + \
+#define HINIC3_CI_VADDR(base_addr, q_id)	((volatile u8 *)(base_addr) + \
 						(q_id) * HINIC3_CI_Q_ADDR_SIZE)
 
 #define HINIC3_CI_PADDR(base_paddr, q_id)	((base_paddr) + \

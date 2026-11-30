@@ -525,19 +525,23 @@ int hinic3_flush_assign_qps_res(void *hwdev)
 {
 	struct hinic3_cmd_clear_assign_qp_res sq_res = { 0 };
 	struct hinic3_nic_dev *nic_dev = NULL;
+	struct hinic3_txq *txq = NULL;
 	u16 out_size = sizeof(sq_res), q_id;
 	int err;
 
 	if (!hwdev)
 		return -EINVAL;
 
-	memset(&sq_res, 0, sizeof(sq_res));
-
 	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 	sq_res.func_id = hinic3_global_func_id(hwdev);
 	sq_res.qp_num = nic_dev->num_sqs;
 	for (q_id = 0; q_id < nic_dev->num_sqs; q_id++) {
-		sq_res.qp[q_id] = nic_dev->txqs[q_id]->local_qid;
+		txq = nic_dev->txqs[q_id];
+		if (txq == NULL || txq->is_hairpin) {
+			PMD_DRV_LOG(ERR, "txq%u is NULL or is hairpin", q_id);
+			return -EINVAL;
+		}
+		sq_res.qp[q_id] = txq->local_qid;
 	}
 
 	err = l2nic_msg_to_mgmt_sync(hwdev, HINIC3_NIC_CMD_CLEAR_ASSIGN_QP_RES,

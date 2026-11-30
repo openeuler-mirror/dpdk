@@ -392,6 +392,11 @@ hinic3_vf_fillout_indir_tbl(struct hinic3_nic_dev *nic_dev, u8 num_cos, u32 *ind
 			qp_num = dcb->hw_dcb_cfg.cos_qp_num[cur_cos];
 		}
 
+		if (qp_num == 0) {
+			PMD_DRV_LOG(ERR, "Cos qp num is 0, stop fillout indir tbl");
+			break;
+		}
+
 		for (k = 0; k < group_size; k++) {
 			indir[i] = start_qid + k % qp_num;
 			indir[i + vf_indir_num] = start_qid + k % qp_num;
@@ -439,6 +444,11 @@ hinic3_fillout_indir_tbl(struct hinic3_nic_dev *nic_dev, u8 num_cos, u32 *indir)
 			qp_num = dcb->hw_dcb_cfg.cos_qp_num[cur_cos];
 		}
 
+		if (qp_num == 0) {
+			PMD_DRV_LOG(ERR, "Cos qp num is 0, stop fillout indir tbl");
+			break;
+		}
+
 		for (k = 0; k < group_size; k++)
 			indir[i++] = start_qid + k % qp_num;
 
@@ -453,6 +463,10 @@ hinic3_set_hw_rss_parameters(struct hinic3_nic_dev *nic_dev, u8 rss_en, u8 cos_n
 	int err;
 
 	err = hinic3_rss_set_hash_key(nic_dev->hwdev, nic_dev->rss_key, HINIC3_RSS_KEY_SIZE);
+	if (err) {
+		PMD_DRV_LOG(ERR, "Set rss hash key failed");
+		return err;
+	}
 
 	err = hinic3_rss_get_indir_tbl(nic_dev->hwdev, indirtbl, HINIC3_RSS_INDIR_SIZE);
 	if (err) {
@@ -532,7 +546,7 @@ int
 hinic3_configure_dcb_hw(struct hinic3_nic_dev *nic_dev, u8 dcb_en)
 {
 	int err;
-	u8 user_cos_num = hinic3_get_dev_user_cos_num(nic_dev);
+	u8 user_cos_num;
 	struct hinic3_dcb_config *hw_dcb_cfg = &nic_dev->dcb->hw_dcb_cfg;
 
 	err = init_default_dcb_cfg(nic_dev, hw_dcb_cfg);
@@ -541,7 +555,14 @@ hinic3_configure_dcb_hw(struct hinic3_nic_dev *nic_dev, u8 dcb_en)
 		nic_dev->dcb->dcb_on = 0;
 		return err;
 	}
-
+	/* user cos num is refreshed by init_default_dcb_cfg, read it after. */
+	user_cos_num = hinic3_get_dev_user_cos_num(nic_dev);
+	if (user_cos_num != 0 && nic_dev->num_sqs < user_cos_num) {
+		PMD_DRV_LOG(ERR, "tx queues(%u) is less than user cos num(%u).",
+			nic_dev->num_sqs, user_cos_num);
+		nic_dev->dcb->dcb_on = 0;
+		return -EINVAL;
+	}
 	memcpy(&nic_dev->dcb->wanted_dcb_cfg, hw_dcb_cfg,
 	       sizeof(struct hinic3_dcb_config));
 

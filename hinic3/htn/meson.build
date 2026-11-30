@@ -27,4 +27,4 @@ htn_lib = static_library('spnic_base', sources,
 	dependencies: [static_rte_eal, static_rte_ethdev, static_rte_bus_pci, static_rte_hash],
 	include_directories : includes,
 	c_args: c_args)
-htn_objs = htn_lib.extract_all_objects()
+htn_objs = htn_lib.extract_all_objects(recursive: false)

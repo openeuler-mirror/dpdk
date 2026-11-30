@@ -146,7 +146,7 @@ struct nic_rq_info {
 	unsigned int msix_vector; /* for debug */
 };
 
-struct hinic_wqe_info {
+struct hinic3_mml_wqe_info {
 	int q_id;
 	void *slq_handle;
 	uint32_t wqe_id;

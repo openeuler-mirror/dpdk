@@ -110,7 +110,7 @@ hinic3_pmd_mml_lib(const char *buf_in, uint32_t in_size, char *buf_out, uint32_t
 	}
 
 	argc = cmd_separate(adapter, buf_in, in_size, argv);
-	if (argc < 0) {
+	if (argc <= MAJ_COMMAND_OFFSET) {
 		err = -UDA_FAIL;
 		goto parse_cmd_fail;
 	}

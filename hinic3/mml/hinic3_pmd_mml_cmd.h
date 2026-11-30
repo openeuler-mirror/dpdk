@@ -10,6 +10,7 @@
 
 #define COMMAND_HELP_POSTION(argc)    ((argc) == 1 || (argc) == 2)
 #define COMMAND_VERSION_POSTION(argc) ((argc) == 2)
+#define MAJ_COMMAND_OFFSET	      1
 #define SUB_COMMAND_OFFSET	      2
 
 #define COMMAND_MAX_MAJORS	 128

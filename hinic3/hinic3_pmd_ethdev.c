@@ -3080,21 +3080,29 @@ static int hinic3_dev_start_qpool(struct rte_eth_dev *eth_dev)
 
 	hinic3_get_func_rx_buf_size(nic_dev);
 	err = hinic3_get_kernel_mtu(eth_dev);
-	if (err)
+	if (err) {
+		PMD_DRV_LOG(ERR, "Get kernel mtu failed, dev_name: %s",
+			    eth_dev->data->name);
 		return err;
+	}
 
 	/* reset rx and tx queue */
 	hinic3_reset_rx_queue(eth_dev);
 	hinic3_reset_tx_queue(eth_dev);
 
 	/* Init txq and rxq context */
-	hinic3_flush_assign_qps_res(nic_dev->hwdev);
+	err = hinic3_flush_assign_qps_res(nic_dev->hwdev);
+	if (err) {
+		PMD_DRV_LOG(ERR, "Flush assign qp resources failed, dev_name: %s",
+			    eth_dev->data->name);
+		return err;
+	}
 
 	err = hinic3_init_qp_ctxts(nic_dev);
 	if (err) {
 		PMD_DRV_LOG(ERR, "Init qp context failed, dev_name: %s",
 			    eth_dev->data->name);
-		goto init_qp_fail;
+		return err;
 	}
 
 	/* Set rx configuration: rss/checksum/rxmode/lro */
@@ -3154,9 +3162,6 @@ scatter_mtu_conflict:
 	hinic3_remove_rxtx_configure(eth_dev);
 
 	hinic3_free_qp_ctxts(nic_dev->hwdev);
-
-init_qp_fail:
-	hinic3_copy_mempool_uninit(nic_dev);
 
 	return err;
 }
@@ -3383,6 +3388,8 @@ en_vport_fail:
 	rte_delay_ms(DEV_START_DELAY_MS);
 	for (i = 0; i < nic_dev->num_rqs; i++) {
 		rxq = nic_dev->rxqs[i];
+		if (rxq == NULL || rxq->is_hairpin)
+			continue;
 		hinic3_remove_rq_from_rx_queue_list(nic_dev, rxq->q_id);
 		hinic3_free_rxq_mbufs(rxq);
 		hinic3_dev_rx_queue_intr_disable(eth_dev, rxq->q_id);
@@ -4131,7 +4138,7 @@ static int hinic3_rss_hash_update(struct rte_eth_dev *dev,
 
 	if (rss_conf->rss_key) {
 		err = hinic3_rss_set_hash_key(nic_dev->hwdev, rss_conf->rss_key,
-					      HINIC3_RSS_KEY_SIZE);
+					      rss_conf->rss_key_len);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Set RSS hash key failed");
 			return err;
@@ -4817,6 +4824,10 @@ static void hinic3_txq_info_get(struct rte_eth_dev *dev, uint16_t queue_id,
 {
 	struct hinic3_txq *txq = dev->data->tx_queues[queue_id];
 
+	if (txq == NULL) {
+		PMD_DRV_LOG(ERR, "txq is NULL for queue_id %u", queue_id);
+		return;
+	}
 	txq_qinfo->nb_desc = txq->q_depth;
 }
 

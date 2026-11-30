@@ -492,6 +492,7 @@ int hinic3_init_qp_ctxts(void *dev)
 {
 	struct hinic3_nic_dev *nic_dev = NULL;
 	struct hinic3_hwdev *hwdev = NULL;
+	struct hinic3_rxq *rxq = NULL;
 	struct hinic3_txq *txq = NULL;
 	struct hinic3_sq_attr sq_attr;
 	u32 rq_depth = 0;
@@ -523,11 +524,21 @@ int hinic3_init_qp_ctxts(void *dev)
 			return err;
 		}
 
-		if (nic_dev->num_rqs != 0)
-			rq_depth = ((u32)nic_dev->rxqs[0]->q_depth) << nic_dev->rxqs[0]->wqe_type;
+		if (nic_dev->num_rqs != 0) {
+			for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
+				rxq = nic_dev->rxqs[q_id];
+				if (rxq != NULL && rxq->is_hairpin == false)
+					rq_depth = ((u32)rxq->q_depth) << rxq->wqe_type;
+			}
+		}
 
-		if (nic_dev->num_sqs != 0)
-			sq_depth = nic_dev->txqs[0]->q_depth;
+		if (nic_dev->num_sqs != 0) {
+			for (q_id = 0; q_id < nic_dev->num_sqs; q_id++) {
+				txq = nic_dev->txqs[q_id];
+				if (txq != NULL && txq->is_hairpin == false)
+					sq_depth = txq->q_depth;
+			}
+		}
 
 		err = hinic3_set_root_ctxt(hwdev, rq_depth, sq_depth, nic_dev->rx_buff_len);
 		if (err) {

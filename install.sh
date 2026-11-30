@@ -115,6 +115,7 @@ config_dpdk_19() {
 	disabled_pmds=(
 		CONFIG_RTE_LIBRTE_PMD_AF_PACKET
 		CONFIG_RTE_LIBRTE_PMD_AF_XDP
+		CONFIG_RTE_LIBRTE_PMD_RING
 		CONFIG_RTE_LIBRTE_ARK_PMD
 		CONFIG_RTE_LIBRTE_ATLANTIC_PMD
 		CONFIG_RTE_LIBRTE_AVP_PMD
@@ -558,7 +559,7 @@ build() {
 				meson_flags="$meson_flags -Dplatform=generic"
 			fi
 		fi
-		meson $build_dir $meson_flags -Dbuildtype=$build_type
+		meson setup $build_dir $meson_flags -Dbuildtype=$build_type
 		ninja -C $build_dir
 		echo ""
 		ls -lh $build_dir/drivers/librte_net_${pmd_name}.so

@@ -2,6 +2,7 @@
  * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd
  */
 
+#include <string.h>
 #include <rte_os.h>
 #include <rte_telemetry.h>
 #include "base/hinic3_compat.h"
@@ -23,7 +24,7 @@ hinic3_get_mbox_info(struct rte_eth_dev *eth_dev, struct mbox_cnt_info *mbox_cnt
 	}
 
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
-	if (nic_dev == NULL) {
+	if (nic_dev == NULL || nic_dev->hwdev == NULL || nic_dev->hwdev->func_to_func == NULL) {
 		PMD_DRV_LOG(ERR, "Get nic device failed.");
 		return -1;
 	}
@@ -41,21 +42,25 @@ hinic3_get_mbox_info(struct rte_eth_dev *eth_dev, struct mbox_cnt_info *mbox_cnt
 }
 
 static int
-hinic3_telemetry_info(const char *cmd, const char *params, struct rte_tel_data *d)
+hinic3_telemetry_info(const char *cmd __rte_unused, const char *params __rte_unused, struct rte_tel_data *d)
 {
 	struct rte_eth_dev *eth_dev = NULL;
+	struct rte_eth_dev_info dev_info;
 	struct rte_tel_data *i_data = NULL;
 	struct rte_tel_data *func_data = NULL;
-	struct hinic3_nic_dev *nic_dev = NULL;
 	struct mbox_cnt_info mbox_cnt;
 	uint32_t i;
-	uint8_t n_ports, err;
+	uint8_t err;
 
 	memset(&mbox_cnt, 0, sizeof(struct mbox_cnt_info));
 
 	for (i = 0; i < RTE_MAX_ETHPORTS; i++) {
 		/* Skip if port is unused */
 		if (!rte_eth_dev_is_valid_port(i))
+			continue;
+
+		if (rte_eth_dev_info_get(i, &dev_info) != 0 ||
+			strcmp(dev_info.driver_name, "net_hinic3") != 0)
 			continue;
 
 		eth_dev = &rte_eth_devices[i];
