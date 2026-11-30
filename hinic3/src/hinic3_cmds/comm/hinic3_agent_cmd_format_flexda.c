@@ -167,9 +167,9 @@ static void hinic3_flow_hydra_unit_format_output(const uint8_t* data, uint16_t s
 {
     uint64_t value = 0;
     for (size_t i = 0; i < size && i < sizeof(uint64_t); i++) {
-        value = (value << UINT8_WIDTH) | data[i];
+        value = (value << BITS_PER_BYTE) | data[i];
     }
-    hinic3_ds_put_format(ds, "%u", value);
+    hinic3_ds_put_format(ds, "%"PRIu64, value);
 }
 
 static void hinic3_flow_hydra_info_format_output(const uint8_t* dump_data,
