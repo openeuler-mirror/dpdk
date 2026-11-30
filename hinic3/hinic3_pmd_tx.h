@@ -111,7 +111,6 @@ struct hinic3_wqe_info {
 	u8 cpy_mbuf_cnt;
 	u8 wrapped;
 	u8 owner;
-	u16 last_cpy_mbuf_usable;
 
 	struct hinic3_queue_info queue_info;
 	struct hinic3_offload_info offload_info;
