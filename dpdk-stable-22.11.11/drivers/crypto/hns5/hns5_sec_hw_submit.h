@@ -33,9 +33,9 @@ int hns5_sec_submit_inbuf(struct hns5_sec_runtime *r, struct rte_mbuf *mbuf,
 
 /*
  * Lock-free completion attribution: read the packed owner entry ((qp id + 1) << 16
- * | ring slot) that the enqueue stored in the application mbuf's SA region, given
- * the completion's PPE physical address. Returns 0 when the address is not a
- * translatable BMU buffer. No shared table or lock.
+ * | ring slot) that the enqueue stored in the application mbuf's registered
+ * dynfield, given the completion's PPE physical address. Returns 0 when the
+ * address is not a translatable BMU buffer. No shared table or lock.
  */
 uint32_t hns5_sec_zc_entry_from_pa(uint64_t pa);
 

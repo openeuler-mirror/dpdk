@@ -448,8 +448,29 @@ purge_stale_poe_packets(struct hns5_sec_runtime *p)
 			 groups[i], stats.cur_pkt_cnt);
 		if (hidrv_poe_clear_group((uint32_t)p->poe_vf, p->vcpu,
 					  groups[i]) != 0) {
-			HNS5_LOG(WARNING, "clear_group(%u) failed", groups[i]);
-			left += stats.cur_pkt_cnt;
+			/*
+			 * hidrv_poe_clear_group only accepts CPU groups; the submit
+			 * group is an ACC group and is rejected. Try draining it
+			 * directly via get_grp_msg (best effort) so a Ctrl-C during
+			 * submission does not wedge the engine until reboot.
+			 */
+			union ndrv_poe_msg msg;
+			unsigned int drained = 0;
+			unsigned int budget = stats.cur_pkt_cnt + 64;
+
+			while (drained < budget &&
+			       ndrv_poe_vf_get_grp_msg(p->poe_vf_handle, p->vcpu,
+						       groups[i], &msg) == 0U)
+				drained++;
+			if (drained != 0) {
+				HNS5_LOG(NOTICE, "drained %u stale packet(s) from "
+					 "group %u via get_grp_msg",
+					 drained, groups[i]);
+				cleared += drained;
+			} else {
+				HNS5_LOG(WARNING, "clear_group(%u) failed", groups[i]);
+				left += stats.cur_pkt_cnt;
+			}
 		} else {
 			cleared += stats.cur_pkt_cnt;
 		}
@@ -1001,8 +1022,10 @@ hns5_sec_qp_counters_dump(struct hns5_sec_runtime *r)
 		if (qp->cache_hits == 0 && qp->cap_hits == 0)
 			continue;
 		HNS5_LOG(NOTICE, "qp %u (channel %u): cache hits=%" PRIu64
-			 ", in-flight cap reached=%" PRIu64 " time(s)\n",
-			 i, r->chan_index, qp->cache_hits, qp->cap_hits);
+			 ", in-flight cap reached=%" PRIu64 " time(s)"
+			 ", dequeue errors=%" PRIu64 "\n",
+			 i, r->chan_index, qp->cache_hits, qp->cap_hits,
+			 hns5_stat_load(&qp->stats.dequeue_err_count));
 	}
 }
 
@@ -1036,6 +1059,10 @@ hns5_sec_platform_close(struct hns5_sec_runtime *r)
 			    (double)(r->alloc_cycles / r->alloc_calls) * 1e9 / (double)hz : 0.0,
 			 r->alloc_max_cycles);
 	}
+	if (r->zc_used != 0 || r->copy_ops != 0)
+		HNS5_LOG(NOTICE, "channel %u: path split: zero-copy=%" PRIu64
+			 " copy=%" PRIu64 " (zc_fallback=%" PRIu64 ")\n",
+			 r->chan_index, r->zc_used, r->copy_ops, r->zc_fallback);
 	if (r->zc_refused != 0 || r->auth_mismatch != 0 || r->send_fail != 0) {
 		HNS5_LOG(NOTICE, "channel %u: suppressed-log totals: zc_in refused=%" PRIu64
 			 ", auth mismatch=%" PRIu64 ", submit failed=%" PRIu64 "\n",
