@@ -56,6 +56,25 @@ static inline uint64_t hns5_tsc(void)
 #include "ndrv_poe_vf_api.h"
 #include "ndrv_poe_pf_api.h"
 
+/*
+ * Packet length of an mbuf chain. Trust pkt_len when the application set it;
+ * some test tools (e.g. cperf's multi-segment fill) leave pkt_len at 0 and only
+ * populate each segment's data_len, so fall back to summing the chain. Without
+ * this a multi-segment request looks empty and is rejected / mis-copied.
+ */
+static inline uint32_t
+hns5_pkt_len(const struct rte_mbuf *m)
+{
+	uint32_t len = rte_pktmbuf_pkt_len(m);
+	const struct rte_mbuf *s;
+
+	if (len != 0)
+		return len;
+	for (s = m; s != NULL; s = s->next)
+		len += rte_pktmbuf_data_len(s);
+	return len;
+}
+
 #define HNS5_CRYPTO_DRIVER_NAME crypto_hns5
 #define HNS5_CRYPTO_LOG_PREFIX "crypto/hns5"
 
@@ -138,6 +157,11 @@ hns5_stat_clear(uint64_t *counter)
  * completion path, so no numbers are repeated in comments.
  */
 #define HNS5_SEC_MAX_PAYLOAD       15424u   /* fits the 15 KiB / jumbo case */
+/* Zero-copy payload ceiling: data stays in the application mbuf, so the 16 KiB
+ * SEC buffer does not bind. The 16-bit PPE data_length and the mbuf's uint16_t
+ * data_len do - 65536 would wrap to 0 there. cipher_len/auth_len are 24-bit and
+ * are not the limit. Single segment only: the enqueue gate rejects chains. */
+#define HNS5_SEC_ZC_MAX_PAYLOAD    65535u
 /* BMU pools the vendor driver configures per VF (POOL_MAX in its mempool). */
 #define HNS5_BMU_POOL_MAX          16u
 
@@ -147,17 +171,17 @@ hns5_stat_clear(uint64_t *counter)
 #define HNS5_SEC_DATA_OFFSET       576u
 #define HNS5_SEC_PREFIX_BYTES      128u     /* skipped head of the data area    */
 #define HNS5_SEC_IV_BYTES          16u      /* IV slot, one cipher block        */
-#define HNS5_SEC_KEY_OFFSET        16128u   /* cipher key (lower, auth_offset=2) */
+#define HNS5_SEC_KEY_OFFSET        16128u   /* cipher key (lower, auth_offset=1) */
 #define HNS5_SEC_MAC_OFFSET        16144u   /* MAC output (middle) */
 /* The engine writes only the digest; clear a little extra so a stale tail can
  * never be mistaken for digest bytes when digest_size is odd. */
 #define HNS5_SEC_DIGEST_CLEAR_BYTES 64u
 /* Longest digest the engine produces (SM3 / SHA-256 output length). */
 #define HNS5_SEC_MAX_DIGEST_BYTES   32u
-#define HNS5_SEC_AUTH_KEY_OFFSET   16208u   /* auth key (higher than cipher) */
+#define HNS5_SEC_AUTH_KEY_OFFSET   16256u   /* auth key: cipher key + 128 (offset gran 128B) */
 /*
  * Span covering the cipher key area, the MAC output area and the auth key
- * area: they are contiguous in the segment (16128..16224). Wiped before a
+ * area: they are contiguous in the segment (16128..16272). Wiped before a
  * segment is recycled so key material does not outlive its operation.
  */
 #define HNS5_SEC_KEYMAT_SPAN_BYTES \
@@ -176,6 +200,31 @@ hns5_stat_clear(uint64_t *counter)
 #define HNS5_QUEUE_RESERVE_BYTES  (4u * 1024u * 1024u)
 #define HNS5_BMU_BLOCKS           7u
 #define HNS5_SEC_SEGMENT_BYTES    HNS5_SEC_MAX_PAYLOAD
+
+/*
+ * Layout of an object taken from the hns5_bmu mempool driver, expressed as a
+ * distance before the object pointer the mempool hands out. It mirrors
+ * drivers/mempool/hns5/hns5_mempool.h:
+ *
+ *   |bmu_hdr 64|ppe_bd 64|sec_bd 128|sa_bd 64|mp_hdr 64|rte_mbuf|payload|
+ *
+ * so the SEC descriptor precedes the object by 256 bytes and the PPE
+ * descriptor by 320. Keeping the descriptors inside the same BMU buffer as
+ * the payload is what lets the engine run without copying.
+ */
+#define HNS5_BMU_MBUFF_FROM_PPE   320u
+#define HNS5_BMU_MBUFF_FROM_SEC   256u
+#define HNS5_BMU_MBUFF_FROM_BMU   384u
+/* Tailroom the in-buffer path parks key material and the MAC in, right after the
+ * mbuf data: cipher key at +0 (16 B), IV at +32 (16 B), auth key at +128 (up to
+ * 64 B, 128 B granularity from the cipher key), MAC at +192 (32 B). The MAC is
+ * generated here and copied/compared by the driver (as in the copy path), so the
+ * application digest buffer need not be DMA-accessible. An eligible mbuf must
+ * have the corresponding number of spare bytes. */
+#define HNS5_SEC_INBUF_AKEY_OFF   128u
+#define HNS5_SEC_INBUF_MAC_OFF    192u
+#define HNS5_SEC_INBUF_TAIL_BYTES 48u   /* cipher-only: key + IV */
+#define HNS5_SEC_INBUF_TAIL_AUTH  256u  /* auth/chain: + auth key + MAC slot */
 #define HNS5_MAX_RECV_POLLS       100000u
 #define HNS5_SEC_SOURCE_PORT      0x60u
 
@@ -289,6 +338,7 @@ struct hns5_bmu {
 
 /* Per-request BMU-backed DMA segment. */
 struct hns5_sec_segment {
+	uint64_t inbuf_pa;	/* PPE descriptor address when submitted in place */
 	unsigned char *raw;
 	uint64_t pa;
 	size_t used;
@@ -356,7 +406,8 @@ struct hns5_sec_runtime {
 	} zc_pools[4];
 	unsigned int zc_pool_num;
 	unsigned int zc_pool_pp_next;
-	uint64_t zc_used;		/* ops processed with mbuf input */
+	uint64_t zc_used;		/* ops submitted in place (zero-copy) */
+	uint64_t copy_ops;		/* ops submitted via the SEC-pool copy path */
 	uint64_t zc_fallback;		/* BSP refused mbuf input, copied instead */
 	unsigned int zc_in_disabled;	/* BSP refused once: stop trying */
 	uint64_t send_fail;		/* SEC submit failures */
@@ -383,6 +434,13 @@ struct hns5_sec_runtime {
 	uint64_t reap_cycles;
 	uint64_t reap_max_cycles;
 	void *poe_pf_handle;
+	/*
+	 * Zero-copy completion attribution is lock-free: the owner entry lives in
+	 * each application mbuf's registered dynfield (see
+	 * hns5_sec_zc_entry_from_pa), so no shared tracking table or lock is
+	 * needed here.
+	 */
+
 	void *poe_vf_handle;
 	bool submit_open;
 	bool complete_open;
