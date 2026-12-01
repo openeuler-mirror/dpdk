@@ -2661,8 +2661,7 @@ int hinic3_fdir_flush_sec_tcam_rule(void *hwdev)
 	cmd_buf.op_code = TCAM_EXTEND_OPCODE_FLUSH_TCAM;
 
 	err = l2nic_msg_to_mgmt_sync(hwdev, HINIC3_NIC_CMD_FDIR_EXT,
-				     &cmd_buf,
-				     sizeof(struct hinic3_flush_tcam_rules),
+				     &cmd_buf, sizeof(cmd_buf),
 				     &cmd_buf, &out_size);
 	if (err || (!out_size) || cmd_buf.msg_head.status) {
 		PMD_DRV_LOG(ERR,
@@ -2687,12 +2686,15 @@ int hinic3_fdir_cfg_sec_tcam(void *hwdev, u8 *en)
 	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 	cmd_buf.op_code = TCAM_EXTEND_OPCODE_GET_FLAG;
 
-	if(!IS_SP620_NIC(nic_dev))
- 	 	return 0;
+	/*
+	 * SP620 gets the FDIR extension status from firmware by mbox, other
+	 * NICs such as SP560 use NIC_F_FDIR_EXT instead.
+	 */
+	if (!IS_SP620_NIC(nic_dev))
+		return 0;
 
 	err = l2nic_msg_to_mgmt_sync(hwdev, HINIC3_NIC_CMD_FDIR_EXT,
-				     &cmd_buf,
-				     sizeof(struct hinic3_flush_tcam_rules),
+				     &cmd_buf, sizeof(cmd_buf),
 				     &cmd_buf, &out_size);
 	if (cmd_buf.msg_head.status == HINIC3_MGMT_CMD_UNSUPPORTED) {
  	 	return 0;

@@ -167,6 +167,7 @@ enum nic_feature_cap {
  	NIC_F_GET_COUNTER_BY_CMDQ = LBIT(31),
 	NIC_F_HAIRPIN = LBIT(32),
 	NIC_F_RX_CSUM_DIS_BIT = LBIT(34),
+	NIC_F_FDIR_EXT = LBIT(35),	/* SP620 fw doesn't report it, probes FDIR_EXT by mbox */
 };
 
 enum hinic3_function_mode {
@@ -174,12 +175,13 @@ enum hinic3_function_mode {
 	HINIC3_FUNC_SHARED,
 };
 
-#define DEFAULT_DRV_FEATURE 0x40BFC3FFF
+#define DEFAULT_DRV_FEATURE 0xC0BFC3FFF
 #define HINIC3_VERIFY_RX_DEPTH     1
 #define HINIC3_VERIFY_TX_DEPTH     0
 
 TAILQ_HEAD(hinic3_ethertype_filter_list, rte_flow);
 TAILQ_HEAD(hinic3_fdir_rule_filter_list, rte_flow);
+TAILQ_HEAD(hinic3_stale_flow_list, rte_flow);
 
 #define HINIC3_PTYPE_NUM 4096
 struct hinic3_ptype_table {
@@ -289,6 +291,7 @@ struct hinic3_nic_dev {
 	struct hinic3_ethertype_filter_list filter_ethertype_list;
 	struct hinic3_fdir_rule_filter_list filter_fdir_rule_list;
 	struct hinic3_rss_template_list rss_template_list;
+	struct hinic3_stale_flow_list stale_flow_list;
 	u8 cos_map[HINIC3_COS_NUM_MAX];
 
 	struct hinic3_nic_cmdq_ops *cmdq_ops;
@@ -409,6 +412,19 @@ void hinic3_sw_rss_flush_all(struct hinic3_nic_dev *nic_dev,
 extern const struct rte_flow_ops hinic3_flow_ops;
 
 bool is_sp230_pci_dev(struct rte_pci_device *pci_dev);
+
+/*
+ * Which FDIR rule path the device uses: SEM is the SP560 semantic rule path
+ * (command 79), SEC is the SP620 secondary TCAM path (command 260) and NORMAL
+ * is the legacy dedicated tcam/ethertype filtering.
+ */
+enum hinic3_fdir_mode {
+	HINIC3_FDIR_MODE_NORMAL = 0,
+	HINIC3_FDIR_MODE_SEC,
+	HINIC3_FDIR_MODE_SEM,
+};
+
+enum hinic3_fdir_mode hinic3_get_fdir_mode(struct hinic3_nic_dev *nic_dev);
 int hinic3_dev_rx_queue_intr_enable(struct rte_eth_dev *dev, uint16_t queue_id);
 int hinic3_dev_rx_queue_intr_disable(struct rte_eth_dev *dev,
 				     uint16_t queue_id);

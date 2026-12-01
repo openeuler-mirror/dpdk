@@ -51,6 +51,7 @@
 #include "htn/hinic3_htn_cmdq.h"
 #include "hinic3_pmd_nic_io.h"
 #include "hinic3_pmd_flow.h"
+#include "hinic3_pmd_flow_sem.h"
 #include "hinic3_pmd_tx.h"
 #include "hinic3_pmd_rx.h"
 #include "hinic3_pmd_ethdev.h"
@@ -476,6 +477,32 @@ hinic3_get_nic_type(struct rte_pci_device *pci_dev)
 		return HINIC3_NIC_TYPE_UNKNOWN;
 	}
 }
+
+/*
+ * Which FDIR rule path the device uses. The nic feature is checked first;
+ * SP620 firmware does not report it yet, so it falls back to getting the
+ * status from firmware by mbox. The result distinguishes the semantic rule
+ * path (SP560), the secondary TCAM path (SP620) and the legacy path.
+ */
+enum hinic3_fdir_mode
+hinic3_get_fdir_mode(struct hinic3_nic_dev *nic_dev)
+{
+	u8 sec_tcam_en = 0;
+
+	if (HINIC3_SUPPORT_FDIR_EXT(nic_dev))
+		return HINIC3_FDIR_MODE_SEM;
+
+	if (IS_SP620_NIC(nic_dev)) {
+		if (hinic3_fdir_cfg_sec_tcam(nic_dev->hwdev, &sec_tcam_en) != 0)
+			return HINIC3_FDIR_MODE_NORMAL;
+
+		return (sec_tcam_en == 1) ? HINIC3_FDIR_MODE_SEC :
+					    HINIC3_FDIR_MODE_NORMAL;
+	}
+
+	return HINIC3_FDIR_MODE_NORMAL;
+}
+
 
 /**
  * Interrupt handler triggered by NIC for handling specific event
@@ -3467,7 +3494,6 @@ static void hinic3_dev_stop(struct rte_eth_dev *dev)
 	struct rte_eth_link link;
 	int err;
 	uint16_t i;
-	u8 sec_tcam_en = 0;
 
 	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	if (!hinic3_test_and_clear_bit(HINIC3_DEV_START,
@@ -3487,6 +3513,15 @@ static void hinic3_dev_stop(struct rte_eth_dev *dev)
 	/* Clear recorded link status */
 	memset(&link, 0, sizeof(link));
 	(void)rte_eth_linkstatus_set(dev, &link);
+
+	/*
+	 * Delete the rules installed by this process while the mailbox channel
+	 * is still usable, otherwise the hardware entries keep pointing to the
+	 * queues being torn down below. The application handles are not
+	 * released here: they stay alive until rte_flow_destroy() or
+	 * rte_eth_dev_close().
+	 */
+	(void)hinic3_flow_remove_all_rules(dev);
 
 	if (!IS_QPOOL_MODE(nic_dev->hwdev)) {
 		hinic3_tm_dev_stop_proc(dev);
@@ -3547,13 +3582,6 @@ static void hinic3_dev_stop(struct rte_eth_dev *dev)
 
 	/* Clear scatter rx flag */
 	dev->data->scattered_rx = false;
-	if (IS_SP620_NIC(nic_dev)) {
-		(void)hinic3_fdir_cfg_sec_tcam(nic_dev->hwdev, &sec_tcam_en);
-
-		(void)hinic3_flush_tcam_rule(nic_dev->hwdev);
-		if (sec_tcam_en == 1)
-			(void)hinic3_fdir_flush_sec_tcam_rule(nic_dev->hwdev);
-	}
 
 #ifdef DPDK_20_11
 	return 0;
@@ -3650,10 +3678,6 @@ static void hinic3_dev_close(struct rte_eth_dev *eth_dev)
 #endif
 	}
 
-#ifdef DPDK_20_11
-	int ret;
-#endif
-
 	if (hinic3_test_and_set_bit(HINIC3_DEV_CLOSE, &nic_dev->dev_status)) {
 		PMD_DRV_LOG(WARNING, "Device %s already closed",
 			    nic_dev->dev_name);
@@ -3662,25 +3686,13 @@ static void hinic3_dev_close(struct rte_eth_dev *eth_dev)
 #endif
 	}
 
-#ifdef DPDK_20_11
-	ret = hinic3_dev_stop(eth_dev);
-	if (ret == 0) {
-		if (!IS_QPOOL_MODE(nic_dev->hwdev))
-			(void)hinic3_flush_tcam_rule(nic_dev->hwdev);
-		else
-			hinic3_flow_flush_qpool(eth_dev);
-	}
-#else
 	hinic3_dev_stop(eth_dev);
-	if (!IS_QPOOL_MODE(nic_dev->hwdev))
-		(void)hinic3_flush_tcam_rule(nic_dev->hwdev);
-	else
-		hinic3_flow_flush_qpool(eth_dev);
-#endif
+	(void)hinic3_flow_remove_all_rules(eth_dev);
+	hinic3_flow_free_stale_handles(eth_dev);
 
 	hinic3_dev_release(eth_dev);
 #ifdef DPDK_20_11
-	return ret;
+	return 0;
 #endif
 }
 
@@ -5760,9 +5772,11 @@ static int hinic3_func_init(struct rte_eth_dev *eth_dev)
 	memset(tcam_info, 0, sizeof(struct hinic3_tcam_info));
 	TAILQ_INIT(&tcam_info->tcam_list);
 	TAILQ_INIT(&tcam_info->tcam_dynamic_info.tcam_dynamic_list);
+	TAILQ_INIT(&tcam_info->sem_tcam_list);
 	TAILQ_INIT(&nic_dev->filter_ethertype_list);
 	TAILQ_INIT(&nic_dev->filter_fdir_rule_list);
 	TAILQ_INIT(&nic_dev->rss_template_list);
+	TAILQ_INIT(&nic_dev->stale_flow_list);
 
 	err = hinic3_mutex_init_shared(&nic_dev->rx_mode_mutex);
 	if (err) {
@@ -6125,6 +6139,13 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 			nic_dev->feature_cap &= ~(NIC_F_RX_SW_COMPACT_CQE | NIC_F_RX_HW_COMPACT_CQE);
 	}
 
+	/*
+	 * Flow rule extension and pooling are mutually exclusive: in pool mode
+	 * the flow table is managed by qpool, so clear the FDIR extension
+	 * capability bit to avoid the semantic rule (SEM) installation path.
+	 */
+	nic_dev->feature_cap &= ~NIC_F_FDIR_EXT;
+
 	err = hinic3_init_sw_rxtxqs(nic_dev);
 	if (err) {
 		PMD_DRV_LOG(ERR, "Init sw rxqs or txqs failed, dev_name: %s",
@@ -6174,9 +6195,11 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 	memset(tcam_info, 0, sizeof(struct hinic3_tcam_info));
 	TAILQ_INIT(&tcam_info->tcam_list);
 	TAILQ_INIT(&tcam_info->tcam_dynamic_info.tcam_dynamic_list);
+	TAILQ_INIT(&tcam_info->sem_tcam_list);
 	TAILQ_INIT(&nic_dev->filter_ethertype_list);
 	TAILQ_INIT(&nic_dev->filter_fdir_rule_list);
 	TAILQ_INIT(&nic_dev->rss_template_list);
+	TAILQ_INIT(&nic_dev->stale_flow_list);
 
 	hinic3_mutex_init_shared(&nic_dev->rx_mode_mutex);
 

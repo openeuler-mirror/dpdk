@@ -727,6 +727,32 @@ hinic3_flow_sec_fdir_vxlan_geneve(struct rte_flow_error	  *error,
 	return 0;
 }
 
+/* 内层 ETH 的 MAC 不支持下发，指定了 MAC 时直接拒绝 */
+static int
+hinic3_flow_sec_check_inner_eth(const struct rte_flow_item *flow_item,
+				struct rte_flow_error *error)
+{
+	const struct rte_flow_item_eth *spec = flow_item->spec;
+	const struct rte_flow_item_eth *mask = flow_item->mask;
+	struct rte_ether_addr zero = { { 0 } };
+	bool mac_set = false;
+
+	if (spec != NULL)
+		mac_set = memcmp(&spec->dst, &zero, sizeof(zero)) != 0 ||
+			  memcmp(&spec->src, &zero, sizeof(zero)) != 0;
+	if (mask != NULL)
+		mac_set = mac_set ||
+			  memcmp(&mask->dst, &zero, sizeof(zero)) != 0 ||
+			  memcmp(&mask->src, &zero, sizeof(zero)) != 0;
+
+	if (!mac_set)
+		return 0;
+
+	rte_flow_error_set(error, ENOTSUP, HINIC3_FLOW_ERROR_TYPE_ITEM, flow_item,
+			   "Inner ether MAC is not supported");
+	return -rte_errno;
+}
+
 int
 hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
                    const struct rte_flow_item      *pattern,
@@ -770,8 +796,13 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
         type = flow_item->type;
         switch (type) {
         case HINIC3_FLOW_ITEM_TYPE_ETH:
-            if (is_tunnel && tunnel_mode != HINIC3_FDIR_TUNNEL_MODE_NORMAL)
+            if (is_tunnel && tunnel_mode != HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
+                err = hinic3_flow_sec_check_inner_eth(flow_item, error);
+                if (err != 0)
+                    return err;
+                /* Inner MAC is not supported, keep parsing inner L3/L4 */
                 break;
+            }
             err = hinic3_flow_sec_fdir_eth(flow_item, filter, error);
             if (err != 0)
                 return -rte_errno;

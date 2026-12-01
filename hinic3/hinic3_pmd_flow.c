@@ -17,6 +17,7 @@
 #include <rte_flow_driver.h>
 
 #include "base/hinic3_compat.h"
+#include "base/hinic3_pmd_cmd.h"
 #include "base/hinic3_pmd_hwdev.h"
 #include "base/hinic3_pmd_hwif.h"
 #include "base/hinic3_pmd_mgmt.h"
@@ -26,6 +27,7 @@
 #include "hinic3_pmd_ethdev.h"
 #include "hinic3_pmd_fdir.h"
 #include "hinic3_pmd_flow_sec.h"
+#include "hinic3_pmd_flow_sem.h"
 #include "hinic3_pmd_nic_io.h"
 #include "hinic3_pmd_flow.h"
 #include "hinic3_pmd_rx.h"
@@ -1172,17 +1174,27 @@ static hinic3_parse_filter_t hinic3_find_parse_filter_func(struct rte_eth_dev *d
 {
 	hinic3_parse_filter_t parse_filter = NULL;
 	struct hinic3_nic_dev *nic_dev = NULL;
-	uint8_t sec_tcam_en = 0;
-	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
-	if (hinic3_fdir_cfg_sec_tcam(nic_dev->hwdev, &sec_tcam_en) != 0) {
-		PMD_DRV_LOG(ERR, "hinic3 get port table second tcam enable status failed.");
-		return parse_filter;
-	}
 
-	if (sec_tcam_en == 1) {
+	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
+	switch (hinic3_get_fdir_mode(nic_dev)) {
+	case HINIC3_FDIR_MODE_SEM:
+		/*
+		 * {ETH, END} is not part of the semantic rules and keeps using
+		 * the dedicated ethertype filter. SP620 has no semantic rules,
+		 * so keep its original SEC routing for {ETH, END}.
+		 */
+		if (hinic3_match_pattern(pattern_ethertype, pattern))
+			return hinic3_flow_parse_ethertype_filter;
+
 		if (hinic3_match_sec_pattern(pattern))
 			parse_filter = hinic3_flow_parse_sec_fdir_filter;
 		return parse_filter;
+	case HINIC3_FDIR_MODE_SEC:
+		if (hinic3_match_sec_pattern(pattern))
+			parse_filter = hinic3_flow_parse_sec_fdir_filter;
+		return parse_filter;
+	default:
+		break;
 	}
 
 	parse_filter =
@@ -1644,6 +1656,15 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 					   act, "Invalid action RSS config.");
 			return -rte_errno;
 		}
+
+		/* RSS is not supported on the semantic rule path yet */
+		if (HINIC3_SUPPORT_FDIR_EXT(nic_dev)) {
+			rte_flow_error_set(error, ENOTSUP,
+					   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+					   "RSS action is not supported on semantic rules yet.");
+			return -rte_errno;
+		}
+
 		act_r = (const struct rte_flow_action_rss *)act->conf;
 		if (IS_BIFUR_MODE(nic_dev->hwdev) ||
 		   (IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) ||
@@ -2673,6 +2694,12 @@ hinic3_flow_parse_fdir_vxlan_geneve_filter(struct rte_eth_dev          *dev,
 	return 0;
 }
 
+/*
+ * The sec pattern is parsed in exactly the same way on FDIR EXT chips; they
+ * only differ in the installation path afterwards: chips with the
+ * NIC_F_FDIR_EXT capability install through SEM (semantic rules), while the
+ * others install through SEC (secondary TCAM).
+ */
 static int
 hinic3_flow_parse_sec_fdir_filter(struct rte_eth_dev	  *dev,
 			      const struct rte_flow_attr  *attr,
@@ -2681,6 +2708,7 @@ hinic3_flow_parse_sec_fdir_filter(struct rte_eth_dev	  *dev,
 			      struct rte_flow_error	  *error,
 			      struct hinic3_filter_t	  *filter)
 {
+	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	int ret;
 
 	ret = hinic3_flow_parse_sec_fdir_pattern(dev, pattern, error,
@@ -2697,7 +2725,8 @@ hinic3_flow_parse_sec_fdir_filter(struct rte_eth_dev	  *dev,
 		return ret;
 
 	filter->filter_type = RTE_ETH_FILTER_FDIR;
-	filter->is_sec_fdir = true;
+	filter->is_sem_fdir = HINIC3_SUPPORT_FDIR_EXT(nic_dev);
+	filter->is_sec_fdir = !filter->is_sem_fdir;
 
 	return 0;
 }
@@ -2934,7 +2963,11 @@ hinic3_flow_create(struct rte_eth_dev          *dev,
 		break;
 
 	case RTE_ETH_FILTER_FDIR:
-		if (filter_rules->is_sec_fdir) {
+		if (filter_rules->is_sem_fdir) {
+			ret = hinic3_flow_add_del_sem_fdir_filter(dev,
+					&filter_rules->sec_fdir_filter,
+					&filter_rules->fdir_filter, true);
+		} else if (filter_rules->is_sec_fdir) {
 			ret = hinic3_flow_add_del_sec_fdir_filter(dev,
 					&filter_rules->sec_fdir_filter,
 					&filter_rules->fdir_filter, true);
@@ -2963,12 +2996,18 @@ hinic3_flow_create(struct rte_eth_dev          *dev,
 					HINIC3_RSS_INDIR_GROUP_NUM);
 			if (ret) {
 				PMD_DRV_LOG(ERR, "Set rss indir group num failed");
+				rte_flow_error_set(error,
+						   EINVAL, HINIC3_FLOW_ERROR_TYPE_HANDLE,
+						   NULL, "Set rss indir group num failed.");
 				goto free_fdir_filter;
 			}
 			if (template_entry->ref_count == 1) {
 				ret = hinic3_rss_get_indir_tbl(nic_dev->hwdev, indirtbl, HINIC3_RSS_INDIR_SIZE);
 				if (ret) {
 					PMD_DRV_LOG(ERR, "Get rss indir table failed");
+					rte_flow_error_set(error,
+							   EINVAL, HINIC3_FLOW_ERROR_TYPE_HANDLE,
+							   NULL, "Get rss indir table failed.");
 					goto free_fdir_filter;
 				}
 
@@ -2976,6 +3015,9 @@ hinic3_flow_create(struct rte_eth_dev          *dev,
 				ret = hinic3_rss_set_indir_tbl(nic_dev->hwdev, indirtbl, HINIC3_RSS_INDIR_SIZE);
 				if (ret) {
 					PMD_DRV_LOG(ERR, "Set rss queue indir tbl failed");
+					rte_flow_error_set(error,
+							   EINVAL, HINIC3_FLOW_ERROR_TYPE_HANDLE,
+							   NULL, "Set rss indir table failed.");
 					goto free_fdir_filter;
 				}
 			}
@@ -2989,6 +3031,9 @@ hinic3_flow_create(struct rte_eth_dev          *dev,
 
 				if (ret) {
 					PMD_DRV_LOG(ERR, "Set rss queue indir tbl failed");
+					rte_flow_error_set(error,
+							   EINVAL, HINIC3_FLOW_ERROR_TYPE_HANDLE,
+							   NULL, "Set rss queue indir tbl failed.");
 					goto free_fdir_filter;
 				}
 			}
@@ -3006,7 +3051,11 @@ hinic3_flow_create(struct rte_eth_dev          *dev,
 	return flow;
 free_fdir_filter:
 	TAILQ_REMOVE(&nic_dev->filter_fdir_rule_list, flow, node);
-	if (filter_rules->is_sec_fdir) {
+	if (filter_rules->is_sem_fdir) {
+		(void)hinic3_flow_add_del_sem_fdir_filter(dev,
+							  &filter_rules->sec_fdir_filter,
+							  &filter_rules->fdir_filter, false);
+	} else if (filter_rules->is_sec_fdir) {
 		(void)hinic3_flow_add_del_sec_fdir_filter(dev,
 							  &filter_rules->sec_fdir_filter,
 							  &filter_rules->fdir_filter, false);
@@ -3077,6 +3126,18 @@ hinic3_flow_destroy(struct rte_eth_dev *dev, struct rte_flow *flow,
 		return -EPERM;
 	}
 
+	/*
+	 * The rule has already been deleted by hinic3_dev_stop(): the hardware
+	 * entry, the rss template and the parsed rule are gone and only the
+	 * application handle is left. Release it and report success, an already
+	 * removed rule is not an error for the caller.
+	 */
+	if (flow->rule == NULL) {
+		TAILQ_REMOVE(&nic_dev->stale_flow_list, flow, node);
+		rte_free(flow);
+		return 0;
+	}
+
 	type = flow->filter_type;
 	rules = (struct hinic3_filter_t *)flow->rule;
 
@@ -3090,7 +3151,11 @@ hinic3_flow_destroy(struct rte_eth_dev *dev, struct rte_flow *flow,
 		break;
 
 	case RTE_ETH_FILTER_FDIR:
-		if (rules->is_sec_fdir)
+		if (rules->is_sem_fdir) {
+			ret = hinic3_flow_add_del_sem_fdir_filter(dev,
+					&rules->sec_fdir_filter,
+					&rules->fdir_filter, false);
+		} else if (rules->is_sec_fdir)
 			ret = hinic3_flow_add_del_sec_fdir_filter(dev,
 					&rules->sec_fdir_filter,
 					&rules->fdir_filter, false);
@@ -3128,10 +3193,10 @@ hinic3_flow_destroy(struct rte_eth_dev *dev, struct rte_flow *flow,
 }
 
 static int
-hinic3_flow_flush_fdir_filter(struct rte_eth_dev *dev)
+hinic3_flow_remove_all_fdir_rules(struct rte_eth_dev *dev, bool release_handle)
 {
 	int ret = 0;
-	struct hinic3_filter_t *filter_rules =  NULL;
+	struct hinic3_filter_t *filter_rules = NULL;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	struct rte_flow *flow;
 
@@ -3140,7 +3205,11 @@ hinic3_flow_flush_fdir_filter(struct rte_eth_dev *dev)
 		if (flow == NULL)
 			break;
 		filter_rules = (struct hinic3_filter_t *)flow->rule;
-		if (filter_rules->is_sec_fdir)
+		if (filter_rules->is_sem_fdir) {
+			ret = hinic3_flow_add_del_sem_fdir_filter(dev,
+					&filter_rules->sec_fdir_filter,
+					&filter_rules->fdir_filter, false);
+		} else if (filter_rules->is_sec_fdir)
 			ret = hinic3_flow_add_del_sec_fdir_filter(dev,
 					&filter_rules->sec_fdir_filter,
 					&filter_rules->fdir_filter, false);
@@ -3159,14 +3228,19 @@ hinic3_flow_flush_fdir_filter(struct rte_eth_dev *dev)
 
 		TAILQ_REMOVE(&nic_dev->filter_fdir_rule_list, flow, node);
 		rte_free(filter_rules);
-		rte_free(flow);
+		if (release_handle) {
+			rte_free(flow);
+		} else {
+			flow->rule = NULL;
+			TAILQ_INSERT_TAIL(&nic_dev->stale_flow_list, flow, node);
+		}
 	}
 
 	return ret;
 }
 
 static int
-hinic3_flow_flush_ethertype_filter(struct rte_eth_dev *dev)
+hinic3_flow_remove_all_ethertype_rules(struct rte_eth_dev *dev, bool release_handle)
 {
 	struct hinic3_filter_t *filter_rules =  NULL;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
@@ -3186,7 +3260,12 @@ hinic3_flow_flush_ethertype_filter(struct rte_eth_dev *dev)
 
 		TAILQ_REMOVE(&nic_dev->filter_ethertype_list, flow, node);
 		rte_free(filter_rules);
-		rte_free(flow);
+		if (release_handle) {
+			rte_free(flow);
+		} else {
+			flow->rule = NULL;
+			TAILQ_INSERT_TAIL(&nic_dev->stale_flow_list, flow, node);
+		}
 	}
 
 	return ret;
@@ -3197,7 +3276,7 @@ hinic3_flow_flush(struct rte_eth_dev *dev, struct rte_flow_error *error)
 {
 	int ret;
 
-	ret = hinic3_flow_flush_fdir_filter(dev);
+	ret = hinic3_flow_remove_all_fdir_rules(dev, true);
 	if (ret) {
 		rte_flow_error_set(error, -ret,
 				   HINIC3_FLOW_ERROR_TYPE_HANDLE, NULL,
@@ -3205,7 +3284,7 @@ hinic3_flow_flush(struct rte_eth_dev *dev, struct rte_flow_error *error)
 		return -rte_errno;
 	}
 
-	ret = hinic3_flow_flush_ethertype_filter(dev);
+	ret = hinic3_flow_remove_all_ethertype_rules(dev, true);
 	if (ret) {
 		rte_flow_error_set(error, -ret,
 				   HINIC3_FLOW_ERROR_TYPE_HANDLE, NULL,
@@ -3216,24 +3295,44 @@ hinic3_flow_flush(struct rte_eth_dev *dev, struct rte_flow_error *error)
 	return ret;
 }
 
+/*
+ * Remove every rule installed by this process one by one: the hardware entry
+ * is deleted, the rss template is released and the counter is decreased
+ * accordingly. The application handle is kept alive so that a following
+ * rte_flow_destroy() does not touch freed memory; it is moved to the stale
+ * list and released by hinic3_flow_free_stale_handles() on device close.
+ * This differs from hinic3_flush_tcam_rule() and
+ * hinic3_fdir_flush_{sec,sem}_tcam_rule(), which wipe a whole hardware table
+ * with a single command and do not touch the software bookkeeping.
+ */
 int
-hinic3_flow_flush_qpool(struct rte_eth_dev *dev)
+hinic3_flow_remove_all_rules(struct rte_eth_dev *dev)
 {
 	int ret;
 
-	ret = hinic3_flow_flush_fdir_filter(dev);
+	ret = hinic3_flow_remove_all_fdir_rules(dev, false);
 	if (ret) {
-		PMD_DRV_LOG(ERR, "Failed to flush fdir flows.");
+		PMD_DRV_LOG(ERR, "Failed to remove fdir rules.");
 		return ret;
 	}
 
-	ret = hinic3_flow_flush_ethertype_filter(dev);
-	if (ret) {
-		PMD_DRV_LOG(ERR, "Failed to flush ethertype flows.");
-		return ret;
-	}
+	ret = hinic3_flow_remove_all_ethertype_rules(dev, false);
+	if (ret)
+		PMD_DRV_LOG(ERR, "Failed to remove ethertype rules.");
 
 	return ret;
+}
+
+void
+hinic3_flow_free_stale_handles(struct rte_eth_dev *dev)
+{
+	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
+	struct rte_flow *flow = NULL;
+
+	while ((flow = TAILQ_FIRST(&nic_dev->stale_flow_list)) != NULL) {
+		TAILQ_REMOVE(&nic_dev->stale_flow_list, flow, node);
+		rte_free(flow);
+	}
 }
 
 static int
@@ -3249,6 +3348,12 @@ hinic3_flow_query(struct rte_eth_dev *dev, struct rte_flow *flow,
 	if (!flow || !data) {
 		PMD_DRV_LOG(ERR, "Invalid flow parameter!");
 		return -EPERM;
+	}
+
+	if (flow->rule == NULL) {
+		rte_flow_error_set(error, ENOENT, HINIC3_FLOW_ERROR_TYPE_HANDLE,
+				   NULL, "Flow rule was removed by device stop.");
+		return -ENOENT;
 	}
 
 	flow_count = (struct rte_flow_query_count *)data;

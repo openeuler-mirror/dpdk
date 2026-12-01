@@ -77,6 +77,7 @@
 #define HINIC3_FLOW_ERROR_TYPE_ACTION_CONF         RTE_FLOW_ERROR_TYPE_ACTION_CONF
 #define HINIC3_FLOW_ERROR_TYPE_ACTION              RTE_FLOW_ERROR_TYPE_ACTION
 
-int hinic3_flow_flush_qpool(struct rte_eth_dev *dev);
+int hinic3_flow_remove_all_rules(struct rte_eth_dev *dev);
+void hinic3_flow_free_stale_handles(struct rte_eth_dev *dev);
 
 #endif
