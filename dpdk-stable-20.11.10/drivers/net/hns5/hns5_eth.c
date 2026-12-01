@@ -2112,12 +2112,16 @@ static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
     /* remove may happen without a prior close; return the bp_ppe slot here too */
     (void)hns5_poe_bp_grp_release(dev);
 
+    /* rte_eth_dev_release_port() zeroes dev->data in the primary process, so
+     * save port_id before it is cleared to build the queue memzone names. */
+    int port_id = dev->data->port_id;
+
     rte_eth_dev_release_port(dev);
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);
+    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, port_id);
     mz_rx = rte_memzone_lookup(dev_name);
     if (mz_rx != NULL)
         rte_memzone_free(mz_rx);
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, dev->data->port_id);
+    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, port_id);
     mz_tx = rte_memzone_lookup(dev_name);
     if (mz_tx != NULL)
         rte_memzone_free(mz_tx);

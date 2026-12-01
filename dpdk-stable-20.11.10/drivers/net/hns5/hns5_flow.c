@@ -574,9 +574,6 @@ static int hns5_parse_ipv4(const struct rte_flow_item *item,
             hns5_set_bit(rule->tuple_set, IN_IP_PROTO, 1);
             rule->key_conf.mask.in_ip_proto = ipv4_mask->hdr.next_proto_id;
         }
-    } else {
-        hns5_set_bit(rule->tuple_set, IN_SRC_IP, 1);
-        rule->key_conf.mask.in_sip = UINT32_MAX;
     }
 
     ipv4_spec = item->spec;
@@ -1192,12 +1189,24 @@ static int hns5_flow_flush(struct rte_eth_dev *dev, struct rte_flow_error *error
     return ret;
 }
 
+static int hns5_flow_flush_wrap(struct rte_eth_dev *dev, struct rte_flow_error *error)
+{
+    struct rte_eth_dev_data *dev_data = hns5_eth_get_dev_data(dev);
+    int ret;
+
+    pthread_mutex_lock(&dev_data->flow_ops_mutex);
+    ret = hns5_flow_flush(dev, error);
+    pthread_mutex_unlock(&dev_data->flow_ops_mutex);
+
+    return ret;
+}
+
 static const struct rte_flow_ops hns5_flow_ops = {
     .validate = hns5_flow_validate_wrap,
     .create = hns5_flow_create_wrap,
     .destroy = hns5_flow_destroy_wrap,
     .query = hns5_flow_query_wrap,
-    .flush = hns5_flow_flush,
+    .flush = hns5_flow_flush_wrap,
     .isolate = NULL,
 };
 
