@@ -69,6 +69,13 @@ pcap_pkt_file_write(const struct pcap_task_t *cap_task, struct iovec *iov, uint3
     ssize_t byte_cnt;
     uint32_t wr_cnt;
 
+    if (cap_task->save_file == NULL) {
+        save_stats->wr_iov_cnt = 0;
+        save_stats->write_fail = true;
+        HINIC3_LOG(ERR, CAPTURE, "pcap save file is NULL, skip write!");
+        return;
+    }
+
     byte_cnt = writev(fileno(cap_task->save_file), iov, iov_cnt);
     if (byte_cnt <= 0) {
         wr_cnt = 0;

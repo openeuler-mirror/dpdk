@@ -17,6 +17,7 @@ struct rte_aged_flow_list {
     struct hinic3_mutex mutex;
 };
 
+void hinic3_remove_aged_flow_ele(struct rte_eth_dev *dev, struct rte_flow *flow);
 int hinic3_flow_emc_destroy(struct rte_eth_dev *dev, struct rte_flow *flow, struct rte_flow_error *error);
 int hinic3_flow_agent_age_callback(uint64_t hw_ufid, const struct hinic3_dpif_flow_for_get *flow,
     const struct hinic3_nlattr *args);
