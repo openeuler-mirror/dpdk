@@ -1166,6 +1166,59 @@ int hinic3_rss_template_free(void *hwdev, u16 q_grp_id)
 	return 0;
 }
 
+int hinic3_rss_sem_template_alloc(void *hwdev, u16 *temp_id)
+{
+	struct hinic3_rss_template_mgmt template_mgmt;
+	u16 out_size = sizeof(template_mgmt);
+	int err;
+
+	if (!hwdev || !temp_id)
+		return -EINVAL;
+
+	memset(&template_mgmt, 0, sizeof(template_mgmt));
+	template_mgmt.func_id = hinic3_global_func_id(hwdev);
+	template_mgmt.cmd = NIC_RSS_CMD_FDIR_RSS_TEMP_ALLOC;
+
+	err = l2nic_msg_to_mgmt_sync(hwdev, HINIC3_NIC_CMD_RSS_TEMP_MGR,
+				     &template_mgmt, sizeof(template_mgmt),
+				     &template_mgmt, &out_size);
+	if (err || !out_size || template_mgmt.msg_head.status) {
+		PMD_DRV_LOG(ERR, "Alloc fdir rss template failed, err: %d, "
+			    "status: 0x%x, out size: 0x%x",
+			    err, template_mgmt.msg_head.status, out_size);
+		return -EFAULT;
+	}
+	*temp_id = template_mgmt.temp_id;
+
+	return 0;
+}
+
+int hinic3_rss_sem_template_free(void *hwdev, u16 *temp_id)
+{
+	struct hinic3_rss_template_mgmt template_mgmt;
+	u16 out_size = sizeof(template_mgmt);
+	int err;
+
+	if (!hwdev || !temp_id)
+		return -EINVAL;
+
+	memset(&template_mgmt, 0, sizeof(template_mgmt));
+	template_mgmt.func_id = hinic3_global_func_id(hwdev);
+	template_mgmt.temp_id = *temp_id;
+	template_mgmt.cmd = NIC_RSS_CMD_FDIR_RSS_TEMP_FREE;
+
+	err = l2nic_msg_to_mgmt_sync(hwdev, HINIC3_NIC_CMD_RSS_TEMP_MGR,
+				     &template_mgmt, sizeof(template_mgmt),
+				     &template_mgmt, &out_size);
+	if (err || !out_size || template_mgmt.msg_head.status) {
+		PMD_DRV_LOG(ERR, "Free fdir rss template failed, err: %d, "
+			    "status: 0x%x, out size: 0x%x",
+			    err, template_mgmt.msg_head.status, out_size);
+		return -EFAULT;
+	}
+	return 0;
+}
+
 static int hinic3_rss_cfg_hash_key(void *hwdev, u8 opcode, u8 *key, u16 key_size)
 {
 	struct hinic3_cmd_rss_hash_key hash_key;
@@ -2417,6 +2470,7 @@ hinic3_rss_queue_set_indir_tbl(void *hwdev, const u32 *indir_table, u32 indir_ta
 {
 	struct nic_rss_indirect_tbl *indir_tbl = NULL;
 	struct hinic3_cmd_buf *cmd_buf = NULL;
+	struct hinic3_nic_dev *nic_dev = NULL;
 	u32 i, size;
 	u32 *temp = NULL;
 	u64 out_param = 0;
@@ -2434,9 +2488,16 @@ hinic3_rss_queue_set_indir_tbl(void *hwdev, const u32 *indir_table, u32 indir_ta
 	cmd_buf->size = sizeof(struct nic_rss_indirect_tbl);
 	indir_tbl = (struct nic_rss_indirect_tbl *)cmd_buf->buf;
 	memset(indir_tbl, 0, sizeof(*indir_tbl));
-	indir_tbl->dw0.bs.qgrp_id = q_grp_id - HINIC3_QGRP_START_INDEX;
-	indir_tbl->dw0.bs.op_code = 1;
-	indir_tbl->dw0.value = cpu_to_be32(indir_tbl->dw0.value);
+	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
+	if (HINIC3_SUPPORT_FDIR_EXT(nic_dev)) {
+		indir_tbl->dw2.bs.temp_id = q_grp_id;
+		indir_tbl->dw2.bs.op_code = HINIC3_NIC_SET_FDIR_RSS_INDIR_TBL;
+		indir_tbl->dw2.value = cpu_to_be32(indir_tbl->dw2.value);
+	} else {
+		indir_tbl->dw0.bs.qgrp_id = q_grp_id - HINIC3_QGRP_START_INDEX;
+		indir_tbl->dw0.bs.op_code = 1;
+		indir_tbl->dw0.value = cpu_to_be32(indir_tbl->dw0.value);
+	}
 
 	for (i = 0; i < indir_table_size; i++)
 		indir_tbl->entry[i] = (u16)(*(indir_table + i));
@@ -2448,8 +2509,8 @@ hinic3_rss_queue_set_indir_tbl(void *hwdev, const u32 *indir_table, u32 indir_ta
 		temp[i] = cpu_to_be32(temp[i]);
 
 	err = hinic3_cmdq_direct_resp(hwdev, HINIC3_MOD_L2NIC,
-						HINIC3_UCODE_CMD_SET_RSS_INDIR_TABLE,
-						cmd_buf, &out_param, 0);
+				      HINIC3_UCODE_CMD_SET_RSS_INDIR_TABLE,
+				      cmd_buf, &out_param, 0);
 	if (err || out_param != 0) {
 		PMD_DRV_LOG(ERR, "Set rss indir table failed");
 		err = -EFAULT;

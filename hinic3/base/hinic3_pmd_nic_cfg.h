@@ -958,7 +958,8 @@ struct hinic3_rss_template_mgmt {
 	u16 func_id;
 	u8 cmd;
 	u8 template_id;
-	u8 rsvd1[4];
+	u16 temp_id; /* FDIR RSS template id, used by alloc/free */
+	u8 rsvd1[2];
 };
 
 struct hinic3_cmd_rss_hash_key {
@@ -1071,6 +1072,14 @@ struct hinic3_tcam_result {
 			u32 flag : 1;
 			u32 rsvd : 21;
 		}bs;
+		struct {
+			u32 rss_temp_id : 8;
+			u32 rss_instance_id : 6;
+			u32 rss_node_id : 5;
+			u32 rss_level : 2;
+			u32 rss_type : 8;
+			u32 rsvd : 3;
+		} temp;
 	}dw0;
 
 	union {
@@ -1700,6 +1709,9 @@ int hinic3_rss_template_alloc(void *hwdev, u16 q_grp_id);
  * @retval non-zero : Failure
  */
 int hinic3_rss_template_free(void *hwdev, u16 q_grp_id);
+
+int hinic3_rss_sem_template_alloc(void *hwdev, u16 *temp_id);
+int hinic3_rss_sem_template_free(void *hwdev, u16 *temp_id);
 
 /**
  * Set RSS indirect table

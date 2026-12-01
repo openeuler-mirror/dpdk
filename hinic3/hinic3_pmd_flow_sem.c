@@ -352,7 +352,8 @@ hinic3_fdir_flush_sem_tcam_rule(void *hwdev)
 
 /*
  * A semantic rule only needs the action semantics itself: queueing is handled
- * by the MPU according to rq, drop goes through the DROP action.
+ * by the MPU according to rq, drop goes through the DROP action, and RSS is
+ * described by the template id, the RSS type and the level.
  */
 static void
 hinic3_fdir_tcam_action_init_sem(struct hinic3_fdir_filter *rule,
@@ -367,6 +368,12 @@ hinic3_fdir_tcam_action_init_sem(struct hinic3_fdir_filter *rule,
 		break;
 	case RTE_FLOW_ACTION_TYPE_DROP:
 		action->action = NIC_FDIR_ACTION_DROP;
+		break;
+	case RTE_FLOW_ACTION_TYPE_RSS:
+		action->action = NIC_FDIR_ACTION_RSS;
+		action->action_rss.temp_id = rule->q_grp_id;
+		action->action_rss.rss_type = rule->rss_type;
+		action->action_rss.rss_level = rule->level;
 		break;
 	default:
 		break;

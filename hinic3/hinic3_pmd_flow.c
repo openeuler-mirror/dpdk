@@ -1385,6 +1385,56 @@ hinic3_flow_alloc_rss_group_id(struct hinic3_nic_dev *nic_dev)
 	return 0;
 }
 
+static void
+hinic3_flow_parse_rss_type(struct hinic3_nic_dev *nic_dev,
+			   const struct rte_flow_action_rss *act_r,
+			   struct hinic3_rss_type *rss_type)
+{
+	u64 types = act_r->types;
+
+	if (types == 0) {
+		*rss_type = nic_dev->rss_type;
+		/*
+		 * When the function RSS is disabled, enable the basic IPv4/IPv6
+		 * hash types for this rule only. A parse helper must not modify
+		 * the device state, otherwise rte_flow_validate() would leave a
+		 * silent side effect on nic_dev->rss_type.
+		 */
+		if (nic_dev->rss_state == HINIC3_RSS_DISABLE) {
+			rss_type->ipv4 = 1;
+			rss_type->ipv6 = 1;
+		}
+		return;
+	}
+
+	rss_type->ipv4 = (types & (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4)) ? 1 : 0;
+	rss_type->tcp_ipv4 = (types & RTE_ETH_RSS_NONFRAG_IPV4_TCP) ? 1 : 0;
+	rss_type->ipv6 = (types & (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6)) ? 1 : 0;
+	rss_type->tcp_ipv6 = (types & RTE_ETH_RSS_NONFRAG_IPV6_TCP) ? 1 : 0;
+	rss_type->udp_ipv4 = (types & RTE_ETH_RSS_NONFRAG_IPV4_UDP) ? 1 : 0;
+	rss_type->udp_ipv6 = (types & RTE_ETH_RSS_NONFRAG_IPV6_UDP) ? 1 : 0;
+}
+
+static u8
+hinic3_flow_fdir_rss_type_ctx(struct hinic3_nic_dev *nic_dev,
+			      const struct rte_flow_action_rss *act_r)
+{
+	struct hinic3_rss_type rss_type = nic_dev->rss_type;
+	u32 ctx;
+
+	hinic3_flow_parse_rss_type(nic_dev, act_r, &rss_type);
+	ctx = HINIC3_RSS_TYPE_SET(rss_type.ipv4, IPV4) |
+	      HINIC3_RSS_TYPE_SET(rss_type.ipv6, IPV6) |
+	      HINIC3_RSS_TYPE_SET(rss_type.ipv6_ext, IPV6_EXT) |
+	      HINIC3_RSS_TYPE_SET(rss_type.tcp_ipv4, TCP_IPV4) |
+	      HINIC3_RSS_TYPE_SET(rss_type.tcp_ipv6, TCP_IPV6) |
+	      HINIC3_RSS_TYPE_SET(rss_type.tcp_ipv6_ext, TCP_IPV6_EXT) |
+	      HINIC3_RSS_TYPE_SET(rss_type.udp_ipv4, UDP_IPV4) |
+	      HINIC3_RSS_TYPE_SET(rss_type.udp_ipv6, UDP_IPV6);
+
+	return (u8)(ctx >> HINIC3_RSS_TYPE_BYTE_SHIFT);
+}
+
 static int
 hinic3_flow_set_normal_rss_action_config(struct rte_eth_dev *dev,
 					 const struct rte_flow_action_rss *act_r,
@@ -1394,6 +1444,7 @@ hinic3_flow_set_normal_rss_action_config(struct rte_eth_dev *dev,
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	struct hinic3_rss_template_entry *template_entry = NULL;
+	bool is_sem_rss = HINIC3_SUPPORT_FDIR_EXT(nic_dev);
 	bool queues_match = false;
 	int ret;
 	u32 template_count = 0;
@@ -1434,43 +1485,43 @@ hinic3_flow_set_normal_rss_action_config(struct rte_eth_dev *dev,
 			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act, "RSS template entries exceeds max");
 			return -rte_errno;
 		}
-
-		/* Alloc global group id*/
-		ret = hinic3_mgmt_cfg_qgrp_id(nic_dev->hwdev, HINIC3_QUEUE_GROUP_ID_ALLOC, &q_grp_id);
-		if (ret != 0) {
-			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
-						"Failed to alloc q_grp_id");
-			return ret;
-		}
-
-		/* Alloc rss template */
-		ret = hinic3_rss_template_alloc(nic_dev->hwdev, q_grp_id);
-		if (ret != 0) {
-			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
-						"Failed to alloc rss template");
-			goto free_g_grp_id;
-		}
-
-		/* If RSS types are set in the rule, the RSS types are delivered.
-		 * Otherwise, the RSS types of the func are used.
-		 */
-		if (act_r->types == 0) {
-			if (nic_dev->rss_state == HINIC3_RSS_DISABLE) {
-				nic_dev->rss_type.ipv4 = 1;
-				nic_dev->rss_type.ipv6 = 1;
+		if (is_sem_rss) {
+			ret = hinic3_rss_sem_template_alloc(nic_dev->hwdev, &q_grp_id);
+			if (ret != 0) {
+				rte_flow_error_set(error, EINVAL,
+						   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+						   "Failed to alloc fdir rss template");
+				return ret;
 			}
-			ret = hinic3_cmdq_set_rss_queue_type(nic_dev->hwdev, nic_dev->rss_type, q_grp_id, HINIC3_RSS_ENABLE);
 		} else {
 			struct hinic3_rss_type rss_type = {0};
-			rss_type.ipv4 = (act_r->types & (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4)) ? 1 : 0;
-			rss_type.tcp_ipv4 = (act_r->types & RTE_ETH_RSS_NONFRAG_IPV4_TCP) ? 1 : 0;
-			rss_type.ipv6 = (act_r->types & (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6)) ? 1 : 0;
-			rss_type.tcp_ipv6 = (act_r->types & RTE_ETH_RSS_NONFRAG_IPV6_TCP) ? 1 : 0;
-			rss_type.udp_ipv4 = (act_r->types & RTE_ETH_RSS_NONFRAG_IPV4_UDP) ? 1 : 0;
-			rss_type.udp_ipv6 = (act_r->types & RTE_ETH_RSS_NONFRAG_IPV6_UDP) ? 1 : 0;
-			ret = hinic3_cmdq_set_rss_queue_type(nic_dev->hwdev, rss_type, q_grp_id, HINIC3_RSS_ENABLE);
-		}
 
+			ret = hinic3_mgmt_cfg_qgrp_id(nic_dev->hwdev,
+						      HINIC3_QUEUE_GROUP_ID_ALLOC, &q_grp_id);
+			if (ret != 0) {
+				rte_flow_error_set(error, EINVAL,
+						   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+						   "Failed to alloc q_grp_id");
+				return ret;
+			}
+
+			/* Alloc rss template */
+			ret = hinic3_rss_template_alloc(nic_dev->hwdev, q_grp_id);
+			if (ret != 0) {
+				rte_flow_error_set(error, EINVAL,
+						   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+						   "Failed to alloc rss template");
+				goto free_g_grp_id;
+			}
+
+			/* If RSS types are set in the rule, the RSS types are delivered.
+			 * Otherwise, the RSS types of the func are used.
+			 */
+			hinic3_flow_parse_rss_type(nic_dev, act_r, &rss_type);
+			ret = hinic3_cmdq_set_rss_queue_type(nic_dev->hwdev,
+							     rss_type, q_grp_id,
+							     HINIC3_RSS_ENABLE);
+		}
 		if (ret) {
 			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 					"Failed to set rss queue types");
@@ -1481,6 +1532,7 @@ hinic3_flow_set_normal_rss_action_config(struct rte_eth_dev *dev,
 		if (template_entry == NULL) {
 			rte_flow_error_set(error, ENOMEM, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 						"Failed to alloc memory for template entry");
+			ret = -ENOMEM;
 			goto free_rss_template;
 
 		}
@@ -1494,6 +1546,7 @@ hinic3_flow_set_normal_rss_action_config(struct rte_eth_dev *dev,
 			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 					"queue_num exceeds max");
 			rte_free(template_entry);
+			ret = -EINVAL;
 			goto free_rss_template;
 		}
 		rte_memcpy(template_entry->queues, act_r->queue, act_r->queue_num * sizeof(uint16_t));
@@ -1506,10 +1559,14 @@ hinic3_flow_set_normal_rss_action_config(struct rte_eth_dev *dev,
 	return 0;
 
 free_rss_template:
-	hinic3_rss_template_free(nic_dev->hwdev, q_grp_id);
+	if (is_sem_rss)
+		hinic3_rss_sem_template_free(nic_dev->hwdev, &q_grp_id);
+	else
+		hinic3_rss_template_free(nic_dev->hwdev, q_grp_id);
 
 free_g_grp_id:
-	hinic3_mgmt_cfg_qgrp_id(nic_dev->hwdev, HINIC3_QUEUE_GROUP_ID_FREE, &q_grp_id);
+	if (!is_sem_rss)
+		hinic3_mgmt_cfg_qgrp_id(nic_dev->hwdev, HINIC3_QUEUE_GROUP_ID_FREE, &q_grp_id);
 
 	return ret;
 }
@@ -1657,14 +1714,6 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 			return -rte_errno;
 		}
 
-		/* RSS is not supported on the semantic rule path yet */
-		if (HINIC3_SUPPORT_FDIR_EXT(nic_dev)) {
-			rte_flow_error_set(error, ENOTSUP,
-					   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
-					   "RSS action is not supported on semantic rules yet.");
-			return -rte_errno;
-		}
-
 		act_r = (const struct rte_flow_action_rss *)act->conf;
 		if (IS_BIFUR_MODE(nic_dev->hwdev) ||
 		   (IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) ||
@@ -1730,12 +1779,21 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 				filter->fdir_filter.action = RTE_FLOW_ACTION_TYPE_RSS;
 				filter->fdir_filter.rss_group_id = filter->template_entry->rss_group_id;
 			} else {
+				if (act_r->level > UINT8_MAX) {
+					rte_flow_error_set(error, EINVAL,
+							   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+							   "RSS level is out of range.");
+					return -rte_errno;
+				}
 				err = hinic3_flow_set_normal_rss_action_config(dev, act_r, act, error, &filter->template_entry);
 				if (err)
 					return err;
 
 				filter->fdir_filter.q_grp_id = filter->template_entry->q_grp_id;
 				filter->fdir_filter.level = act_r->level;
+				if (HINIC3_SUPPORT_FDIR_EXT(nic_dev))
+					filter->fdir_filter.rss_type =
+						hinic3_flow_fdir_rss_type_ctx(nic_dev, act_r);
 			}
 		}
 		break;
@@ -2841,11 +2899,26 @@ hinic3_fillout_indir_tbl_by_rss_template(struct hinic3_nic_dev *nic_dev,
  	}
 }
 
+static bool
+hinic3_flow_rss_entry_is_linked(struct hinic3_nic_dev *nic_dev,
+				struct hinic3_rss_template_entry *template_entry)
+{
+	struct hinic3_rss_template_entry *entry;
+
+	TAILQ_FOREACH(entry, &nic_dev->rss_template_list, node) {
+		if (entry == template_entry)
+			return true;
+	}
+
+	return false;
+}
+
 static void hinic3_flow_release_rss_template(struct hinic3_nic_dev *nic_dev,
 						struct hinic3_rss_template_entry *template_entry)
 {
 	int ret = 0;
 	u16 q_grp_id;
+	bool linked;
 
 	if (template_entry == NULL)
 		return;
@@ -2858,17 +2931,33 @@ static void hinic3_flow_release_rss_template(struct hinic3_nic_dev *nic_dev,
 		return;
 	}
 
-	/* If reference count is 1，delete RSS template and q_grp_id */
+	/* If reference count is 1, delete RSS template and q_grp_id */
 	q_grp_id = template_entry->q_grp_id;
 
-	hinic3_rss_template_free(nic_dev->hwdev, q_grp_id);
+	/*
+	 * In non-qpool mode a template is linked as soon as it is created, so it
+	 * must be in the list. If not, it was already released or never linked,
+	 * and releasing it again would touch a stale node.
+	 */
+	linked = hinic3_flow_rss_entry_is_linked(nic_dev, template_entry);
+	if (!linked && !IS_QPOOL_MODE(nic_dev->hwdev)) {
+		PMD_DRV_LOG(WARNING, "RSS template q_grp_id: %u is not in list, skip release",
+			    q_grp_id);
+		return;
+	}
 
-	ret = hinic3_mgmt_cfg_qgrp_id(nic_dev->hwdev, HINIC3_QUEUE_GROUP_ID_FREE, &q_grp_id);
-	if (ret != 0)
-		PMD_DRV_LOG(ERR, "Failed to free q_grp_id: %u, ret: %d", q_grp_id, ret);
+	if (HINIC3_SUPPORT_FDIR_EXT(nic_dev)) {
+		hinic3_rss_sem_template_free(nic_dev->hwdev, &q_grp_id);
+	} else {
+		hinic3_rss_template_free(nic_dev->hwdev, q_grp_id);
 
-	if (!IS_QPOOL_MODE(nic_dev->hwdev))
-	  	TAILQ_REMOVE(&nic_dev->rss_template_list, template_entry, node);
+		ret = hinic3_mgmt_cfg_qgrp_id(nic_dev->hwdev,
+					      HINIC3_QUEUE_GROUP_ID_FREE, &q_grp_id);
+		if (ret != 0)
+			PMD_DRV_LOG(ERR, "Failed to free q_grp_id: %u, ret: %d", q_grp_id, ret);
+	}
+	if (linked)
+		TAILQ_REMOVE(&nic_dev->rss_template_list, template_entry, node);
 
 	rte_free(template_entry);
 	PMD_DRV_LOG(INFO, "RSS template q_grp_id: %u deleted and removed from list", q_grp_id);
@@ -3101,6 +3190,12 @@ static void hinic3_flow_release_rss_group(struct hinic3_nic_dev *nic_dev,
 		if (ret != 0)
 			PMD_DRV_LOG(ERR, "Reset rss group %u indir table failed",
 				    template_entry->rss_group_id);
+	}
+
+	if (!hinic3_flow_rss_entry_is_linked(nic_dev, template_entry)) {
+		PMD_DRV_LOG(WARNING, "RSS group %u is not in list, skip remove",
+			    template_entry->rss_group_id);
+		return;
 	}
 
 	TAILQ_REMOVE(&nic_dev->rss_template_list, template_entry, node);

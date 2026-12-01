@@ -27,6 +27,8 @@
 #define NIC_RSS_CMD_TEMP_QPOOL_FREE		0x00
 #define NIC_RSS_CMD_TEMP_ALLOC			0x01
 #define NIC_RSS_CMD_TEMP_FREE			0x02
+#define NIC_RSS_CMD_FDIR_RSS_TEMP_ALLOC		0x03
+#define NIC_RSS_CMD_FDIR_RSS_TEMP_FREE		0x04
 
 #define HINIC3_RSS_TYPE_VALID_SHIFT		23
 #define HINIC3_RSS_TYPE_TCP_IPV6_EXT_SHIFT	24
@@ -37,6 +39,12 @@
 #define HINIC3_RSS_TYPE_IPV4_SHIFT		29
 #define HINIC3_RSS_TYPE_UDP_IPV6_SHIFT		30
 #define HINIC3_RSS_TYPE_UDP_IPV4_SHIFT		31
+/*
+ * The 8 per-rule RSS type bits occupy the high byte of the RSS type bitmap
+ * (bits 24..31), right below the VALID bit: this shift extracts that byte as
+ * the u8 rss_type field of the FDIR rule action.
+ */
+#define HINIC3_RSS_TYPE_BYTE_SHIFT	HINIC3_RSS_TYPE_TCP_IPV6_EXT_SHIFT
 #define HINIC3_RSS_TYPE_SET(val, member)	\
 	(((u32)(val) & 0x1) << HINIC3_RSS_TYPE_##member##_SHIFT)
 

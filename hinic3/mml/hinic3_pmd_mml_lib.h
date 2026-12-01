@@ -117,8 +117,27 @@ struct nic_rss_indirect_tbl {
 		} fdir_rss;
 		u32 value;
 	} dw1;
-	u32 rsvd0[2]; /* Make sure that 16B before entry[] */
+	union {
+		struct {
+#if defined(BYTE_ORDER) && (BYTE_ORDER == BIG_ENDIAN)
+			u32 op_code : 3;
+			u32 temp_id : 11;
+			u32 rsvd : 18;
+#else
+			u32 rsvd : 18;
+			u32 temp_id : 11;
+			u32 op_code : 3;
+#endif
+		} bs;
+		u32 value;
+	} dw2;
+	u32 rsvd0[1]; /* Make sure that 16B before entry[] */
 	u16 entry[HINIC3_RSS_INDIR_SIZE];
+};
+
+enum hinic3_nic_rss_indir_tbl_op_code {
+	HINIC3_NIC_SET_FDIR_RSS_INDIR_TBL = 2,
+	HINIC3_NIC_GET_FDIR_RSS_INDIR_TBL = 3,
 };
 
 struct drv_cmd_rss_indir_tbl {
