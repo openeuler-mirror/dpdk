@@ -1,0 +1,367 @@
+From 434d1bd970515ac09efee5b04a4b71cb958499e6 Mon Sep 17 00:00:00 2001
+From: sxdtsj <liding37@huawei.com>
+Date: Tue, 1 Dec 2026 16:43:41 +0800
+Subject: [PATCH 3/7] net/af_xdp: prepare single-owner shared FILL/COMP rings
+
+AF_XDP exposes a single FILL/COMP ring pair per UMEM, and both are
+single-producer/single-consumer. When several sockets share one UMEM,
+concurrent refill/recycle from multiple cores corrupts the rings.
+
+Prepare the data path for shared rings, without enabling them yet:
+
+- Add shared FILL/COMP ring objects and pointers (fq_p/cq_p) to the
+  umem info, a shared_rings guard, an own_pool flag, and a per-queue
+  fill_owner flag; widen the umem refcnt to 32 bits.
+- Add umem_fill_ring()/umem_comp_ring() helpers selecting the owner's
+  shared ring or the socket's own ring, and use them in the RX/TX paths.
+- Add refill_shared_fill_watermark(): the owner refills FILL toward the
+  high watermark before each peek, stopping on allocation failure so the
+  shared pool is not drained.
+- In RX, only the fill_owner recycles COMP and refills FILL when rings
+  are shared; other sockets never touch them. Restore the mbuf pool on
+  RX (shared UMEM may leave it stale).
+- kick_tx(): with shared rings, only kick (COMP is owned by the RX
+  fill_owner); otherwise recycle COMP as before. Drop the cq argument.
+- Free a driver-owned per-group mempool in xdp_umem_destroy.
+
+No functional change yet: shared_rings is never set, so all sockets
+keep their own rings and the upstream behavior is preserved.
+
+Signed-off-by: sxdtsj <liding37@huawei.com>
+---
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 174 +++++++++++++++++++++-------
+ 1 file changed, 132 insertions(+), 42 deletions(-)
+
+diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
+index 793baf2296..cc1145a121 100644
+--- a/drivers/net/af_xdp/rte_eth_af_xdp.c
++++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
+@@ -129,8 +129,18 @@ struct xsk_umem_info {
+ 	uint64_t buf_size; /* UMEM buffer size (TX copy bounds check) */
+ 	uint32_t fill_size; /* FILL ring capacity (slots) */
+ 	uint32_t comp_size; /* COMP ring capacity (slots) */
+-	RTE_ATOMIC(uint8_t) refcnt;
++	RTE_ATOMIC(uint32_t) refcnt;
+ 	uint32_t max_xsks;
++	/* Shared UMEM (single-queue multi-socket / multi-hw group): multiple
++	 * sockets share one FILL/COMP pair, which are SPSC. Only the fill_owner
++	 * refills/recycles; concurrent access corrupts the ring (memory stomp).
++	 */
++	struct xsk_ring_prod fill;
++	struct xsk_ring_cons comp;
++	struct xsk_ring_prod *fq_p; /* owner's shared fill ring */
++	struct xsk_ring_cons *cq_p; /* owner's shared comp ring */
++	bool shared_rings;        /* shared-ring concurrency guard on shared UMEM */
++	bool own_pool;            /* multi-hw: driver-built per-group pool (free on destroy) */
+ };
+ 
+ struct rx_stats {
+@@ -150,11 +160,11 @@ struct pkt_rx_queue {
+ 
+ 	struct xsk_ring_prod fq;
+ 	struct xsk_ring_cons cq;
+-
+ 	struct pkt_tx_queue *pair;
+ 	struct pollfd fds[1];
+ 	int xsk_queue_idx;
+ 	int busy_budget;
++	bool fill_owner;   /* shared UMEM: sole socket responsible for FILL refill */
+ };
+ 
+ struct tx_stats {
+@@ -200,6 +210,19 @@ struct pmd_process_private {
+ 	int rxq_xsk_fds[RTE_MAX_QUEUES_PER_PORT];
+ };
+ 
++/* Shared-UMEM sockets use the owner's FILL/COMP pair; others use their own. */
++static inline struct xsk_ring_prod *
++umem_fill_ring(struct xsk_umem_info *umem, struct xsk_ring_prod *local_fq)
++{
++	return umem->fq_p ? umem->fq_p : local_fq;
++}
++
++static inline struct xsk_ring_cons *
++umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
++{
++	return umem->cq_p ? umem->cq_p : local_cq;
++}
++
+ #define ETH_AF_XDP_IFACE_ARG			"iface"
+ #define ETH_AF_XDP_START_QUEUE_ARG		"start_queue"
+ #define ETH_AF_XDP_QUEUE_COUNT_ARG		"queue_count"
+@@ -342,35 +365,82 @@ reserve_fill_queue(struct xsk_umem_info *umem, uint16_t reserve_size,
+ }
+ 
+ #if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
++/* Shared FILL-ring refill to high watermark, called by the owner socket before
++ * every RX peek: refill min(free slots, mempool available), independent of
++ * whether the owner received packets.
++ */
++static void
++refill_shared_fill_watermark(struct xsk_umem_info *umem, struct xsk_ring_prod *fq)
++{
++	struct rte_mbuf *fq_bufs[ETH_AF_XDP_RX_BATCH_SIZE];
++	uint32_t free_slots, avail, nb_refill;
++
++	/* Refill toward full ring, clamped by avail_count. On alloc failure STOP
++	 * (break) rather than retry smaller batches: aggressive retry drains the
++	 * shared pool and starves the funnel's cross-group foreign-copy TX alloc
++	 * (local_mbuf).
++	 */
++	/* nb=1 refreshes cached_cons to get the latest free slot count. */
++	free_slots = xsk_prod_nb_free(fq, 1);
++	while (free_slots > 0) {
++		avail = rte_mempool_avail_count(umem->mb_pool);
++		nb_refill = RTE_MIN((uint32_t)ETH_AF_XDP_RX_BATCH_SIZE, free_slots);
++		nb_refill = RTE_MIN(nb_refill, avail);
++		if (nb_refill == 0)
++			break;
++		if (rte_pktmbuf_alloc_bulk(umem->mb_pool, fq_bufs, (uint16_t)nb_refill))
++			break;
++		if (reserve_fill_queue(umem, (uint16_t)nb_refill, fq_bufs, fq))
++			break;
++		free_slots -= nb_refill;
++	}
++}
++
++static void pull_umem_cq(struct xsk_umem_info *umem, int size,
++			 struct xsk_ring_cons *cq);
++
+ static uint16_t
+ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ {
+ 	struct pkt_rx_queue *rxq = queue;
+ 	struct xsk_ring_cons *rx = &rxq->rx;
+-	struct xsk_ring_prod *fq = &rxq->fq;
+ 	struct xsk_umem_info *umem = rxq->umem;
++	struct xsk_ring_prod *fq = umem_fill_ring(umem, &rxq->fq);
+ 	uint32_t idx_rx = 0;
+ 	unsigned long rx_bytes = 0;
+ 	int i;
+ 	struct rte_mbuf *fq_bufs[ETH_AF_XDP_RX_BATCH_SIZE];
+ 	struct rte_eth_dev *dev = &rte_eth_devices[rxq->port];
+ 
+-	/* Refill FILL to half-ring before peek so the kernel always has a
+-	 * batch of buffers, avoiding per-packet wakeups (upstream only refilled
+-	 * after a successful peek, degenerating to one-packet-at-a-time).
++	/* Shared rings: only fill_owner refills FILL/recycles COMP; others never
++	 * touch them (multi-consumer corrupts the SPSC ring).
+ 	 */
+-	if (fq->size > 0) {
+-		uint32_t target = fq->size >> 1;
+-		uint32_t free_slots = xsk_prod_nb_free(fq, 1);
+-
+-		if (free_slots > target) {
+-			uint32_t n = RTE_MIN(free_slots - target,
+-					(uint32_t)ETH_AF_XDP_RX_BATCH_SIZE);
+-
+-			if (!rte_pktmbuf_alloc_bulk(umem->mb_pool,
+-						    fq_bufs, (uint16_t)n))
+-				(void)reserve_fill_queue(umem, (uint16_t)n,
+-							 fq_bufs, fq);
++	if (umem->shared_rings && rxq->fill_owner) {
++		/* Recycle COMP first, then refill FILL; drain the full COMP ring to
++		 * avoid COMP-full stalling TX.
++		 */
++		pull_umem_cq(umem, (int)umem->comp_size, umem->cq_p);
++		refill_shared_fill_watermark(umem, fq);
++	} else if (!umem->shared_rings) {
++		/* Non-shared: COMP is recycled by kick_tx; RX only refills FILL. */
++
++		/* Refill FILL to half-ring before peek so the kernel always has a
++		 * batch of buffers, avoiding per-packet wakeups (upstream only refilled
++		 * after a successful peek, degenerating to one-packet-at-a-time).
++		 */
++		if (fq->size > 0) {
++			uint32_t target = fq->size >> 1;
++			uint32_t free_slots = xsk_prod_nb_free(fq, 1);
++
++			if (free_slots > target) {
++				uint32_t nb_refill = RTE_MIN(free_slots - target,
++						(uint32_t)ETH_AF_XDP_RX_BATCH_SIZE);
++
++				if (!rte_pktmbuf_alloc_bulk(umem->mb_pool,
++							    fq_bufs, (uint16_t)nb_refill))
++					(void)reserve_fill_queue(umem, (uint16_t)nb_refill,
++								 fq_bufs, fq);
++			}
+ 		}
+ 	}
+ 
+@@ -392,17 +462,20 @@ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 		return 0;
+ 	}
+ 
+-	/* allocate bufs for fill queue replenishment after rx */
+-	if (rte_pktmbuf_alloc_bulk(umem->mb_pool, fq_bufs, nb_pkts)) {
+-		AF_XDP_LOG_LINE(DEBUG,
+-			"Failed to get enough buffers for fq.");
+-		/* rollback cached_cons which is added by
+-		 * xsk_ring_cons__peek
+-		 */
+-		rx->cached_cons -= nb_pkts;
+-		dev->data->rx_mbuf_alloc_failed += nb_pkts;
++	/* Non-shared: replenish nb_pkts after RX (shared is done by owner up front). */
++	if (!umem->shared_rings) {
++		/* allocate bufs for fill queue replenishment after rx */
++		if (rte_pktmbuf_alloc_bulk(umem->mb_pool, fq_bufs, nb_pkts)) {
++			AF_XDP_LOG_LINE(DEBUG,
++				"Failed to get enough buffers for fq.");
++			/* rollback cached_cons which is added by
++			 * xsk_ring_cons__peek
++			 */
++			rx->cached_cons -= nb_pkts;
++			dev->data->rx_mbuf_alloc_failed += nb_pkts;
+ 
+-		return 0;
++			return 0;
++		}
+ 	}
+ 
+ 	for (i = 0; i < nb_pkts; i++) {
+@@ -421,6 +494,8 @@ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 		bufs[i] = (struct rte_mbuf *)
+ 				xsk_umem__get_data(umem->buffer, addr +
+ 					umem->mb_pool->header_size);
++		/* Restore the mbuf's pool (shared UMEM may leave it stale/NULL). */
++		bufs[i]->pool = umem->mb_pool;
+ 		bufs[i]->data_off = offset - sizeof(struct rte_mbuf) -
+ 			rte_pktmbuf_priv_size(umem->mb_pool) -
+ 			umem->mb_pool->header_size;
+@@ -432,7 +507,8 @@ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	}
+ 
+ 	xsk_ring_cons__release(rx, nb_pkts);
+-	(void)reserve_fill_queue(umem, nb_pkts, fq_bufs, fq);
++	if (!umem->shared_rings)
++		(void)reserve_fill_queue(umem, nb_pkts, fq_bufs, fq);
+ 
+ 	/* statistics */
+ 	rxq->stats.rx_pkts += nb_pkts;
+@@ -447,7 +523,7 @@ af_xdp_rx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	struct pkt_rx_queue *rxq = queue;
+ 	struct xsk_ring_cons *rx = &rxq->rx;
+ 	struct xsk_umem_info *umem = rxq->umem;
+-	struct xsk_ring_prod *fq = &rxq->fq;
++	struct xsk_ring_prod *fq = umem_fill_ring(umem, &rxq->fq);
+ 	uint32_t idx_rx = 0;
+ 	unsigned long rx_bytes = 0;
+ 	int i;
+@@ -567,13 +643,24 @@ pull_umem_cq(struct xsk_umem_info *umem, int size, struct xsk_ring_cons *cq)
+ }
+ 
+ static void
+-kick_tx(struct pkt_tx_queue *txq, struct xsk_ring_cons *cq)
++kick_tx(struct pkt_tx_queue *txq)
+ {
+ 	struct xsk_umem_info *umem = txq->umem;
+ 
++	/* Shared: single kick, no COMP recycle, no retry (COMP is owned by the
++	 * RX fill_owner). Non-shared: recycle COMP here (upstream behavior).
++	 */
++	if (umem->shared_rings) {
++		if (tx_syscall_needed(&txq->tx))
++			(void)send(xsk_socket__fd(txq->pair->xsk), NULL, 0, MSG_DONTWAIT);
++		return;
++	}
++
++	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
++
+ 	pull_umem_cq(umem, XSK_RING_CONS__DEFAULT_NUM_DESCS, cq);
+ 
+-	if (tx_syscall_needed(&txq->tx))
++	if (tx_syscall_needed(&txq->tx)) {
+ 		while (send(xsk_socket__fd(txq->pair->xsk), NULL,
+ 			    0, MSG_DONTWAIT) < 0) {
+ 			/* some thing unexpected */
+@@ -586,6 +673,7 @@ kick_tx(struct pkt_tx_queue *txq, struct xsk_ring_cons *cq)
+ 					     XSK_RING_CONS__DEFAULT_NUM_DESCS,
+ 					     cq);
+ 		}
++	}
+ }
+ 
+ static inline struct xdp_desc *
+@@ -628,13 +716,10 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	int i;
+ 	uint16_t count = 0;
+ 	struct xdp_desc *desc;
+-	struct xsk_ring_cons *cq = &txq->pair->cq;
+-	uint32_t free_thresh = cq->size >> 1;
++	/* COMP: recycled by kick_tx (non-shared) or fill_owner in RX (shared). */
++	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
+ 	void *pkt;
+ 
+-	if (xsk_cons_nb_avail(cq, free_thresh) >= free_thresh)
+-		pull_umem_cq(umem, XSK_RING_CONS__DEFAULT_NUM_DESCS, cq);
+-
+ 	for (i = 0; i < nb_pkts; i++) {
+ 		mbuf = bufs[i];
+ 
+@@ -649,7 +734,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 			/* Same UMEM: zero-copy direct send. */
+ 			desc = reserve_and_fill(txq, mbuf, umem, NULL);
+ 			if (!desc) {
+-				kick_tx(txq, cq);
++				kick_tx(txq);
+ 				desc = reserve_and_fill(txq, mbuf, umem, NULL);
+ 				/* Unsent mbuf stays owned by the caller; never free it here. */
+ 				if (!desc)
+@@ -692,7 +777,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 
+ out:
+ 	xsk_ring_prod__submit(&txq->tx, count);
+-	kick_tx(txq, cq);
++	kick_tx(txq);
+ 
+ 	txq->stats.tx_pkts += count;
+ 	txq->stats.tx_bytes += tx_bytes;
+@@ -711,7 +796,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	unsigned long tx_bytes = 0;
+ 	int i;
+ 	uint32_t idx_tx;
+-	struct xsk_ring_cons *cq = &txq->pair->cq;
++	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
+ 
+ 	pull_umem_cq(umem, nb_pkts, cq);
+ 
+@@ -721,7 +806,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 		return 0;
+ 
+ 	if (xsk_ring_prod__reserve(&txq->tx, nb_pkts, &idx_tx) != nb_pkts) {
+-		kick_tx(txq, cq);
++		kick_tx(txq);
+ 		rte_ring_enqueue_bulk(umem->buf_ring, addrs, nb_pkts, NULL);
+ 		return 0;
+ 	}
+@@ -744,7 +829,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 
+ 	xsk_ring_prod__submit(&txq->tx, nb_pkts);
+ 
+-	kick_tx(txq, cq);
++	kick_tx(txq);
+ 
+ 	txq->stats.tx_pkts += nb_pkts;
+ 	txq->stats.tx_bytes += tx_bytes;
+@@ -1086,6 +1171,8 @@ xdp_umem_destroy(struct xsk_umem_info *umem)
+ 	umem->umem = NULL;
+ 
+ #if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
++	if (umem->own_pool && umem->mb_pool != NULL)
++		rte_mempool_free(umem->mb_pool);
+ 	umem->mb_pool = NULL;
+ #else
+ 	rte_memzone_free(umem->mz);
+@@ -2005,6 +2092,9 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
+ 
+ 	txq = &internals->tx_queues[tx_queue_id];
+ 
++	/* Same-queue TX/RX: TX reuses the paired RX socket/umem. */
++	txq->umem = internals->rx_queues[tx_queue_id].umem;
++
+ 	dev->data->tx_queues[tx_queue_id] = txq;
+ 	return 0;
+ }
+-- 
+2.56.0.windows.4
+
