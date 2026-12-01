@@ -140,7 +140,7 @@ flow_sec_dev_setup(void)
 	g_mock_rss_queue_set_indir_tbl_ret = 0;
 	g_mock_rss_cfg_ret = 0;
 	g_mock_flow_query_fdir_ret = 0;
-	g_mock_is_sp620_nic = true;
+	g_sec_mock_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 
 	/* Reset sec TCAM mock variables */
 	g_mock_fdir_alloc_sec_tcam_block_ret = 0;
@@ -959,7 +959,7 @@ test_sec_validate_no_sp620(void)
 
 	flow_sec_dev_setup();
 	/* Override: not SP620, sec_tcam should be skipped */
-	g_mock_is_sp620_nic = false;
+	g_sec_mock_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 
 	make_eth_item(&eth_spec, &eth_mask, 0, &pattern[0]);
 	make_ipv4_item(&ip_spec, &ip_mask, 0xC0A80101, 0xC0A80102, &pattern[1]);

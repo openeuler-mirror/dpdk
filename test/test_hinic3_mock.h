@@ -106,10 +106,6 @@ extern int g_mock_del_vlan_ret;
 extern int g_mock_set_port_mtu_ret;
 extern int g_mock_set_rx_mode_ret;
 
-/* TX compact mock control variables */
-extern bool g_mock_is_sp620_nic;
-extern bool g_mock_is_sp230_nic;
-
 /* NIC cfg mock control variables */
 extern enum func_type g_mock_func_type;
 extern u8 g_mock_physical_port_id;

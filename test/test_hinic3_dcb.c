@@ -71,7 +71,7 @@ dcb_test_setup(void)
 	g_dcb_hwif.attr.func_type = TYPE_PF;
 
 	/* Set mock variables to defaults */
-	g_mock_is_sp620_nic = true;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_mock_mgmt_sync_ret = 0;
 	g_mock_msg_to_mgmt_sync_ret = 0;
 	g_mock_mbox_to_pf_ret = 0;
@@ -95,7 +95,7 @@ static void
 dcb_test_teardown(void)
 {
 	/* Reset all mock variables to defaults */
-	g_mock_is_sp620_nic = false;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_mock_mgmt_sync_ret = 0;
 	g_mock_msg_to_mgmt_sync_ret = 0;
 	g_mock_mbox_to_pf_ret = 0;
@@ -515,7 +515,7 @@ test_configure_dcb_hw_pf_success(void)
 	g_dcb.hw_dcb_cfg.default_cos = 0;
 	g_dcb.hw_dcb_cfg.pcp_user_cos_num = 8;
 	g_dcb_hwif.attr.func_type = TYPE_PF;
-	g_mock_is_sp620_nic = true;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_dcb_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 	g_dcb_nic_dev.num_sqs = 256;
 
@@ -532,7 +532,7 @@ test_configure_dcb_hw_vf_not_sp620(void)
 	g_dcb.hw_dcb_cfg.default_cos = 0;
 	g_dcb.hw_dcb_cfg.pcp_user_cos_num = 4;
 	g_dcb_hwif.attr.func_type = TYPE_VF;
-	g_mock_is_sp620_nic = false;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_dcb_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 	g_dcb_nic_dev.num_sqs = 256;
 
@@ -549,7 +549,7 @@ test_configure_dcb_hw_sync_fail(void)
 	g_dcb.hw_dcb_cfg.default_cos = 0;
 	g_dcb.hw_dcb_cfg.pcp_user_cos_num = 8;
 	g_dcb_hwif.attr.func_type = TYPE_PF;
-	g_mock_is_sp620_nic = true;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_dcb_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 	g_dcb_nic_dev.num_sqs = 256;
 	/* l2nic_msg_to_mgmt_sync is defined in the same TU as
@@ -571,7 +571,7 @@ test_configure_dcb_hw_small_sqs(void)
 	g_dcb.hw_dcb_cfg.default_cos = 0;
 	g_dcb.hw_dcb_cfg.pcp_user_cos_num = 8;
 	g_dcb_hwif.attr.func_type = TYPE_PF;
-	g_mock_is_sp620_nic = true;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_dcb_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 	/* hinic3_dcb_init_tm uses ets->tqps_num (=HINIC3_MAX_QUEUE_NUM=256),
 	 * not nic_dev->num_sqs, so even with num_sqs=2 the function succeeds. */
@@ -604,7 +604,7 @@ test_setup_cos_zero(void)
 	g_dcb.hw_dcb_cfg.pcp_user_cos_num = 0;
 	g_dcb.cos_config_num_max = 8;
 	g_dcb_hwif.attr.func_type = TYPE_PF;
-	g_mock_is_sp620_nic = true;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_dcb_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 	g_dcb_nic_dev.num_sqs = 256;
 
@@ -622,7 +622,7 @@ test_setup_cos_valid(void)
 	g_dcb.hw_dcb_cfg.pcp_user_cos_num = 2;
 	g_dcb.cos_config_num_max = 8;
 	g_dcb_hwif.attr.func_type = TYPE_PF;
-	g_mock_is_sp620_nic = true;
+	g_dcb_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_dcb_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 	g_dcb_nic_dev.num_sqs = 256;
 

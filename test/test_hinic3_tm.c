@@ -46,9 +46,9 @@ static struct rte_eth_dev g_tm_eth_dev;
 static struct rte_eth_dev_data g_tm_dev_data;
 static const struct rte_tm_ops *g_tm_ops;
 
-/* Mock PCI device so is_sp620_nic (called intra-TU by hinic3_dev_info_get
- * in hinic3_pmd_ethdev.c, bypassing --wrap) can safely dereference
- * rte_eth_devices[0].device via RTE_ETH_DEV_TO_PCI. */
+/* Mock PCI device so hinic3_dev_info_get (called intra-TU by the TM code)
+ * can safely dereference rte_eth_devices[0].device via
+ * RTE_ETH_DEV_TO_PCI. The SP chip type is read from nic_dev->nic_type. */
 static struct rte_pci_device g_tm_pci_dev;
 
 /* Node ID layout (max_sqs=64):
@@ -97,7 +97,7 @@ tm_test_setup(void)
 	g_tm_dev_data.nb_tx_queues = 64;
 
 	/* Set mock variables to defaults */
-	g_mock_is_sp620_nic = true;
+	g_tm_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_mock_mgmt_sync_ret = 0;
 	g_mock_msg_to_mgmt_sync_ret = 0;
 	g_mock_mbox_to_pf_ret = 0;
@@ -122,12 +122,11 @@ tm_test_setup(void)
 	/* Set cos_valid_bitmap in svc_cap */
 	g_tm_cfg_mgmt.svc_cap.cos_valid_bitmap = 0xFF;
 
-	/* Set up PCI device so is_sp620_nic (called internally by
-	 * hinic3_dev_info_get via hinic3_tm_max_tx_queues_get) works.
-	 * is_sp620_nic is in the same TU as hinic3_dev_info_get
-	 * (hinic3_pmd_ethdev.c), so --wrap cannot intercept it.
-	 * It dereferences rte_eth_devices[hwdev->port_id].device via
-	 * RTE_ETH_DEV_TO_PCI, which is NULL in the zeroed global array. */
+	/* Set up PCI device so hinic3_dev_info_get (called internally by
+	 * hinic3_tm_max_tx_queues_get) works. It dereferences
+	 * rte_eth_devices[hwdev->port_id].device via RTE_ETH_DEV_TO_PCI,
+	 * which is NULL in the zeroed global array. The SP chip type is
+	 * read from nic_dev->nic_type. */
 	memset(&g_tm_pci_dev, 0, sizeof(g_tm_pci_dev));
 	g_tm_pci_dev.id.device_id = HINIC3_DEV_ID_SP620;
 	rte_eth_devices[0].device = &g_tm_pci_dev.device;
@@ -182,7 +181,7 @@ tm_test_teardown(void)
 	}
 
 	/* Reset mock variables */
-	g_mock_is_sp620_nic = false;
+	g_tm_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_mock_mgmt_sync_ret = 0;
 	g_mock_msg_to_mgmt_sync_ret = 0;
 	g_mock_mbox_to_pf_ret = 0;

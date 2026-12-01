@@ -1111,8 +1111,8 @@ static int hinic3_add_tcam_filter(struct rte_eth_dev *dev,
 	if (hinic3_get_bifur_enable(nic_dev->hwdev, &bifur_en, 0, 0) != 0) 
 		PMD_DRV_LOG(WARNING, "hinic3 get port table bifur enable status failed."); 
 
-	if (!is_sp230_nic(nic_dev) &&
-	    (IS_QPOOL_MODE(nic_dev->hwdev) || fdir_tcam_rule->data.dw1.bs.action != 0 || ((IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) && is_sp560_nic(nic_dev))))
+	if (!IS_SP230_NIC(nic_dev) &&
+	    (IS_QPOOL_MODE(nic_dev->hwdev) || fdir_tcam_rule->data.dw1.bs.action != 0 || ((IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) && IS_SP560_NIC(nic_dev))))
  	 	tcam_rule_type = TCAM_RULE_Q_GROUP_TYPE;
  	else
  	 	tcam_rule_type = TCAM_RULE_FDIR_TYPE;

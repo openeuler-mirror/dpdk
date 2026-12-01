@@ -482,6 +482,7 @@ struct hinic3_rxq {
 	u16 port_id;
 	u8  is_scattered_rx;
 	u8  dp_intr_en;
+	u8  is_sp560_nic;	/* SP560 needs the DMA-aligned CQE fixups */
 	u32 rx_dma_align;	/* 0 = disabled; 1-15 = direct offset; else 64/128/256/512 */
 	u32 rx_empty_loop;	/* max empty CQE spin count; 0 converted to UINT32_MAX */
 

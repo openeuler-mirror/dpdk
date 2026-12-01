@@ -646,7 +646,7 @@ static int hinic3_rearm_rxq_mbuf(struct hinic3_rxq *rxq)
 			 * pointing at the aligned address and the CQE occupies
 			 * the headroom space.
 			 */
-			if (is_sp560_nic(nic_dev) && rxq->rx_dma_align)
+			if (rxq->is_sp560_nic && rxq->rx_dma_align)
 				dma_addr -= HINIC3_RX_DMA_ALIGN_CQE_OFFSET;
 			rq_wqe->compact_wqe.buf_hi_addr =
 				hinic3_hw_be32(upper_32_bits(dma_addr));
@@ -831,7 +831,7 @@ int hinic3_update_rss_config(struct rte_eth_dev *dev,
 		goto init_rss_fail;
 	}
 
-	if (IS_QPOOL_MODE(nic_dev->hwdev) && is_sp230_nic(nic_dev)) {
+	if (IS_QPOOL_MODE(nic_dev->hwdev) && IS_SP230_NIC(nic_dev)) {
 		err = hinic3_get_group_num_qpool(nic_dev, &num_tc);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Get group num failed, err: %d", err);
@@ -1012,7 +1012,7 @@ static int hinic3_poll_integrated_cqe_rq_empty(struct hinic3_rxq *rxq)
 	hw_ci = hinic3_get_rq_hw_ci(rxq);
 
 	/* Wait for the hardware to drain */
-	if (is_sp560_nic(rxq->nic_dev)) {
+	if (rxq->is_sp560_nic) {
 		timeout = msecs_to_jiffies(HINIC3_FLUSH_QUEUE_TIMEOUT) + jiffies;
 		do {
 			hw_ci = hinic3_get_rq_hw_ci(rxq);
@@ -1132,7 +1132,7 @@ int hinic3_stop_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 	rte_spinlock_unlock(&nic_dev->queue_list_lock);
 
 	/* Send flush rq cmd to uCode */
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		err = hinic3_set_rq_enable(nic_dev, rxq->local_qid, false);
 	else
 		err = hinic3_set_rq_flush(nic_dev->hwdev, rxq->local_qid);
@@ -1156,7 +1156,7 @@ int hinic3_stop_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 	return 0;
 
 poll_rq_failed:
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		(void)hinic3_set_rq_enable(nic_dev, rxq->local_qid, true);
 rq_flush_failed:
 	rte_spinlock_lock(&nic_dev->queue_list_lock);
@@ -1180,7 +1180,7 @@ int hinic3_start_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 	hinic3_add_rq_to_rx_queue_list(nic_dev, rxq->q_id);
 
 	if (nic_dev->rss_state == HINIC3_RSS_ENABLE) {
-		if (is_sp230_nic(nic_dev))
+		if (IS_SP230_NIC(nic_dev))
 			err = hinic3_set_rq_enable(nic_dev, rxq->local_qid, true);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Flush rq failed, eth_dev:%s, queue_idx:%d\n",
@@ -1410,7 +1410,7 @@ hinic3_rx_integrated_cqe_done(struct hinic3_rxq *rxq, volatile struct hinic3_rq_
 	 * CQE is at buf_addr + data_off - HINIC3_RX_DMA_ALIGN_CQE_OFFSET.
 	 */
 	cqe_off = rxm->data_off;
-	if (is_sp560_nic(rxq->nic_dev) && rxq->rx_dma_align)
+	if (rxq->is_sp560_nic && rxq->rx_dma_align)
 		cqe_off -= HINIC3_RX_DMA_ALIGN_CQE_OFFSET;
 
 #ifdef DPDK_21_11
@@ -1443,7 +1443,7 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 	u64 rx_bytes = 0;
 	struct hinic3_rx_compact_cqe compact_cqe;
 	u8 cqe_len;
-	bool is_sp560 = is_sp560_nic(rxq->nic_dev);
+	bool is_sp560 = rxq->is_sp560_nic;
 	bool is_scattered = rxq->is_scattered_rx;
 	u32 rss_type = rxq->nic_dev->rss_type.val;
 	u16 checksum_err;

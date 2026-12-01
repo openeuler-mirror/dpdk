@@ -206,6 +206,20 @@ struct hinic3_nic_common_dev_config {
 				       */
 };
 
+enum hinic3_nic_type {
+	HINIC3_NIC_TYPE_UNKNOWN = 0,
+	HINIC3_NIC_TYPE_SP230,
+	HINIC3_NIC_TYPE_SP560,
+	HINIC3_NIC_TYPE_SP620,
+};
+
+#define IS_SP230_NIC(nic_dev) \
+	(((struct hinic3_nic_dev *)(nic_dev))->nic_type == HINIC3_NIC_TYPE_SP230)
+#define IS_SP560_NIC(nic_dev) \
+	(((struct hinic3_nic_dev *)(nic_dev))->nic_type == HINIC3_NIC_TYPE_SP560)
+#define IS_SP620_NIC(nic_dev) \
+	(((struct hinic3_nic_dev *)(nic_dev))->nic_type == HINIC3_NIC_TYPE_SP620)
+
 struct hinic3_nic_dev {
 	struct hinic3_hwdev *hwdev; /* Hardware device */
 
@@ -231,6 +245,8 @@ struct hinic3_nic_dev {
 	u16 num_rss;
 
 	struct hinic3_rss_type rss_type;
+
+	enum hinic3_nic_type nic_type;
 
 	u32 rx_mode;
 	u8 rx_queue_list[HINIC3_MAX_QUEUE_NUM];
@@ -388,9 +404,6 @@ void hinic3_sw_rss_flush_all(struct hinic3_nic_dev *nic_dev,
 
 extern const struct rte_flow_ops hinic3_flow_ops;
 
-bool is_sp230_nic(struct hinic3_nic_dev *nic_dev);
-bool is_sp620_nic(struct hinic3_nic_dev *nic_dev);
-bool is_sp560_nic(struct hinic3_nic_dev *nic_dev);
 bool is_sp230_pci_dev(struct rte_pci_device *pci_dev);
 int hinic3_dev_rx_queue_intr_enable(struct rte_eth_dev *dev, uint16_t queue_id);
 int hinic3_dev_rx_queue_intr_disable(struct rte_eth_dev *dev,
