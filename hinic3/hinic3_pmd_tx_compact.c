@@ -1027,6 +1027,7 @@ static void *hinic3_copy_tx_mbuf_multi(struct hinic3_nic_dev *nic_dev,
 				  struct rte_mbuf *mbuf, struct hinic3_wqe_info *wqe_info)
 {
 	u8 i;
+	u8 *src;
 	u32 remaining_len, dst_mbuf_space, copy_size, copy_offset = 0;
 	struct rte_mbuf *prev_mbuf = NULL;
 	struct rte_mbuf *head_mbuf = NULL;
@@ -1057,15 +1058,16 @@ static void *hinic3_copy_tx_mbuf_multi(struct hinic3_nic_dev *nic_dev,
 	/* Copy data to mbufs - mbuf already points to first SGE to copy */
 	cur_mbuf = head_mbuf;
 	while (mbuf != NULL) {
+		src = (u8 *)mbuf->buf_addr + mbuf->data_off;
 		remaining_len = mbuf->data_len;
 		while (remaining_len > 0 && cur_mbuf != NULL) {
 			dst_mbuf_space = HINIC3_COPY_MBUF_SIZE - copy_offset;
 			copy_size = RTE_MIN(remaining_len, dst_mbuf_space);
 
 			rte_memcpy((u8 *)cur_mbuf->buf_addr + copy_offset,
-				   (u8 *)mbuf->buf_addr + mbuf->data_off,
-				   copy_size);
+				   src, copy_size);
 
+			src += copy_size;
 			cur_mbuf->data_len += copy_size;
 			copy_offset += copy_size;
 			remaining_len -= copy_size;
