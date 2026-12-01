@@ -214,6 +214,7 @@ static int hinic3_xmit_mbuf_cleanup(struct hinic3_txq *txq, u32 free_cnt)
 	struct rte_mbuf *mbuf = NULL;
 	struct rte_mbuf *mbuf_temp = NULL;
 	struct rte_mbuf *mbuf_free[HINIC3_MAX_TX_FREE_BULK];
+	struct rte_mempool *pool = NULL;
 	int nb_free = 0;
 	int wqebb_cnt = 0;
 	u16 hw_ci, sw_ci, sq_mask;
@@ -224,6 +225,8 @@ static int hinic3_xmit_mbuf_cleanup(struct hinic3_txq *txq, u32 free_cnt)
 	sq_mask = txq->q_mask;
 
 	for (i = 0; i < free_cnt; ++i) {
+		rte_prefetch0(txq->tx_info[(sw_ci + HINIC3_TX_CLEANUP_PREFETCH) &
+					   sq_mask].mbuf);
 		tx_info = &txq->tx_info[sw_ci];
 		if (hw_ci == sw_ci ||
 		    (((hw_ci - sw_ci) & sq_mask) < tx_info->wqebb_cnt))
@@ -245,12 +248,16 @@ static int hinic3_xmit_mbuf_cleanup(struct hinic3_txq *txq, u32 free_cnt)
 			if (unlikely(mbuf_temp == NULL))
 				continue;
 
+			if (nb_free == 0)
+				pool = mbuf_temp->pool;
+
 			mbuf_free[nb_free++] = mbuf_temp;
-			if (unlikely(mbuf_temp->pool != mbuf_free[0]->pool ||
+			if (unlikely(mbuf_temp->pool != pool ||
 			    nb_free >= HINIC3_MAX_TX_FREE_BULK)) {
-				rte_mempool_put_bulk(mbuf_free[0]->pool,
-					(void **)mbuf_free, (nb_free - 1));
+				rte_mempool_put_bulk(pool, (void **)mbuf_free,
+						     (nb_free - 1));
 				nb_free = 0;
+				pool = mbuf_temp->pool;
 				mbuf_free[nb_free++] = mbuf_temp;
 			}
 		} else {
@@ -260,8 +267,7 @@ static int hinic3_xmit_mbuf_cleanup(struct hinic3_txq *txq, u32 free_cnt)
 	}
 
 	if (nb_free > 0)
-		rte_mempool_put_bulk(mbuf_free[0]->pool, (void **)mbuf_free,
-				     nb_free);
+		rte_mempool_put_bulk(pool, (void **)mbuf_free, nb_free);
 
 	hinic3_update_sq_local_ci(txq, wqebb_cnt);
 

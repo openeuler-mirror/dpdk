@@ -70,6 +70,7 @@
 #define HINIC3_DEFAULT_TX_FREE_LOOP   1000
 
 #define HINIC3_DEFAULT_RX_FREE_THRESH	32
+#define HINIC3_COMPACT_RX_FREE_THRESH	64
 #define HINIC3_DEFAULT_TX_FREE_THRESH	32
 
 #define HINIC3_RX_WAIT_CYCLE_THRESH	150
@@ -1023,6 +1024,7 @@ static void hinic3_reset_rx_queue(struct rte_eth_dev *dev)
 		rxq->delta = rxq->q_depth;
 		rxq->next_to_update = 0;
 		rxq->hw_cons_idx = 0;
+		rxq->warmup_done = 0;
 		/*
 		 * Hardware does not clear the CI write-back memory on reset,
 		 * so the stale hw_ci must be cleared as well, otherwise the
@@ -1253,6 +1255,20 @@ hinic3_rx_queue_dma_create(struct rte_eth_dev *dev, struct hinic3_rxq *rxq,
 	}
 
 	if (nic_dev->config.rx_cqe_compact_en) {
+		/*
+		 * Cache the per-slot CQE virtual address so the fast path can
+		 * prefetch it without walking mbuf->buf_addr/data_off first.
+		 */
+		rxq->cqe_addrs = rte_zmalloc_socket("cqe_addrs",
+						    vector_len * sizeof(void *),
+						    RTE_CACHE_LINE_SIZE, (int)socket_id);
+		if (!rxq->cqe_addrs) {
+			PMD_DRV_LOG(ERR, "Allocate cqe_addrs failed, dev_name: %s",
+				    dev->data->name);
+			err = -ENOMEM;
+			goto alloc_cqe_addrs_fail;
+		}
+
 		ci_mz = hinic3_dma_zone_reserve(dev, "hinic3_ci_mz", qid,
 						ci_mz_size, ci_mz_align, (int)socket_id);
 
@@ -1299,6 +1315,9 @@ fill_rx_wqe_fail:
 	hinic3_memzone_free(rxq->cqe_mz);
 
 alloc_cqe_ci_mz_fail:
+	rte_free(rxq->cqe_addrs);
+
+alloc_cqe_addrs_fail:
 	rte_free(rxq->rx_info);
 
 alloc_rx_info_fail:
@@ -1398,8 +1417,14 @@ static int hinic3_rx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 	 *  -rx_free_thresh must be less than the size of the ring minus 1.
 	 * When set to zero use default values.
 	 */
-	rx_free_thresh = (u16)((rx_conf->rx_free_thresh) ?
-		rx_conf->rx_free_thresh : HINIC3_DEFAULT_RX_FREE_THRESH);
+	if (rx_conf->rx_free_thresh) {
+		rx_free_thresh = (u16)rx_conf->rx_free_thresh;
+	} else if (nic_dev->config.rx_cqe_compact_en) {
+		/* The compact rearm watermark is raised to cut rearm overhead. */
+		rx_free_thresh = HINIC3_COMPACT_RX_FREE_THRESH;
+	} else {
+		rx_free_thresh = HINIC3_DEFAULT_RX_FREE_THRESH;
+	}
 	if (rx_free_thresh >= (rq_depth - 1)) {
 		PMD_DRV_LOG(ERR, "rx_free_thresh must be less than the number "
 			    "of RX descriptors minus 1, rx_free_thresh: %u port: %d queue: %d)",
@@ -1836,10 +1861,12 @@ static void hinic3_rx_queue_release(struct rte_eth_dev *dev, uint16_t queue_id)
 	}
 release_resources:
 	if (!rxq->is_hairpin) {
-		if (nic_dev->config.rx_cqe_compact_en)
+		if (nic_dev->config.rx_cqe_compact_en) {
 			hinic3_memzone_free(rxq->ci_mz);
-		else
+			rte_free(rxq->cqe_addrs);
+		} else {
 			hinic3_memzone_free(rxq->cqe_mz);
+		}
 		hinic3_memzone_free(rxq->rq_mz);
 		hinic3_memzone_free(rxq->pi_mz);
 

@@ -529,6 +529,16 @@ struct hinic3_rxq {
 	void *cqe_start_vaddr;
 	rte_iova_t cqe_start_paddr;
 
+	/*
+	 * Compact CQE mode only: pre-computed virtual address of the CQE
+	 * embedded at the head of each rx_info slot. Caching it here removes
+	 * the mbuf->buf_addr -> mbuf->data_off dependency chain from both the
+	 * fast path lookup and the prefetch address computation.
+	 */
+	void **cqe_addrs;
+
+	u8 warmup_done; /* one-shot RX ring warm-up flag */
+
 	/* Statistics (cold write path) */
 	struct hinic3_rxq_stats rxq_stats;
 
