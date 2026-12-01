@@ -546,7 +546,7 @@ int
 hinic3_configure_dcb_hw(struct hinic3_nic_dev *nic_dev, u8 dcb_en)
 {
 	int err;
-	u8 user_cos_num;
+	u8 user_cos_num = hinic3_get_dev_user_cos_num(nic_dev);
 	struct hinic3_dcb_config *hw_dcb_cfg = &nic_dev->dcb->hw_dcb_cfg;
 
 	err = init_default_dcb_cfg(nic_dev, hw_dcb_cfg);
@@ -554,14 +554,6 @@ hinic3_configure_dcb_hw(struct hinic3_nic_dev *nic_dev, u8 dcb_en)
 		PMD_DRV_LOG(ERR, "Initialize dcb configuration failed");
 		nic_dev->dcb->dcb_on = 0;
 		return err;
-	}
-	/* user cos num is refreshed by init_default_dcb_cfg, read it after. */
-	user_cos_num = hinic3_get_dev_user_cos_num(nic_dev);
-	if (user_cos_num != 0 && nic_dev->num_sqs < user_cos_num) {
-		PMD_DRV_LOG(ERR, "tx queues(%u) is less than user cos num(%u).",
-			nic_dev->num_sqs, user_cos_num);
-		nic_dev->dcb->dcb_on = 0;
-		return -EINVAL;
 	}
 	memcpy(&nic_dev->dcb->wanted_dcb_cfg, hw_dcb_cfg,
 	       sizeof(struct hinic3_dcb_config));
