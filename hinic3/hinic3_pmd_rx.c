@@ -938,6 +938,8 @@ static void hinic3_rx_queue_release_mbufs(struct hinic3_rxq *rxq)
 	struct hinic3_rx_info *rx_info;
 	volatile struct hinic3_rq_cqe *rx_cqe;
 
+	/* Only reached from the stop path with a separate CQE ring, whose
+	 * payload layout follows the hardware compact-CQE capability. */
 	sw_ci = hinic3_get_rq_local_ci(rxq);
 	rx_info = &rxq->rx_info[sw_ci];
 	rx_cqe = &rxq->rx_cqe[sw_ci];
@@ -951,13 +953,20 @@ static void hinic3_rx_queue_release_mbufs(struct hinic3_rxq *rxq)
 			/* flush continues jumbo rqe */
 			pkt_left_len = (pkt_left_len <= rx_buf_len) ? 0 :
 				       (pkt_left_len - rx_buf_len);
-		} else if (HINIC3_GET_RX_FLUSH(status)) {
+		} else if (!HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev) &&
+			   HINIC3_GET_RX_FLUSH(status)) {
 			/* flush one released rqe */
 			pkt_left_len = 0;
 		} else if (HINIC3_GET_RX_DONE(status)) {
 			/* flush single packet or  first jumbo rqe */
-			vlan_len = hinic3_hw_cpu32(rx_cqe->vlan_len);
-			pkt_len = HINIC3_GET_RX_PKT_LEN(vlan_len);
+			if (HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev)) {
+				/* Compact CQE: length lives in dw0[15:0] and
+				 * there is no FLUSH bit. */
+				pkt_len = HINIC3_RQ_COMPACT_CQE_STATUS_GET(status, PKT_LEN);
+			} else {
+				vlan_len = hinic3_hw_cpu32(rx_cqe->vlan_len);
+				pkt_len = HINIC3_GET_RX_PKT_LEN(vlan_len);
+			}
 			pkt_left_len = (pkt_len <= rx_buf_len) ? 0 :
 				       (pkt_len - rx_buf_len);
 		} else {
@@ -999,6 +1008,41 @@ static int hinic3_poll_rq_empty(struct hinic3_rxq *rxq)
 	} while (time_before(jiffies, timeout));
 
 	return err;
+}
+
+/*
+ * SP230-class NICs disable the RQ instead of issuing an rq flush, so the
+ * descriptors that never received a packet are never returned as CQEs and the
+ * ring can not be drained by waiting for it to become empty. Treat the queue
+ * as stopped once several consecutive rounds release nothing: every completed
+ * CQE is freed by then, and the buffers the hardware never handed back stay
+ * with the driver until the queue is restarted or the device is stopped.
+ */
+#define HINIC3_RQ_QUIESCE_ROUNDS 32
+
+static int hinic3_poll_rq_quiesce(struct hinic3_rxq *rxq)
+{
+	unsigned long timeout;
+	u16 free_wqebb, last_free_wqebb;
+	u32 idle_rounds = 0;
+
+	last_free_wqebb = hinic3_get_rq_free_wqebb(rxq);
+	timeout = msecs_to_jiffies(HINIC3_FLUSH_QUEUE_TIMEOUT) + jiffies;
+	do {
+		hinic3_rx_queue_release_mbufs(rxq);
+
+		free_wqebb = hinic3_get_rq_free_wqebb(rxq);
+		if (free_wqebb != last_free_wqebb) {
+			last_free_wqebb = free_wqebb;
+			idle_rounds = 0;
+		} else if (++idle_rounds >= HINIC3_RQ_QUIESCE_ROUNDS) {
+			return 0;
+		}
+
+		rte_delay_us(1);
+	} while (time_before(jiffies, timeout));
+
+	return -EFAULT;
 }
 
 static int hinic3_poll_integrated_cqe_rq_empty(struct hinic3_rxq *rxq)
@@ -1064,19 +1108,26 @@ hinic3_dump_cqe_status(struct hinic3_rxq *rxq)
 		return;
 	}
 
+	/* Separate CQE ring: the payload layout follows the hardware
+	 * compact-CQE capability. */
 	sw_ci = hinic3_get_rq_local_ci(rxq);
 	rx_cqe = &rxq->rx_cqe[sw_ci];
 	status = rx_cqe->status;
-	head_done = HINIC3_GET_RX_DONE(status);
+	head_done = HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev) ?
+		HINIC3_RQ_COMPACT_CQE_STATUS_GET(status, RXDONE) :
+		HINIC3_GET_RX_DONE(status);
 	head_ci = sw_ci;
 
 	for (sw_ci = 0; sw_ci < rxq->q_depth; sw_ci++) {
 		rx_cqe = &rxq->rx_cqe[sw_ci];
 
-		/* test current ci is done */
+		/* test current ci is done; a compact CQE has no FLUSH bit and
+		 * carries DONE in dw0 bit31 instead. */
 		status = rx_cqe->status;
-		if (!HINIC3_GET_RX_DONE(status) ||
-		    !HINIC3_GET_RX_FLUSH(status)) {
+		if (HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev) ?
+		    !HINIC3_RQ_COMPACT_CQE_STATUS_GET(status, RXDONE) :
+		    (!HINIC3_GET_RX_DONE(status) ||
+		     !HINIC3_GET_RX_FLUSH(status))) {
 			if (hit_done) {
 				cqe_hole++;
 				hit_done = 0;
@@ -1145,6 +1196,8 @@ int hinic3_stop_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 
 	if (nic_dev->config.rx_cqe_compact_en)
 		err = hinic3_poll_integrated_cqe_rq_empty(rxq);
+	else if (is_sp230_nic(nic_dev))
+		err = hinic3_poll_rq_quiesce(rxq);
 	else
 		err = hinic3_poll_rq_empty(rxq);
 
@@ -1194,7 +1247,13 @@ int hinic3_start_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 			}
 		}
 	}
-	hinic3_rearm_rxq_mbuf(rxq);
+	/* A single rearm only covers the slots up to the ring end, so loop
+	 * until the queue is refilled: a restarted queue must come back with a
+	 * full ring instead of the couple of descriptors one pass can post.
+	 */
+	while (hinic3_rearm_rxq_mbuf(rxq) == 0) {
+		/* keep posting until the ring is full or the pool runs dry */
+	}
 
 	if (rxq->nic_dev->num_rss == 1) {
 		err = hinic3_set_vport_enable(nic_dev->hwdev, true);
