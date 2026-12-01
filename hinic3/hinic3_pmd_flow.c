@@ -1292,6 +1292,13 @@ static int hinic3_flow_set_normal_rss_action_config_qpool(struct hinic3_nic_dev 
 	int ret;
 	struct hinic3_rss_template_entry *template_entry = NULL;
 
+	/* queues[] holds at most HINIC3_QUEUE_MAX entries; prevent memcpy overflow */
+	if (act_r->queue_num == 0 || act_r->queue_num > HINIC3_QUEUE_MAX) {
+		rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+				   "Invalid rss queue num");
+		return -rte_errno;
+	}
+
 	if (act_r->types == 0) {
 			ret = hinic3_cmdq_set_rss_queue_type(nic_dev->hwdev, nic_dev->rss_type, 0,  0);
 		} else {

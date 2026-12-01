@@ -4272,10 +4272,8 @@ static int hinic3_rss_reta_query(struct rte_eth_dev *dev,
 
 static int hinic3_get_eeprom(__rte_unused struct rte_eth_dev *dev, struct rte_dev_eeprom_info *info)
 {
-#define MAX_BUF_OUT_LEN 2048
-
 	return hinic3_pmd_mml_lib(info->data, info->offset, info->data,
-		&info->length, MAX_BUF_OUT_LEN);
+		&info->length, info->length);
 }
 
 /**
