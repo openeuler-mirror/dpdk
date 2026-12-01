@@ -511,7 +511,8 @@ cd dpdk-stable-22.11.11
 ```
 
 正确性验证材料放在仓库根 `test/`：`hns5_crypto_verify_guide.md` 为验证指南（用例、判据与
-排查），`sm4_cbc_verify.vec` 为 GM/T 0002-2012 国标测试向量，供 test-crypto-perf
+排查），`sm4_sm3_verify.vec` 为单文件多段测试向量（`--test-name` 选择），其中
+`sm4_sm3_chain_64` 段含 GM/T 0002-2012 国标 SM4-CBC 向量，供 test-crypto-perf
 直接消费，无需额外脚本：
 
 ```bash
@@ -519,6 +520,6 @@ cd dpdk-stable-22.11.11
     --devtype crypto_hns5 --ptest verify --optype cipher-only \
     --cipher-algo sm4-cbc --cipher-op encrypt --cipher-key-sz 16 --cipher-iv-sz 16 \
     --buffer-sz 16 --total-ops 1 --burst-sz 1 \
-    --test-file ../test/sm4_cbc_verify.vec
+    --test-name sm4_sm3_chain_64 --test-file ../test/sm4_sm3_verify.vec
 # 判据：Failed Ops = 0，密文应为 681edf34d206965e86b3e94f536e4246
 ```
