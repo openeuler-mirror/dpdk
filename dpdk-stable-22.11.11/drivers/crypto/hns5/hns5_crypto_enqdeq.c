@@ -9,6 +9,7 @@
  */
 
 #include "hns5_crypto_pmd_private.h"
+#include "hns5_sec_hw_submit.h"
 
 #include <rte_crypto_sym.h>
 
@@ -191,202 +192,6 @@ static uint16_t hns5_enqueue_impl(struct hns5_qp *qp,
 static uint16_t hns5_dequeue_impl(struct hns5_qp *qp,
 				  struct rte_crypto_op **ops, uint16_t nb_ops);
 
-static int
-hns5_sec_register_app_pool(struct hns5_sec_runtime *sec, struct rte_mempool *mp)
-{
-	enum { MAX_CHUNKS = 32 };
-	struct {
-		uint64_t pa;
-		void *va;
-		size_t len;
-	} chunks[MAX_CHUNKS];
-	struct rte_mempool_memhdr *hdr;
-	unsigned int n = 0, i, j;
-	uint32_t pp;
-
-	for (i = 0; i < sec->zc_pool_num; i++)
-		if (sec->zc_pools[i].mp == mp)
-			return 0;
-	if (sec->zc_pool_num >= RTE_DIM(sec->zc_pools))
-		return -ENOSPC;
-
-	/* Collect, then sort by PA so adjacent chunks can be merged. */
-	STAILQ_FOREACH(hdr, &mp->mem_list, next) {
-		if (n == MAX_CHUNKS)
-			break;
-		if (hdr->iova == RTE_BAD_IOVA || hdr->len == 0)
-			continue;
-		chunks[n].pa = hdr->iova;
-		chunks[n].va = hdr->addr;
-		chunks[n].len = hdr->len;
-		n++;
-	}
-	for (i = 1; i < n; i++) {          /* insertion sort, n is tiny */
-		for (j = i; j > 0 && chunks[j - 1].pa > chunks[j].pa; j--) {
-			typeof(chunks[0]) t = chunks[j];
-
-			chunks[j] = chunks[j - 1];
-			chunks[j - 1] = t;
-		}
-	}
-
-	pp = sec->zc_pool_pp_next + 1;
-	for (i = 0; i < n; i = j) {
-		uint64_t pa = chunks[i].pa;
-		void *va = chunks[i].va;
-		size_t len = chunks[i].len;
-
-		/* Merge physically adjacent chunks (typical 2 MiB pages),
-		 * stopping the comparison before pa + len could wrap.
-		 */
-		for (j = i + 1;
-		     j < n && len <= UINT64_MAX - pa &&
-		     chunks[j].pa == pa + len; j++)
-			len += chunks[j].len;
-
-		HNS5_LOG(DEBUG, "zc: chunk len=%zu (merged %u)", len, j - i);
-
-		{
-			const uint64_t mask = 0x3fffffULL;   /* 4 MiB - 1 */
-			uint64_t pa_al;
-
-			if (pa > UINT64_MAX - mask) {
-				HNS5_LOG(WARNING, "zc: pa=%" PRIu64 " too high to "
-					 "align up, skipping", pa);
-				continue;
-			}
-			pa_al = (pa + mask) & ~mask;	/* align up */
-			size_t delta = (size_t)(pa_al - pa);
-			void *va_al = (char *)va + delta;
-			uint32_t alen;
-			/* Zero it even though every field is set below: this
-			 * struct comes from the BSP header and a new field must
-			 * not silently reach hidrv_bmu_init_pp() uninitialised. */
-			struct hidrv_bmu_pp_cfg cfg = { 0 };
-			int rc;
-
-			if (len <= delta) {
-				HNS5_LOG(WARNING, "zc: chunk len=%zu too small "
-					 "to align up to 4 MiB", len);
-				continue;
-			}
-			if (len - delta > (size_t)UINT32_MAX) {
-				HNS5_LOG(WARNING, "zc: chunk len=%zu exceeds the u32 "
-					 "size field after 4 MiB alignment, skipping",
-					 len);
-				continue;
-			}
-			alen = (uint32_t)((len - delta) & ~(size_t)mask);
-			if (alen < (4u << 20)) {
-				HNS5_LOG(WARNING, "zc: chunk len=%zu leaves "
-					 "%u B after 4 MiB alignment (<4 MiB)", len, alen);
-				continue;
-			}
-			cfg.phys_addr = pa_al;
-			cfg.addr = va_al;
-			cfg.size = alen;
-			pa = pa_al;	/* pa_hi/pa_lo below use it; va/len are re-read
-					 * from chunks[] on the next iteration */
-			rc = hidrv_bmu_init_pp((unsigned int)sec->sec_vf, pp, &cfg);
-			if (rc != 0) {
-				HNS5_LOG(WARNING, "zc: init_pp(pp=%u, len=%u) failed rc=%d",
-					 pp, alen, rc);
-				continue;
-			}
-			/*
-			 * Also create a logical pool on top of it: the BSP validates
-			 * the input address against the pool metadata, and a bare
-			 * physical pool registration was not enough (rc=-33).
-			 * The application keeps managing these buffers itself, so the
-			 * LP free list is never used to hand them out.
-			 */
-			{
-				struct hidrv_bmu_hard_mng_lp_cfg lp;
-				uint32_t lp_id = pp;   /* LP0 belongs to our own pool */
-				uint32_t blocks = alen / (4u << 20);
-				/* buffer_size must divide the 4 MiB block; pick
-				 * the smallest power-of-two >= elt_size. */
-				uint32_t elt = 64;
-
-				/* buffer_size must divide the 4 MiB block and
-				 * hold one element, so follow elt_size up to
-				 * the block size instead of stopping at 4 KiB. */
-				while (elt < (uint32_t)mp->elt_size && elt < (4u << 20))
-					elt <<= 1;
-				if (elt < (uint32_t)mp->elt_size) {
-					HNS5_LOG(WARNING, "zc: elt_size=%u is larger "
-						 "than a 4 MiB block, skipping lp=%u",
-						 (uint32_t)mp->elt_size, lp_id);
-					continue;
-				}
-
-				memset(&lp, 0, sizeof(lp));
-				lp.buffer_size = elt;
-				lp.buffer_max = 0xffffff;
-				lp.buffer_min = 0xffffff;
-				lp.max_block_num = blocks;
-				lp.min_block_num = blocks;
-				if (hidrv_bmu_init_hard_mng_lp(
-						(unsigned int)sec->sec_vf, lp_id,
-						&lp) != 0) {
-					HNS5_LOG(WARNING, "zc: init_hard_mng_lp(lp=%u, "
-						 "buffer_size=%u, blocks=%u) failed; "
-						 "input zero-copy may stay rejected",
-						 lp_id, elt, blocks);
-				} else {
-					HNS5_LOG(NOTICE, "zc: logical pool lp=%u over "
-						 "pp=%u (buffer_size=%u, blocks=%u)",
-						 lp_id, pp, elt, blocks);
-				}
-			}
-			/* Span end: checked before forming it rather than
-			 * trusting the alignment arithmetic above.
-			 */
-			if (pa > UINT64_MAX - (uint64_t)alen) {
-				HNS5_LOG(WARNING, "zc: span end would wrap, "
-					 "skipping pp=%u", pp);
-				continue;
-			}
-			sec->zc_pools[sec->zc_pool_num].mp = mp;
-			sec->zc_pools[sec->zc_pool_num].pa_lo = pa;
-			sec->zc_pools[sec->zc_pool_num].pa_hi = pa + alen;
-			sec->zc_pool_num++;
-			sec->zc_pool_pp_next++;
-			{
-				char shown[64];
-
-				hns5_str_shown(shown, sizeof(shown), mp->name);
-				HNS5_LOG(NOTICE, "zc: app pool %s registered as BMU "
-					 "pp=%u (span=%zu B)", shown, pp,
-					 (size_t)alen);
-			}
-			pp++;
-			if (sec->zc_pool_num >= RTE_DIM(sec->zc_pools))
-				break;
-		}
-	}
-	if (sec->zc_pool_num == 0) {
-		/* Do not retry on every op: disable the feature and keep the
-		 * copy-in path. */
-		sec->zc_app_pool = 0;
-		HNS5_LOG(WARNING, "zc: app pool registration failed; input "
-			 "zero-copy disabled (copy path stays)");
-		return -ENOTSUP;
-	}
-	return 0;
-}
-
-static bool
-hns5_sec_pool_registered(struct hns5_sec_runtime *sec, struct rte_mempool *mp)
-{
-	unsigned int i;
-
-	for (i = 0; i < sec->zc_pool_num; i++)
-		if (sec->zc_pools[i].mp == mp)
-			return true;
-	return false;
-}
-
 void
 hns5_qp_cache_flush(struct hns5_qp *qp)
 {
@@ -434,7 +239,7 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 
 		if (op == NULL || op->sym == NULL ||
 		    op->sess_type != RTE_CRYPTO_OP_WITH_SESSION ||
-		    op->sym->session == NULL) {
+		    op->sym->session == NULL)  {
 			/* A SESSIONLESS op carries its xform inline and has no
 			 * session object: the private-area macro would turn the
 			 * NULL session into a small non-NULL pointer and the
@@ -452,6 +257,18 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 			continue;
 		}
 
+		/*
+		 * auth and chain must carry a digest pointer: GENERATE writes the
+		 * MAC there, VERIFY compares against it. Without it the dequeue
+		 * path would skip the copy/compare and still report SUCCESS, so
+		 * reject it here for both paths rather than only gating zero-copy.
+		 */
+		if (sess->op_type != HNS5_SEC_OP_CIPHER && op->sym->auth.digest.data == NULL) {
+			op->status = RTE_CRYPTO_OP_STATUS_INVALID_ARGS;
+			hns5_stat_inc(&qp->stats.enqueue_err_count);
+			continue;
+		}
+
 		slot = &qp->ring[qp->prod_head];
 		slot->seg.raw = sec_cache_get(qp, &pa);
 		if (slot->seg.raw == NULL) {
@@ -462,57 +279,57 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 		slot->seg.pa = pa;
 		slot->seg.rt = sec;
 		slot->seg.zero_copy = false;
-		slot->seg.zero_copy_out = false;
-		slot->seg.zero_copy_in = false;
-		if (sec->zero_copy || sec->zero_copy_out || sec->zero_copy_in) {
+		/*
+		 * Zero-copy eligibility, decided once here so build_descriptor and
+		 * the submit gate agree. Cipher, auth and cipher+auth requests from
+		 * the hns5_bmu pool qualify when in place and SINGLE segment:
+		 * the descriptor is built in the mbuf's BMU head and the engine works
+		 * on the application bytes. Key/IV/auth key/MAC stay in the SEC segment
+		 * (full DMA addresses), so no mbuf tailroom is needed. The MAC is
+		 * copied/compared from the SEC segment by the driver; the digest
+		 * pointer it needs is already validated above. For cipher+auth the
+		 * auth range must match the cipher range (the copy path's
+		 * assumption).
+		 *
+		 * Multi-segment requests take the copy path: the SEC engine's PPE
+		 * chain handling of cperf's packed sub-buffers is not validated, so
+		 * zero-copy is restricted to a single segment for now.
+		 */
+		if (sec->zero_copy && !sec->zc_in_disabled) {
 			struct rte_mbuf *m = op->sym->m_src;
-			uint32_t off = (sess->op_type == 1) ?
-				       op->sym->auth.data.offset :
+			bool is_auth = (sess->op_type == HNS5_SEC_OP_AUTH);
+			bool is_chain = (sess->op_type == HNS5_SEC_OP_CIPHER_AUTH || sess->op_type == HNS5_SEC_OP_AUTH_CIPHER);
+			uint32_t off = is_auth ? op->sym->auth.data.offset :
 				       op->sym->cipher.data.offset;
-			uint32_t len = (sess->op_type == 1) ?
-				       op->sym->auth.data.length :
+			uint32_t len = is_auth ? op->sym->auth.data.length :
 				       op->sym->cipher.data.length;
-			uint32_t aoff = op->sym->auth.data.offset;
+			bool range_ok = !is_chain ||
+					(op->sym->auth.data.offset == off &&
+					 op->sym->auth.data.length == len);
+			uint32_t pkt_len = (m != NULL) ? hns5_pkt_len(m) : 0;
+			/* The PPE moves data in 64-byte units, so the descriptor
+			 * length must cover the whole last unit. This is independent
+			 * of cipher_len/auth_len, which stay at the real payload
+			 * length. Require room for the rounded span in the mbuf. */
+			uint32_t zc_span = (len + 63u) & ~63u;
 
-			/* In place, single segment, whole payload inside the
-			 * segment, 64 B aligned start, and (for chains) the
-			 * cipher and auth ranges must be the same. The range is
-			 * tested with subtractions: off and len are both
-			 * caller-controlled u32 and off + len can wrap.
-			 */
-			if (op->sym->m_dst == NULL && m != NULL && len != 0 &&
-			    m->nb_segs == 1 &&
+			if (m != NULL && hns5_sec_buf_is_bmu(m) &&
+			    (op->sym->m_dst == NULL || op->sym->m_dst == m) &&
+			    m->nb_segs == 1 && m->next == NULL &&
+			    len != 0 && zc_span <= HNS5_SEC_ZC_MAX_PAYLOAD &&
+			    zc_span <= 0xffffu &&
 			    off <= UINT16_MAX &&
-			    off <= (uint32_t)m->data_len &&
-			    len <= (uint32_t)m->data_len - off &&
-			    (sess->op_type != 2 || aoff == off)) {
-				uint64_t dpa = rte_mbuf_data_iova(m) + off;
-				/* Once the BSP refused the mbuf input, never
-				 * try it again (see the fallback below). */
-				bool want_in = (sec->zero_copy || sec->zero_copy_in) &&
-					       !sec->zc_in_disabled;
-				bool in_ok = false;
-
-				if (want_in && sec->zc_app_pool &&
-				    hns5_sec_register_app_pool(sec, m->pool) == 0 &&
-				    hns5_sec_pool_registered(sec, m->pool))
-					in_ok = true;
-
-				if ((dpa & 63u) == 0) {
-					slot->seg.data_pa = dpa;
-					/* Keep the hidden mbuf header describing the
-					 * SEC buffer: describing the application mbuf
-					 * was what the BSP refused earlier. */
-					slot->seg.zero_copy = false;
-					slot->seg.zero_copy_in = in_ok;
-					slot->seg.zero_copy_out =
-						sec->zero_copy || sec->zero_copy_out;
-				}
+			    off <= pkt_len && len <= pkt_len - off &&
+			    off <= rte_pktmbuf_data_len(m) &&
+			    zc_span <= rte_pktmbuf_data_len(m) - off &&
+			    range_ok) {
+				slot->seg.data_pa = rte_mbuf_data_iova(m) + off;
+				slot->seg.zero_copy = true;
 			}
 		}
 		/*
 		 * Clear only what this op actually depends on. The old code zeroed
-		 * the whole 64 KiB segment for every op - far more memory traffic
+		 * the whole 16 KiB segment for every op - far more memory traffic
 		 * than the packet itself (64 B .. 1 KiB) and the single biggest cost
 		 * in the crypto throughput numbers.
 		 *
@@ -532,7 +349,7 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 		 * The descriptor slab only needs to be zeroed once per cached
 		 * segment: every field the engine parses is either written by
 		 * build_descriptor() on each op or stays zero forever. Clearing it
-		 * per op was pure memory traffic on a DMA-cold 64 KiB buffer.
+		 * per op was pure memory traffic on a DMA-cold 16 KiB buffer.
 		 */
 		if (!slot->seg.prepared) {
 			memset(slot->seg.raw, 0, HNS5_SEC_DATA_OFFSET);
@@ -577,18 +394,61 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 						(uint32_t)qp->prod_head;
 			}
 
-			send_rc = hidrv_send_sec((uint32_t)sec->sec_vf, sec->vcpu,
-					   slot->seg.raw + HNS5_SEC_MBUF_OFFSET, &alg);
 
-			if (send_rc && slot->seg.zero_copy_in &&
+			/*
+			 * HNS5_SEC_INBUF_SUBMIT: a buffer from the hns5_bmu
+			 * mempool already carries room for the descriptor in
+			 * front of the payload. Fill it in place and submit it
+			 * directly, so the engine works on the application's
+			 * own bytes instead of a copy inside the SEC pool.
+			 */
+			if (slot->seg.zero_copy) {
+				struct rte_mbuf *zm = op->sym->m_src;
+				/* The mbuf may carry extra room after the payload,
+				 * so its data_len is not what the engine processes.
+				 * Use the operation extent (offset + length), the
+				 * same range the copy path transforms; key material
+				 * stays in the SEC segment. */
+				uint32_t extent = (sess->op_type == HNS5_SEC_OP_AUTH) ?
+					op->sym->auth.data.offset +
+					op->sym->auth.data.length :
+					op->sym->cipher.data.offset +
+					op->sym->cipher.data.length;
+				uint32_t zc_entry = ((uint32_t)(qp->id + 1U) << 16) |
+						    (uint32_t)qp->prod_head;
+
+				/* the address the engine will hand back in the
+				 * completion */
+				slot->seg.inbuf_pa =
+					rte_mbuf_data_iova(zm) -
+					(uint64_t)(rte_pktmbuf_mtod(zm, char *) -
+						   (char *)zm) -
+					(uint64_t)HNS5_BMU_MBUFF_FROM_PPE;
+				send_rc = hns5_sec_submit_inbuf(sec, zm, &alg,
+								sess, op, extent,
+								zc_entry);
+				sec->zc_used++;
+				if (sec->zc_used == 1)
+					HNS5_LOG(NOTICE, "zero-copy path active: "
+						 "first in-buffer submit (op_type=%u)",
+						 sess->op_type);
+			} else {
+				send_rc = hidrv_send_sec((uint32_t)sec->sec_vf, sec->vcpu,
+						   slot->seg.raw + HNS5_SEC_MBUF_OFFSET, &alg);
+				sec->copy_ops++;
+			}
+
+			if (send_rc && slot->seg.zero_copy &&
 			    !sec->zc_in_disabled) {
-				/* The BSP refused the mbuf input: rebuild the descriptor
-				 * in copy mode and resubmit once (never poison for this). */
-				sec->zc_in_disabled = 1;
+				/* Rebuild in copy mode and resubmit once (never poison
+				 * for this). A full tracking table (-ENOSPC) is transient:
+				 * copy this op but keep trying zero-copy. Any other refusal
+				 * disables it for good so we stop retrying a broken path. */
+				if (send_rc != -ENOSPC)
+					sec->zc_in_disabled = 1;
 				HNS5_LOG_LIMITED(WARNING, &sec->zc_refused, 5, 1000,
-					"zc_in refused by BSP rc=%d; falling back to "
+					"in-buffer submit refused rc=%d; falling back to "
 					"the copy path", send_rc);
-				slot->seg.zero_copy_in = false;
 				slot->seg.zero_copy = false;
 				sec->zc_fallback++;
 				fell_back = true;
@@ -606,10 +466,8 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 			}
 			if (send_rc) {
 				HNS5_LOG_LIMITED(ERR, &sec->send_fail, 5, 1000,
-					 "hidrv_send_sec failed rc=%d "
-					 "(zc_in=%u zc_out=%u)", send_rc,
-					 slot->seg.zero_copy_in,
-					 slot->seg.zero_copy_out);
+					 "SEC submit failed rc=%d (zero_copy=%u)",
+					 send_rc, slot->seg.zero_copy);
 				sec_cache_put(qp, slot->seg.raw, slot->seg.pa);
 				slot->used = false;
 				op->status = RTE_CRYPTO_OP_STATUS_ERROR;
@@ -642,8 +500,6 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 			}
 		}
 
-		if (slot->seg.zero_copy_in)
-			sec->zc_used++;
 		qp->in_use = true;
 		qp->prod_head = ring_next(qp->prod_head, qp->depth);
 		qp->inflight++;
@@ -671,10 +527,12 @@ hns5_reap_shared(struct hns5_dev_private *priv, struct hns5_qp *self,
 	struct hns5_sec_runtime *r = &priv->sec;
 	unsigned int got = 0;
 
+
 	if (max == 0U)
 		max = HNS5_REAP_SHARED_BATCH;
 	if (r->reap_polls == 0U)
 		r->reap_polls = HNS5_REAP_SHARED_POLLS;
+
 
 	{
 		unsigned int spin = 0;
@@ -708,8 +566,47 @@ hns5_reap_shared(struct hns5_dev_private *priv, struct hns5_qp *self,
 		}
 		got++;
 
-		if (pa < priv->slot_base) {
-			priv->reap_orphan++;
+		/*
+		 * A zero-copy request completes with the application buffer's
+		 * address, which lies OUTSIDE the SEC pool window — either below
+		 * or above it (the app pool is a separate physical region). Only
+		 * an address inside [slot_base, slot_base + slot_count*buffer) is
+		 * a copy-path SEC segment. Checking just "pa < slot_base" missed
+		 * app pools placed above the SEC pool and orphaned their
+		 * completions in multi-QP mode.
+		 */
+		if (pa < priv->slot_base ||
+		    pa >= priv->slot_base +
+			  (uint64_t)priv->slot_count * HNS5_BUFFER_BYTES) {
+			/*
+			 * hns5_zc_dispatch: read the packed owner entry straight from
+			 * the application mbuf's registered dynfield (lock-free), then
+			 * dispatch in O(1) exactly like the copy-path slot_map.
+			 */
+			uint32_t zc_entry = hns5_sec_zc_entry_from_pa(pa);
+			unsigned int zc_owner;
+			uint16_t zc_slot;
+			struct hns5_qp *zc_qp;
+
+			if (zc_entry == 0U) {
+				priv->reap_orphan++;
+				continue;
+			}
+			zc_owner = (unsigned int)(zc_entry >> 16) - 1U;
+			zc_slot = (uint16_t)(zc_entry & 0xffffU);
+			if (zc_owner >= priv->max_qps) {
+				priv->reap_orphan++;
+				continue;
+			}
+			zc_qp = priv->qps[zc_owner];
+			if (zc_qp == NULL || zc_slot >= zc_qp->depth ||
+			    !zc_qp->ring[zc_slot].used) {
+				priv->reap_orphan++;
+				continue;
+			}
+			__atomic_store_n(&zc_qp->ring[zc_slot].completed, true,
+					 __ATOMIC_RELEASE);
+			priv->reap_dispatch++;
 			continue;
 		}
 		idx = (pa - priv->slot_base) / HNS5_BUFFER_BYTES;
@@ -779,6 +676,7 @@ hns5_dequeue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 	if (sec == NULL || sec->common == NULL)
 		return 0;
 	t_begin = hns5_sec_stats_en ? hns5_tsc() : 0;
+
 
 	while (dequeued < nb_ops && qp->inflight > 0) {
 		struct hns5_inflight_op *slot = &qp->ring[qp->cons_tail];
@@ -893,7 +791,9 @@ hns5_dequeue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 		sec->deq_cycles += hns5_tsc() - t_begin;
 		sec->deq_ops += dequeued;
 	}
+
 	return dequeued;
+
 }
 
 /*

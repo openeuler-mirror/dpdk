@@ -316,7 +316,7 @@ hns5_sec_submit_inbuf(struct hns5_sec_runtime *r, struct rte_mbuf *mbuf,
 			  (uint64_t)HNS5_BMU_MBUFF_FROM_PPE;
 	uint64_t sec_bd_pa = obj_pa +
 			     HNS5_BMU_MBUFF_FROM_PPE - HNS5_BMU_MBUFF_FROM_SEC;
-	bool is_auth = (sess->op_type == 1);
+	bool is_auth = (sess->op_type == HNS5_SEC_OP_AUTH);
 	/* The engine GENERATES the MAC into the SEC segment; the driver copies it
 	 * out (generate) or compares it (verify) at dequeue, as the copy path does. */
 	uint32_t auth_mode = 1u;

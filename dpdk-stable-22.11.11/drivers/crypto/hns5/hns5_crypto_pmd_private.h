@@ -144,7 +144,7 @@ hns5_stat_clear(uint64_t *counter)
  * SEC buffer layout.
  *
  * The reference design used a larger buffer with keys and MAC in a separate
- * page from the descriptor and the data. With zero_copy_out the engine writes
+ * page from the descriptor and the data. With zero_copy the engine writes
  * the payload straight into the application mbuf, so the buffer
  * only has to hold the descriptor, IV, the input copy and the keys: 16 KiB is
  * plenty and gives 1792 buffers instead of 448, which removes the buffer
@@ -344,9 +344,7 @@ struct hns5_sec_segment {
 	size_t used;
 	bool prepared;			/* descriptor slab already zeroed once */
 	bool zero_copy;			/* data stays in the mbuf (both directions) */
-	bool zero_copy_out;		/* engine writes the result into the mbuf */
-	bool zero_copy_in;		/* engine reads the input from the mbuf */
-	uint64_t data_pa;		/* mbuf data PA when zero_copy/zero_copy_out */
+	uint64_t data_pa;		/* mbuf data PA when zero_copy */
 	struct hns5_sec_runtime *rt;	/* for per-op latency accounting */
 };
 
@@ -396,8 +394,6 @@ struct hns5_sec_runtime {
 	uint64_t ext_parse_cycles;	/* descriptor parse */
 	unsigned int zero_copy;		/* devarg: process data in the mbuf */
 	unsigned int debug_memcpy;	/* devarg: run the memcpy micro-benchmark */
-	unsigned int zero_copy_out;	/* devarg: let the engine write into the mbuf */
-	unsigned int zero_copy_in;	/* devarg: let the engine read from the mbuf */
 	unsigned int zc_app_pool;	/* devarg: register the app mbuf pool with BMU */
 	/* Registered application pools (BMU physical pools 1..N). */
 	struct {
@@ -453,6 +449,15 @@ struct hns5_sec_runtime {
 /* DPDK session: software state, no persistent HW session (per-WQE key). */
 /* ------------------------------------------------------------------ */
 
+/* Operation shape a session carries. The order also selects the descriptor's
+ * ac_type, so the values are part of the hardware contract - do not renumber. */
+enum hns5_sec_op_type {
+	HNS5_SEC_OP_CIPHER	= 0,	/* cipher only */
+	HNS5_SEC_OP_AUTH	= 1,	/* auth only */
+	HNS5_SEC_OP_CIPHER_AUTH	= 2,	/* chain: cipher then auth */
+	HNS5_SEC_OP_AUTH_CIPHER	= 3,	/* chain: auth then cipher */
+};
+
 struct hns5_session {
 	uint8_t cipher_alg;	/* SEC_CIPHER_ALG_* */
 	uint8_t cipher_mode;	/* SEC_CIPHER_MODE_*  */
@@ -467,7 +472,7 @@ struct hns5_session {
 	uint16_t iv_offset;	/* IV offset within op private data */
 	uint16_t iv_length;	/* IV length, bytes */
 
-	uint8_t op_type;	/* 0 cipher, 1 auth, 2 chain cipher-then-auth */
+	uint8_t op_type;	/* enum hns5_sec_op_type */
 	uint8_t cipher_key[64];	/* cipher key (SM4=16, AES-256=32) */
 	uint8_t auth_key[64];	/* auth/HMAC key (max block size 64 for SM3/SHA256) */
 };

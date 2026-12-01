@@ -166,11 +166,11 @@ hns5_session_configure(struct rte_crypto_sym_xform *xform, void *priv)
 	memset(sess, 0, sizeof(*sess));
 
 	if (xf->type == RTE_CRYPTO_SYM_XFORM_CIPHER && xf->next == NULL) {
-		sess->op_type = 0;
+		sess->op_type = HNS5_SEC_OP_CIPHER;
 		return cipher_setup(sess, &xf->cipher);
 	}
 	if (xf->type == RTE_CRYPTO_SYM_XFORM_AUTH && xf->next == NULL) {
-		sess->op_type = 1;
+		sess->op_type = HNS5_SEC_OP_AUTH;
 		return auth_setup(sess, &xf->auth);
 	}
 	/* Chain: cipher-then-auth. */
@@ -178,7 +178,7 @@ hns5_session_configure(struct rte_crypto_sym_xform *xform, void *priv)
 	    xf->next->type == RTE_CRYPTO_SYM_XFORM_AUTH) {
 		int rc;
 
-		sess->op_type = 2;
+		sess->op_type = HNS5_SEC_OP_CIPHER_AUTH;
 		rc = cipher_setup(sess, &xf->cipher);
 		if (rc)
 			return rc;
@@ -189,7 +189,7 @@ hns5_session_configure(struct rte_crypto_sym_xform *xform, void *priv)
 	    xf->next->type == RTE_CRYPTO_SYM_XFORM_CIPHER) {
 		int rc;
 
-		sess->op_type = 3;
+		sess->op_type = HNS5_SEC_OP_AUTH_CIPHER;
 		rc = cipher_setup(sess, &xf->next->cipher);
 		if (rc)
 			return rc;
