@@ -1,4 +1,4 @@
-From 924271af79fd6facbe58160d50d69f4f0f2d32df Mon Sep 17 00:00:00 2001
+From edd8d783ace1c43c7a3209bafddbb05495292298 Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 17:02:07 +0800
 Subject: [PATCH 6/7] net/af_xdp: add TX funnel with single-producer check
@@ -24,16 +24,17 @@ tx_owner_check logs one ERR per target and counts violations in
 tx_stats.owner_errs, reported in oerrors and per-queue q_errors.
 Funneled TX recycles COMP on the emitting core; stats are attributed
 to the caller queue. dev_configure requires full queue_count when the
-funnel is enabled.
-
+funnel is enabled. eth_dev_close resets the funnel target table; the
+greedy solver guards only its array bounds (the caller ensures the
+remaining invariants).
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/rte_eth_af_xdp.c | 481 ++++++++++++++++++++++++++--
- 1 file changed, 459 insertions(+), 22 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 480 ++++++++++++++++++++++++++--
+ 1 file changed, 458 insertions(+), 22 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index 02916f2393..fdaaaaae43 100644
+index d40efcd6d9..6c668c64d2 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -177,6 +177,7 @@ struct tx_stats {
@@ -83,7 +84,7 @@ index 02916f2393..fdaaaaae43 100644
  	char prog_path[PATH_MAX];
  	bool custom_prog_configured;
  	bool force_copy;
-@@ -246,6 +266,93 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
+@@ -246,6 +266,91 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
  	return umem->cq_p ? umem->cq_p : local_cq;
  }
  
@@ -102,10 +103,8 @@ index 02916f2393..fdaaaaae43 100644
 +	uint16_t load[RTE_MAX_QUEUES_PER_PORT] = {0};  /* group -> target count */
 +	int tgt_idx, blk_off;
 +
-+	if (hwq_cnt <= 0 || target_cnt <= 0 || stride <= 0 ||
-+	    target_cnt > (int)RTE_MAX_QUEUES_PER_PORT ||
-+	    hwq_cnt > (int)RTE_MAX_QUEUES_PER_PORT ||
-+	    internals->queue_cnt != target_cnt * stride)
++	if (target_cnt > (int)RTE_MAX_QUEUES_PER_PORT ||
++	    hwq_cnt > (int)RTE_MAX_QUEUES_PER_PORT)
 +		return -1;
 +
 +	for (tgt_idx = 0; tgt_idx < target_cnt; tgt_idx++) {
@@ -177,7 +176,7 @@ index 02916f2393..fdaaaaae43 100644
  #define ETH_AF_XDP_IFACE_ARG			"iface"
  #define ETH_AF_XDP_START_QUEUE_ARG		"start_queue"
  #define ETH_AF_XDP_QUEUE_COUNT_ARG		"queue_count"
-@@ -259,6 +366,11 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
+@@ -259,6 +364,11 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
  #define ETH_AF_XDP_MODE_ARG				"mode"
  #define ETH_AF_XDP_RX_HW_QUEUES_ARG		"rx_hw_queues"
  #define ETH_AF_XDP_SOCKS_PER_QUEUE_ARG		"socks_per_queue"
@@ -189,7 +188,7 @@ index 02916f2393..fdaaaaae43 100644
  
  /* Define different modes for af_xdp prog to attach */
  #define ETH_AF_XDP_DRV_MODE_ARG			"drv"
-@@ -293,6 +405,8 @@ static const char * const valid_arguments[] = {
+@@ -293,6 +403,8 @@ static const char * const valid_arguments[] = {
  	ETH_AF_XDP_MODE_ARG,
  	ETH_AF_XDP_RX_HW_QUEUES_ARG,
  	ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
@@ -198,7 +197,7 @@ index 02916f2393..fdaaaaae43 100644
  	NULL
  };
  
-@@ -737,16 +851,62 @@ static uint16_t
+@@ -737,16 +849,62 @@ static uint16_t
  af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  {
  	struct pkt_tx_queue *txq = queue;
@@ -263,7 +262,7 @@ index 02916f2393..fdaaaaae43 100644
  	for (i = 0; i < nb_pkts; i++) {
  		mbuf = bufs[i];
  
-@@ -806,9 +966,12 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -802,9 +960,12 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  	xsk_ring_prod__submit(&txq->tx, count);
  	kick_tx(txq);
  
@@ -279,7 +278,7 @@ index 02916f2393..fdaaaaae43 100644
  
  	return count;
  }
-@@ -904,9 +1067,96 @@ eth_af_xdp_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -900,9 +1061,96 @@ eth_af_xdp_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  static int
  eth_dev_start(struct rte_eth_dev *dev)
  {
@@ -297,18 +296,18 @@ index 02916f2393..fdaaaaae43 100644
 +		const int stride = internals->funnel_generalized ?
 +			internals->funnel_k : socks_per_q;
 +		char targets[128];
-+		int off = 0, d;
++		int off = 0, grp, tgt_idx;
 +
 +		/* Ensure every UMEM group has a configured owner socket (second
 +		 * guard after dev_configure), else FILL would starve silently.
 +		 */
-+		for (d = 0; d < internals->rx_hw_queues; d++) {
++		for (grp = 0; grp < internals->rx_hw_queues; grp++) {
 +			bool found = false;
 +
 +			for (i = 0; i < internals->queue_cnt; i++) {
 +				if (internals->rx_queues[i].fill_owner &&
 +				    internals->rx_queues[i].umem != NULL &&
-+				    (int)(i % internals->rx_hw_queues) == d) {
++				    (int)(i % internals->rx_hw_queues) == grp) {
 +					found = true;
 +					break;
 +				}
@@ -318,7 +317,7 @@ index 02916f2393..fdaaaaae43 100644
 +					"UMEM group %d has no owner socket: "
 +					"FILL/COMP would never be serviced "
 +					"(check --rxq/--txq == queue_count)",
-+					d);
++					grp);
 +				return -EINVAL;
 +			}
 +		}
@@ -342,8 +341,8 @@ index 02916f2393..fdaaaaae43 100644
 +		/* Mark COMP-recycle owners: legacy = every target; generalized =
 +		 * only the lowest target index per group.
 +		 */
-+		for (d = 0; d < internals->funnel_target_cnt; d++) {
-+			int tgt_sock = internals->funnel_targets[d];
++		for (tgt_idx = 0; tgt_idx < internals->funnel_target_cnt; tgt_idx++) {
++			int tgt_sock = internals->funnel_targets[tgt_idx];
 +
 +			if (internals->tx_queues[tgt_sock].umem == NULL)
 +				continue;
@@ -354,9 +353,9 @@ index 02916f2393..fdaaaaae43 100644
 +			internals->tx_queues[tgt_sock].owner_lcore = -1;
 +			internals->tx_queues[tgt_sock].owner_err_logged = false;
 +		}
-+		for (d = 0; d < internals->funnel_target_cnt &&
-+			    off < (int)(sizeof(targets) - 1); d++) {
-+			unsigned int tgt = internals->funnel_targets[d];
++		for (tgt_idx = 0; tgt_idx < internals->funnel_target_cnt &&
++			    off < (int)(sizeof(targets) - 1); tgt_idx++) {
++			unsigned int tgt = internals->funnel_targets[tgt_idx];
 +
 +			off += snprintf(targets + off, sizeof(targets) - off,
 +					"%s%u:hwq%u", off ? " " : "", tgt,
@@ -376,7 +375,7 @@ index 02916f2393..fdaaaaae43 100644
  	for (i = 0; i < dev->data->nb_rx_queues; i++) {
  		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
  		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-@@ -964,9 +1214,26 @@ eth_dev_configure(struct rte_eth_dev *dev)
+@@ -960,9 +1208,26 @@ eth_dev_configure(struct rte_eth_dev *dev)
  {
  	struct pmd_internals *internal = dev->data->dev_private;
  
@@ -404,7 +403,7 @@ index 02916f2393..fdaaaaae43 100644
  
  	if (internal->shared_umem) {
  		struct internal_list *list = NULL;
-@@ -1078,12 +1345,12 @@ eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats,
+@@ -1074,12 +1339,12 @@ eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats,
  			qstats->q_ibytes[i] = rxq->stats.rx_bytes;
  			qstats->q_opackets[i] = txq->stats.tx_pkts;
  			qstats->q_obytes[i] = txq->stats.tx_bytes;
@@ -419,15 +418,18 @@ index 02916f2393..fdaaaaae43 100644
  		fd = process_private->rxq_xsk_fds[i];
  		ret = fd >= 0 ? getsockopt(fd, SOL_XDP, XDP_STATISTICS,
  					   &xdp_stats, &optlen) : -1;
-@@ -1258,6 +1525,7 @@ eth_dev_close(struct rte_eth_dev *dev)
+@@ -1254,8 +1519,10 @@ eth_dev_close(struct rte_eth_dev *dev)
  	 */
  	rte_free(internals->tx_queues);
  	rte_free(internals->rx_queues);
 +	rte_free(internals->funnel_targets);
+ 	internals->tx_queues = NULL;
+ 	internals->rx_queues = NULL;
++	internals->funnel_targets = NULL;
+ 	internals->queue_cnt = 0;
  
  	/*
- 	 * MAC is not allocated dynamically, setting it to NULL would prevent
-@@ -1976,10 +2244,15 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1988,10 +2255,15 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		 * FILL/COMP rings; later members reuse the owner's.
  		 */
  		/* Runtime owner (refills FILL, recycles COMP in af_xdp_rx_zc):
@@ -446,7 +448,7 @@ index 02916f2393..fdaaaaae43 100644
  		if (reserve_before) {
  			rxq->umem->fill = rxq->fq;
  			rxq->umem->comp = rxq->cq;
-@@ -2019,7 +2292,10 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -2031,7 +2303,10 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  	}
  
  	cfg.rx_size = ring_size;
@@ -458,7 +460,7 @@ index 02916f2393..fdaaaaae43 100644
  	cfg.libbpf_flags = 0;
  	cfg.xdp_flags = internals->mode_flag;
  	cfg.bind_flags = 0;
-@@ -2032,6 +2308,12 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -2044,6 +2319,12 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  	cfg.bind_flags |= XDP_USE_NEED_WAKEUP;
  #endif
  
@@ -471,7 +473,7 @@ index 02916f2393..fdaaaaae43 100644
  	/* Disable libbpf from loading XDP program */
  	if (internals->use_cni || internals->use_pinned_map)
  		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
-@@ -2195,8 +2477,8 @@ eth_rx_queue_setup(struct rte_eth_dev *dev,
+@@ -2209,8 +2490,8 @@ eth_rx_queue_setup(struct rte_eth_dev *dev,
  
  	rxq = &internals->rx_queues[rx_queue_id];
  
@@ -482,7 +484,7 @@ index 02916f2393..fdaaaaae43 100644
  
  #ifndef XDP_UMEM_UNALIGNED_CHUNK_FLAG
  	uint32_t buf_size, data_size;
-@@ -2254,6 +2536,11 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
+@@ -2268,6 +2549,11 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
  	/* Same-queue TX/RX: TX reuses the paired RX socket/umem. */
  	txq->umem = internals->rx_queues[tx_queue_id].umem;
  
@@ -494,7 +496,7 @@ index 02916f2393..fdaaaaae43 100644
  	dev->data->tx_queues[tx_queue_id] = txq;
  	return 0;
  }
-@@ -2508,7 +2795,8 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+@@ -2522,7 +2808,8 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
  		 int *queue_cnt, int *shared_umem, char *prog_path,
  		 int *busy_budget, int *force_copy, int *use_cni,
  		 int *use_pinned_map, char *dp_path, uint32_t *xdp_mode,
@@ -504,7 +506,7 @@ index 02916f2393..fdaaaaae43 100644
  {
  	int ret;
  
-@@ -2571,6 +2859,34 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+@@ -2585,6 +2872,34 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
  	if (ret < 0)
  		goto free_kvlist;
  
@@ -539,7 +541,7 @@ index 02916f2393..fdaaaaae43 100644
  free_kvlist:
  	rte_kvargs_free(kvlist);
  	return ret;
-@@ -2612,7 +2928,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2626,7 +2941,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	       const char *prog_path, int busy_budget, int force_copy,
  	       int use_cni, int use_pinned_map, const char *dp_path,
  	       uint32_t xdp_mode, int rx_hw_queues,
@@ -548,7 +550,7 @@ index 02916f2393..fdaaaaae43 100644
  {
  	const char *name = rte_vdev_device_name(dev);
  	const unsigned int numa_node = dev->device.numa_node;
-@@ -2755,6 +3071,121 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2769,6 +3084,121 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  			internals->per_queue_socks, ETH_AF_XDP_MAX_HASH_BUCKETS,
  			ETH_AF_XDP_MAX_HASH_BUCKETS);
  
@@ -670,7 +672,7 @@ index 02916f2393..fdaaaaae43 100644
  	internals->shared_umem = shared_umem;
  	internals->force_copy = force_copy;
  	internals->use_cni = use_cni;
-@@ -2822,6 +3253,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2836,6 +3266,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  		AF_XDP_LOG_LINE(ERR, "Failed to allocate memory for tx queues.");
  		goto err_free_rx;
  	}
@@ -678,7 +680,7 @@ index 02916f2393..fdaaaaae43 100644
  	for (i = 0; i < queue_cnt; i++) {
  		internals->tx_queues[i].pair = &internals->rx_queues[i];
  		internals->rx_queues[i].pair = &internals->tx_queues[i];
-@@ -2924,6 +3356,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2938,6 +3369,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	rte_free(process_private);
  err_free_tx:
  	rte_free(internals->tx_queues);
@@ -686,7 +688,7 @@ index 02916f2393..fdaaaaae43 100644
  err_free_rx:
  	rte_free(internals->rx_queues);
  err_free_internals:
-@@ -3039,6 +3472,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -3053,6 +3485,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	char dp_path[PATH_MAX] = {'\0'};
  	int rx_hw_queues = 1;
  	int socks_per_queue = 0;
@@ -695,7 +697,7 @@ index 02916f2393..fdaaaaae43 100644
  	struct rte_eth_dev *eth_dev = NULL;
  	const char *name = rte_vdev_device_name(dev);
  
-@@ -3083,7 +3518,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -3097,7 +3531,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  			     &xsk_queue_cnt, &shared_umem, prog_path,
  			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
  			     dp_path, &xdp_mode, &rx_hw_queues,
@@ -704,7 +706,7 @@ index 02916f2393..fdaaaaae43 100644
  		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
  		return -EINVAL;
  	}
-@@ -3157,7 +3592,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -3171,7 +3605,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  				 xsk_queue_cnt, shared_umem, prog_path,
  				 busy_budget, force_copy, use_cni, use_pinned_map,
  				 dp_path, xdp_mode, rx_hw_queues,
@@ -713,7 +715,7 @@ index 02916f2393..fdaaaaae43 100644
  	if (eth_dev == NULL) {
  		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
  		return -1;
-@@ -3223,4 +3658,6 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+@@ -3237,4 +3671,6 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
  			      "dp_path=<string> "
  			      "mode=<string> "
  			      "rx_hw_queues=<int> "
