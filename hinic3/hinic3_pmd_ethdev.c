@@ -1776,7 +1776,7 @@ static int hinic3_tx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 	txq->wqebb_size = (u16)BIT(txq->wqebb_shift);
 	txq->tx_free_thresh = tx_free_thresh;
 	txq->owner = 1;
-	txq->is_sp620_nic = IS_SP620_NIC(nic_dev);
+	txq->nic_type = (u8)nic_dev->nic_type;
 	txq->non_tso_max_pkt_len = 
 		!IS_SP230_NIC(nic_dev) ? MAX_SINGLE_SGE_SIZE : HINIC3_MAX_JUMBO_FRAME_SIZE;
 	txq->tx_free_loop = nic_dev->config.tx_free_loop;
