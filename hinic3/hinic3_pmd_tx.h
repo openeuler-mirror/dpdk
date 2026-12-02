@@ -26,6 +26,9 @@
 
 #define HINIC3_MAX_TX_FREE_BULK		64
 
+/* Prefetch distance (in wqebbs) of the TX mbuf cleanup loop */
+#define HINIC3_TX_CLEANUP_PREFETCH	4
+
 #define	MAX_PAYLOAD_OFFSET		221
 
 #define HINIC3_TX_OUTER_CHECKSUM_FLAG_SET       1

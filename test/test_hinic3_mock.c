@@ -64,10 +64,6 @@ int g_mock_del_vlan_ret = 0;
 int g_mock_set_port_mtu_ret = 0;
 int g_mock_set_rx_mode_ret = 0;
 
-/* TX compact mock control variables */
-bool g_mock_is_sp620_nic = false;
-bool g_mock_is_sp230_nic = false;
-
 /* NIC cfg mock control variables */
 enum func_type g_mock_func_type = TYPE_PF;
 u8 g_mock_physical_port_id = 0;
@@ -222,7 +218,7 @@ int __wrap_hinic3_fdir_cfg_sec_tcam(void *hwdev, u8 *en)
 		return -EINVAL;
 
 	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
-	if (!is_sp620_nic(nic_dev))
+	if (!IS_SP620_NIC(nic_dev))
 		return 0;
 
 	if (en)
@@ -515,27 +511,6 @@ int __wrap_hinic3_set_rx_mode(void *hwdev, u32 enable)
 	RTE_SET_USED(hwdev);
 	RTE_SET_USED(enable);
 	return g_mock_set_rx_mode_ret;
-}
-
-/* TX compact: is_sp620_nic mock - avoids accessing nic_dev->hwdev */
-bool __wrap_is_sp620_nic(struct hinic3_nic_dev *nic_dev)
-{
-	RTE_SET_USED(nic_dev);
-	return g_mock_is_sp620_nic;
-}
-
-/* TX compact: is_sp230_nic mock - avoids accessing nic_dev->hwdev */
-bool __wrap_is_sp230_nic(struct hinic3_nic_dev *nic_dev)
-{
-	RTE_SET_USED(nic_dev);
-	return g_mock_is_sp230_nic;
-}
-
-/* RX: is_sp560_nic mock - avoids accessing nic_dev->hwdev->port_id */
-bool __wrap_is_sp560_nic(struct hinic3_nic_dev *nic_dev)
-{
-	RTE_SET_USED(nic_dev);
-	return false;
 }
 
 /* ====== NIC cfg mock implementations ====== */

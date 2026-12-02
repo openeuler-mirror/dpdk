@@ -306,7 +306,7 @@ static void port_info_event_printf(void *hwdev, void *buf_in,
 	enum hinic3_nic_event_type type = port_info->event_type;
 	struct hinic3_nic_dev *nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 
-	if (is_sp620_nic(nic_dev)) {
+	if (IS_SP620_NIC(nic_dev)) {
 		if (type < RTE_ETH_LINK_DOWN || type > RTE_ETH_LINK_UP) {
 			PMD_DRV_LOG(ERR, "Invalid hilink info report, type: %d\n", type);
 			return;

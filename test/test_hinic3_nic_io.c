@@ -75,8 +75,7 @@ nic_io_test_setup(void)
 	g_io_nic_dev.rxqs = g_io_rxq_ptrs;
 
 	/* Set mock variables to defaults */
-	g_mock_is_sp620_nic = true;
-	g_mock_is_sp230_nic = false;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_mock_mgmt_sync_ret = 0;
 	g_mock_msg_to_mgmt_sync_ret = 0;
 	g_mock_mbox_to_pf_ret = 0;
@@ -90,8 +89,7 @@ static void
 nic_io_test_teardown(void)
 {
 	/* Reset mock variables */
-	g_mock_is_sp620_nic = false;
-	g_mock_is_sp230_nic = false;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_mock_mgmt_sync_ret = 0;
 	g_mock_msg_to_mgmt_sync_ret = 0;
 	g_mock_mbox_to_pf_ret = 0;
@@ -249,7 +247,7 @@ test_set_rq_enable_null(void)
 static int
 test_sq_prepare_ctxt_htn(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_txq.cons_idx = 0;
 	g_test_txq.prod_idx = 100;
 	g_test_txq.q_mask = 0x3FF;
@@ -265,7 +263,7 @@ test_sq_prepare_ctxt_htn(void)
 static int
 test_sq_prepare_ctxt_stn(void)
 {
-	g_mock_is_sp230_nic = false;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_test_txq.cons_idx = 0;
 	g_test_txq.prod_idx = 100;
 	g_test_txq.q_mask = 0x3FF;
@@ -281,7 +279,7 @@ test_sq_prepare_ctxt_stn(void)
 static int
 test_sq_prepare_ctxt_zero_indices(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_txq.cons_idx = 0;
 	g_test_txq.prod_idx = 0;
 	g_test_txq.q_mask = 0x3FF;
@@ -297,7 +295,7 @@ test_sq_prepare_ctxt_zero_indices(void)
 static int
 test_sq_prepare_ctxt_max_indices(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_txq.cons_idx = 0x3FF;
 	g_test_txq.prod_idx = 0x3FF;
 	g_test_txq.q_mask = 0x3FF;
@@ -315,7 +313,7 @@ test_sq_prepare_ctxt_max_indices(void)
 static int
 test_rq_prepare_ctxt_extend_htn(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_rxq.wqe_type = HINIC3_EXTEND_RQ_WQE;
 	g_test_rxq.cons_idx = 0;
 	g_test_rxq.prod_idx = 100;
@@ -331,7 +329,7 @@ test_rq_prepare_ctxt_extend_htn(void)
 static int
 test_rq_prepare_ctxt_normal_htn(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_rxq.wqe_type = HINIC3_NORMAL_RQ_WQE;
 	g_test_rxq.cons_idx = 0;
 	g_test_rxq.prod_idx = 100;
@@ -346,7 +344,7 @@ test_rq_prepare_ctxt_normal_htn(void)
 static int
 test_rq_prepare_ctxt_compact_htn(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_rxq.wqe_type = HINIC3_COMPACT_RQ_WQE;
 	g_test_rxq.cons_idx = 0;
 	g_test_rxq.prod_idx = 100;
@@ -361,7 +359,7 @@ test_rq_prepare_ctxt_compact_htn(void)
 static int
 test_rq_prepare_ctxt_compact_stn(void)
 {
-	g_mock_is_sp230_nic = false;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_test_rxq.wqe_type = HINIC3_COMPACT_RQ_WQE;
 	g_test_rxq.cons_idx = 0;
 	g_test_rxq.prod_idx = 100;
@@ -377,7 +375,7 @@ test_rq_prepare_ctxt_compact_stn(void)
 static int
 test_rq_prepare_ctxt_pi_dma_addr(void)
 {
-	g_mock_is_sp230_nic = true;
+	g_io_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	g_test_rxq.wqe_type = HINIC3_EXTEND_RQ_WQE;
 	g_test_rxq.cons_idx = 0;
 	g_test_rxq.prod_idx = 0;

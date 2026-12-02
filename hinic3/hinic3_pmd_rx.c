@@ -623,6 +623,20 @@ static int hinic3_rearm_rxq_mbuf(struct hinic3_rxq *rxq)
 			rearm_mbufs[i]->data_off = RTE_PKTMBUF_HEADROOM;
 		}
 
+		/*
+		 * Compact CQE mode only: cache the CQE virtual address of this
+		 * slot so the fast path can prefetch it and look it up without
+		 * walking mbuf->buf_addr/data_off first.
+		 */
+		if (rxq->cqe_addrs) {
+			u16 cqe_off = rearm_mbufs[i]->data_off;
+
+			if (rxq->is_sp560_nic && rxq->rx_dma_align)
+				cqe_off -= HINIC3_RX_DMA_ALIGN_CQE_OFFSET;
+			rxq->cqe_addrs[pi + i] =
+				(void *)((char *)rearm_mbufs[i]->buf_addr + cqe_off);
+		}
+
 		/* Fill buffer address only */
 		if (rxq->wqe_type == HINIC3_EXTEND_RQ_WQE) {
 			rq_wqe->extend_wqe.buf_desc.sge.hi_addr =
@@ -646,7 +660,7 @@ static int hinic3_rearm_rxq_mbuf(struct hinic3_rxq *rxq)
 			 * pointing at the aligned address and the CQE occupies
 			 * the headroom space.
 			 */
-			if (is_sp560_nic(nic_dev) && rxq->rx_dma_align)
+			if (rxq->is_sp560_nic && rxq->rx_dma_align)
 				dma_addr -= HINIC3_RX_DMA_ALIGN_CQE_OFFSET;
 			rq_wqe->compact_wqe.buf_hi_addr =
 				hinic3_hw_be32(upper_32_bits(dma_addr));
@@ -831,7 +845,7 @@ int hinic3_update_rss_config(struct rte_eth_dev *dev,
 		goto init_rss_fail;
 	}
 
-	if (IS_QPOOL_MODE(nic_dev->hwdev) && is_sp230_nic(nic_dev)) {
+	if (IS_QPOOL_MODE(nic_dev->hwdev) && IS_SP230_NIC(nic_dev)) {
 		err = hinic3_get_group_num_qpool(nic_dev, &num_tc);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Get group num failed, err: %d", err);
@@ -1012,7 +1026,7 @@ static int hinic3_poll_integrated_cqe_rq_empty(struct hinic3_rxq *rxq)
 	hw_ci = hinic3_get_rq_hw_ci(rxq);
 
 	/* Wait for the hardware to drain */
-	if (is_sp560_nic(rxq->nic_dev)) {
+	if (rxq->is_sp560_nic) {
 		timeout = msecs_to_jiffies(HINIC3_FLUSH_QUEUE_TIMEOUT) + jiffies;
 		do {
 			hw_ci = hinic3_get_rq_hw_ci(rxq);
@@ -1132,7 +1146,7 @@ int hinic3_stop_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 	rte_spinlock_unlock(&nic_dev->queue_list_lock);
 
 	/* Send flush rq cmd to uCode */
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		err = hinic3_set_rq_enable(nic_dev, rxq->local_qid, false);
 	else
 		err = hinic3_set_rq_flush(nic_dev->hwdev, rxq->local_qid);
@@ -1156,7 +1170,7 @@ int hinic3_stop_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 	return 0;
 
 poll_rq_failed:
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		(void)hinic3_set_rq_enable(nic_dev, rxq->local_qid, true);
 rq_flush_failed:
 	rte_spinlock_lock(&nic_dev->queue_list_lock);
@@ -1180,7 +1194,7 @@ int hinic3_start_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 	hinic3_add_rq_to_rx_queue_list(nic_dev, rxq->q_id);
 
 	if (nic_dev->rss_state == HINIC3_RSS_ENABLE) {
-		if (is_sp230_nic(nic_dev))
+		if (IS_SP230_NIC(nic_dev))
 			err = hinic3_set_rq_enable(nic_dev, rxq->local_qid, true);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Flush rq failed, eth_dev:%s, queue_idx:%d\n",
@@ -1381,8 +1395,7 @@ out:
 static bool
 hinic3_rx_integrated_cqe_done(struct hinic3_rxq *rxq, volatile struct hinic3_rq_cqe **rx_cqe)
 {
-	struct rte_mbuf *rxm = NULL;
-	uint16_t sw_ci, hw_ci, cqe_off;
+	uint16_t sw_ci, hw_ci;
 
 	sw_ci = hinic3_get_rq_local_ci(rxq);
 
@@ -1396,34 +1409,34 @@ hinic3_rx_integrated_cqe_done(struct hinic3_rxq *rxq, volatile struct hinic3_rq_
 	if (sw_ci == rxq->hw_cons_idx)
 		return false;
 
-	rxm = rxq->rx_info[sw_ci].mbuf;
 	/*
 	 * In compact CQE mode the CQE is integrated at the head of the packet
-	 * buffer, at the DMA start address. rearm has set mbuf->data_off to
-	 * the offset of the DMA start address relative to buf (HEADROOM when
-	 * alignment is disabled, HEADROOM + alignment offset when enabled),
-	 * so the CQE virtual address is buf_addr + data_off.
-	 *
-	 * On sp560 NIC with DMA alignment enabled, the WQE DMA address is
-	 * shifted HINIC3_RX_DMA_ALIGN_CQE_OFFSET bytes below the aligned
-	 * address while data_off still points at the aligned address, so the
-	 * CQE is at buf_addr + data_off - HINIC3_RX_DMA_ALIGN_CQE_OFFSET.
+	 * buffer. rearm has pre-computed that address into cqe_addrs, so no
+	 * mbuf->buf_addr/data_off walk is needed here.
 	 */
-	cqe_off = rxm->data_off;
-	if (is_sp560_nic(rxq->nic_dev) && rxq->rx_dma_align)
-		cqe_off -= HINIC3_RX_DMA_ALIGN_CQE_OFFSET;
-
-#ifdef DPDK_21_11
-	*rx_cqe = (struct hinic3_rq_cqe *)(rte_mbuf_buf_addr(rxm, rxm->pool) + cqe_off);
-#else
-	#ifdef __GNUC__
-		#pragma GCC diagnostic push
-		#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-	#endif
-	*rx_cqe = (struct hinic3_rq_cqe *)(rte_mbuf_buf_addr(rxm, rxm->pool) + cqe_off);
-#endif
+	*rx_cqe = (volatile struct hinic3_rq_cqe *)rxq->cqe_addrs[sw_ci];
 
 	return true;
+}
+
+static void hinic3_rx_ring_warmup(struct hinic3_rxq *rxq)
+{
+	const volatile struct hinic3_rq_cqe *cqe;
+	u16 i;
+
+	/*
+	 * Compact CQE mode: touch the CQE of every slot once, so that its
+	 * cache line and TLB entry are resolved before the forwarding loop
+	 * starts. rearm has recorded the CQE address of each slot in
+	 * cqe_addrs. The reads are volatile so that the compiler cannot drop
+	 * the loop.
+	 */
+	for (i = 0; i < rxq->q_depth; i++) {
+		/* A slot that is not rearmed yet has no CQE to warm up. */
+		cqe = (const volatile struct hinic3_rq_cqe *)rxq->cqe_addrs[i];
+		if (cqe != NULL)
+			(void)cqe->status;
+	}
 }
 
 u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 nb_pkts)
@@ -1443,7 +1456,7 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 	u64 rx_bytes = 0;
 	struct hinic3_rx_compact_cqe compact_cqe;
 	u8 cqe_len;
-	bool is_sp560 = is_sp560_nic(rxq->nic_dev);
+	bool is_sp560 = rxq->is_sp560_nic;
 	bool is_scattered = rxq->is_scattered_rx;
 	u32 rss_type = rxq->nic_dev->rss_type.val;
 	u16 checksum_err;
@@ -1451,9 +1464,15 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 	uint64_t t1 = rte_get_tsc_cycles();
 	uint64_t t2;
 #endif
-	if (((rte_get_timer_cycles() - rxq->rxq_stats.tsc) < rxq->wait_time_cycle) &&
-	    rxq->rxq_stats.empty >= nic_dev->config.rx_empty_threshold)
-		goto out;
+	/*
+	 * One-shot warm-up. The empty-poll backoff that used to skip the
+	 * hardware CI read is gone, so resolve the CQE cache lines and TLB
+	 * entries of the whole ring on the first burst instead.
+	 */
+	if (unlikely(!rxq->warmup_done)) {
+		rxq->warmup_done = 1;
+		hinic3_rx_ring_warmup(rxq);
+	}
 
 	sw_ci = hinic3_get_rq_local_ci(rxq);
 
@@ -1484,13 +1503,11 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 			hw_ci = rxq->hw_cons_idx;
 			idx = sw_ci;
 			while(idx != hw_ci && nb_prefetch++ < nb_pkts) {
-				char *buf;
 				pos = idx & rxq->q_mask;
 				prefetch_mbuf = rxq->rx_info[pos].mbuf;
 				rte_prefetch0(prefetch_mbuf);
-				buf = rte_mbuf_buf_addr((prefetch_mbuf), prefetch_mbuf->pool) + prefetch_mbuf->data_off;
-				rte_prefetch0(buf);
-				rte_prefetch0(buf + 64);
+				rte_prefetch0(rxq->cqe_addrs[pos]);
+				rte_prefetch0((char *)rxq->cqe_addrs[pos] + 64);
 				idx++;
 				idx &= rxq->q_mask;
 			}
@@ -1589,8 +1606,6 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 #endif
 	}
 	rxq->rxq_stats.burst_pkts = pkts;
-	rxq->rxq_stats.tsc = rte_get_timer_cycles();
-out:
 	/* 10. Rearm mbuf to rxq. */
 	if (pkts && rxq->delta > rxq->rx_free_thresh)
 		hinic3_rearm_rxq_mbuf(rxq);

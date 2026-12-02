@@ -482,6 +482,7 @@ struct hinic3_rxq {
 	u16 port_id;
 	u8  is_scattered_rx;
 	u8  dp_intr_en;
+	u8  is_sp560_nic;	/* SP560 needs the DMA-aligned CQE fixups */
 	u32 rx_dma_align;	/* 0 = disabled; 1-15 = direct offset; else 64/128/256/512 */
 	u32 rx_empty_loop;	/* max empty CQE spin count; 0 converted to UINT32_MAX */
 
@@ -527,6 +528,16 @@ struct hinic3_rxq {
 	const struct rte_memzone *cqe_mz;
 	void *cqe_start_vaddr;
 	rte_iova_t cqe_start_paddr;
+
+	/*
+	 * Compact CQE mode only: pre-computed virtual address of the CQE
+	 * embedded at the head of each rx_info slot. Caching it here removes
+	 * the mbuf->buf_addr -> mbuf->data_off dependency chain from both the
+	 * fast path lookup and the prefetch address computation.
+	 */
+	void **cqe_addrs;
+
+	u8 warmup_done; /* one-shot RX ring warm-up flag */
 
 	/* Statistics (cold write path) */
 	struct hinic3_rxq_stats rxq_stats;

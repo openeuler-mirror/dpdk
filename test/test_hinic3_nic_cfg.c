@@ -67,7 +67,7 @@ nic_cfg_mock_setup(void)
 	g_mock_is_shared_dev = false;
 	g_mock_bifur_get_default_mac_ret = 0;
 	g_mock_set_link_status_follow_ret = 0;
-	g_mock_is_sp620_nic = false;
+	g_nic_cfg_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	g_qinfo_type = HINIC3_QINFO_TYPE_NORMAL;
 	g_nic_cfg_hwdev.qinfo_type = HINIC3_QINFO_TYPE_NORMAL;
 }
@@ -976,7 +976,7 @@ test_sync_dcb_state_vf_not_sp620(void)
 	nic_cfg_mock_setup();
 	g_mock_func_type = TYPE_VF;
 	g_nic_cfg_hwif.attr.func_type = TYPE_VF;
-	g_mock_is_sp620_nic = false;
+	g_nic_cfg_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	RTE_TEST_ASSERT(hinic3_sync_dcb_state(&g_nic_cfg_hwdev, 0, 0) == -EPERM,
 			"VF (not SP620) should return -EPERM");
 	return TEST_SUCCESS;
@@ -1494,7 +1494,7 @@ test_sync_qos_map_vf_not_sp620(void)
 	nic_cfg_mock_setup();
 	g_mock_func_type = TYPE_VF;
 	g_nic_cfg_hwif.attr.func_type = TYPE_VF;
-	g_mock_is_sp620_nic = false;
+	g_nic_cfg_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	RTE_TEST_ASSERT(hinic3_sync_qos_map(&g_nic_cfg_hwdev, &dcb_cfg) == -EPERM,
 			"VF (not SP620) should return -EPERM");
 	return TEST_SUCCESS;
@@ -1589,7 +1589,7 @@ test_fdir_cfg_sec_tcam_not_sp620(void)
 {
 	u8 en = 0;
 	nic_cfg_mock_setup();
-	g_mock_is_sp620_nic = false;
+	g_nic_cfg_nic_dev.nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	RTE_TEST_ASSERT(hinic3_fdir_cfg_sec_tcam(&g_nic_cfg_hwdev, &en) == 0,
 			"Not SP620 should return 0 (early exit)");
 	return TEST_SUCCESS;

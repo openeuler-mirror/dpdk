@@ -95,20 +95,19 @@ extern struct rte_eth_dev rte_eth_devices[];
  * We set nic_dev->feature_cap directly to control feature detection,
  * which is reliable across all DPDK versions without needing --wrap.
  *
- * is_sp620_nic / is_sp560_nic / is_sp230_nic are in the same compilation
- * unit as hinic3_dev_info_get, so --wrap cannot intercept them. Instead,
- * we set up proper mock data structures (hinic3_hwdev, rte_pci_device)
- * so that these functions execute safely and return the desired value
- * based on the PCI device_id.
+ * The SP chip type is read directly from nic_dev->nic_type by the
+ * IS_SP620_NIC/IS_SP560_NIC/IS_SP230_NIC macros, so we set that field
+ * to select the desired chip type. The mock data structures
+ * (hinic3_hwdev, rte_pci_device) are set up so that hinic3_dev_info_get()
+ * executes safely.
  */
 
 /* ====== Mock hardware structures for direct hinic3_dev_info_get() calls ====== */
 /*
- * is_sp620_nic/is_sp560_nic/is_sp230_nic are in the same compilation unit
- * as hinic3_dev_info_get, so --wrap cannot intercept them. Instead, we set
- * up proper mock data structures (hinic3_hwdev, rte_pci_device) so that
- * these functions execute safely and return the desired value based on
- * the PCI device_id.
+ * The SP chip type is read directly from nic_dev->nic_type, so we set that
+ * field to select the desired chip type. The mock data structures
+ * (hinic3_hwdev, rte_pci_device) are set up so that hinic3_dev_info_get()
+ * executes safely.
  */
 
 static struct rte_pci_device g_mock_pci_dev;
@@ -118,9 +117,14 @@ static struct hinic3_nic_dev g_mock_nic_dev;
 static struct rte_eth_dev_data g_mock_dev_data;
 #define MOCK_ETH_DEV_PORT_ID 0
 
-/* Helper: configure mock NIC type by setting PCI device_id */
+/* Helper: configure the mock NIC type from a PCI device_id.
+ * The PCI device_id wiring is kept for code paths that still go through
+ * rte_eth_devices[]; the chip type itself now comes from nic_dev->nic_type
+ * (read by the IS_SP230_NIC/IS_SP560_NIC/IS_SP620_NIC macros), so the
+ * device_id is mirrored onto the matching enum value here.
+ */
 static void
-mock_set_nic_type(uint16_t device_id)
+mock_set_nic_type(struct hinic3_nic_dev *nic_dev, uint16_t device_id)
 {
 	memset(&g_mock_pci_dev, 0, sizeof(g_mock_pci_dev));
 	g_mock_pci_dev.id.device_id = device_id;
@@ -131,6 +135,9 @@ mock_set_nic_type(uint16_t device_id)
 
 	memset(&g_mock_hwdev, 0, sizeof(g_mock_hwdev));
 	g_mock_hwdev.port_id = MOCK_ETH_DEV_PORT_ID;
+
+	nic_dev->nic_type = (device_id == HINIC3_DEV_ID_SP620) ?
+			    HINIC3_NIC_TYPE_SP620 : HINIC3_NIC_TYPE_UNKNOWN;
 }
 
 /* ====== Helper: set up a mock hinic3_nic_dev ====== */
@@ -198,8 +205,7 @@ mock_ethdev_setup(void)
 	g_mock_rss_set_indir_tbl_ret = 0;
 	g_mock_rss_set_indir_tbl_qpool_ret = 0;
 	g_mock_global_func_id = 0;
-	g_mock_is_sp620_nic = true;
-	g_mock_is_sp230_nic = false;
+	g_mock_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 	g_mock_update_mac_ret = 0;
 	g_mock_set_mac_ret = 0;
 	g_mock_del_mac_ret = 0;
@@ -560,8 +566,9 @@ test_fec_param_valid(void)
 
 /* ====== hinic3_dev_info_get — direct function call ====== */
 /*
- * With --wrap mocking is_sp620_nic / hinic3_get_driver_feature, we can
- * call hinic3_dev_info_get() directly. This provides real code coverage.
+ * The chip type comes from nic_dev->nic_type and the driver feature from
+ * nic_dev->feature_cap, so we can call hinic3_dev_info_get() directly.
+ * This provides real code coverage.
  */
 
 static int
@@ -571,7 +578,7 @@ test_dev_info_get_basic(void)
 	struct hinic3_nic_dev nic_dev;
 
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -599,7 +606,7 @@ test_dev_info_get_dcb_off(void)
 
 	/* DCB off: use max_sqs/max_rqs */
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -618,7 +625,7 @@ test_dev_info_get_dcb_on(void)
 
 	/* DCB on: use num_sqs/num_rqs */
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, true);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -636,7 +643,7 @@ test_dev_info_get_rx_offloads(void)
 	struct hinic3_nic_dev nic_dev;
 
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -669,7 +676,7 @@ test_dev_info_get_tx_offloads(void)
 	struct hinic3_nic_dev nic_dev;
 
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -700,7 +707,7 @@ test_dev_info_get_desc_limits(void)
 	struct hinic3_nic_dev nic_dev;
 
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -724,7 +731,7 @@ test_dev_info_get_rss_params(void)
 	struct hinic3_nic_dev nic_dev;
 
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -747,7 +754,7 @@ test_dev_info_get_default_params(void)
 	struct hinic3_nic_dev nic_dev;
 
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -780,9 +787,9 @@ test_dev_info_get_sp620_tnl_tso(void)
 	struct rte_eth_dev_info info;
 	struct hinic3_nic_dev nic_dev;
 
-	/* When is_sp620_nic returns true, tnl_tso_support is NOT called */
+	/* When IS_SP620_NIC returns true, tnl_tso_support is NOT called */
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&nic_dev, HINIC3_DEV_ID_SP620);
 
 	memset(&info, 0, sizeof(info));
 	hinic3_dev_info_get(&info, &nic_dev);
@@ -804,12 +811,12 @@ test_dev_info_get_non_sp620_tnl_tso(void)
 	struct rte_eth_dev_info info;
 	struct hinic3_nic_dev nic_dev;
 
-	/* When is_sp620_nic returns false, hinic3_dev_tnl_tso_support IS
+	/* When IS_SP620_NIC returns false, hinic3_dev_tnl_tso_support IS
 	 * called. With mocked hinic3_get_driver_feature returning 0, no
 	 * additional TSO offloads are added.
 	 */
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(0xFFFF);
+	mock_set_nic_type(&nic_dev, 0xFFFF);
 	nic_dev.feature_cap = 0;
 
 	memset(&info, 0, sizeof(info));
@@ -830,9 +837,9 @@ test_dev_info_get_non_sp620_geneve_tso(void)
 	struct rte_eth_dev_info info;
 	struct hinic3_nic_dev nic_dev;
 
-	/* When is_sp620_nic returns false and GENEVE offload is supported */
+	/* When IS_SP620_NIC returns false and GENEVE offload is supported */
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(0xFFFF);
+	mock_set_nic_type(&nic_dev, 0xFFFF);
 	nic_dev.feature_cap = NIC_F_GENEVE_OFFLOAD;
 
 	memset(&info, 0, sizeof(info));
@@ -851,9 +858,9 @@ test_dev_info_get_non_sp620_ipxip_tso(void)
 	struct rte_eth_dev_info info;
 	struct hinic3_nic_dev nic_dev;
 
-	/* When is_sp620_nic returns false and IPXIP offload is supported */
+	/* When IS_SP620_NIC returns false and IPXIP offload is supported */
 	mock_nic_dev_init(&nic_dev, 64, 64, 4, 4, false);
-	mock_set_nic_type(0xFFFF);
+	mock_set_nic_type(&nic_dev, 0xFFFF);
 	nic_dev.feature_cap = NIC_F_IPXIP_OFFLOAD;
 
 	memset(&info, 0, sizeof(info));
@@ -909,7 +916,7 @@ static int
 ethdev_test_setup(void)
 {
 	/* Default mock state: SP620 NIC, no special driver features */
-	mock_set_nic_type(HINIC3_DEV_ID_SP620);
+	mock_set_nic_type(&g_mock_nic_dev, HINIC3_DEV_ID_SP620);
 
 	return TEST_SUCCESS;
 }
@@ -2131,7 +2138,7 @@ test_set_link_up_sp230_vf(void)
 	int ret;
 
 	g_mock_hwif.attr.func_type = TYPE_VF;
-	g_mock_is_sp230_nic = true;
+	g_mock_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 	ret = hinic3_pmd_ops.dev_set_link_up(&rte_eth_devices[MOCK_ETH_DEV_PORT_ID]);
 	RTE_TEST_ASSERT_EQUAL(ret, -EAGAIN,
 			      "SP230 VF set_link_up should return -EAGAIN");

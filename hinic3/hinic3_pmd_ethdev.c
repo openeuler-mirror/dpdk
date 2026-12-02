@@ -70,6 +70,7 @@
 #define HINIC3_DEFAULT_TX_FREE_LOOP   1000
 
 #define HINIC3_DEFAULT_RX_FREE_THRESH	32
+#define HINIC3_COMPACT_RX_FREE_THRESH	64
 #define HINIC3_DEFAULT_TX_FREE_THRESH	32
 
 #define HINIC3_RX_WAIT_CYCLE_THRESH	150
@@ -411,7 +412,7 @@ static int
 hinic3_read_module_param(struct hinic3_nic_dev *nic_dev, const char *param_name,
 			 unsigned long *val)
 {
-	const char *driver_name = is_sp620_nic(nic_dev) ?
+	const char *driver_name = IS_SP620_NIC(nic_dev) ?
 				  HINIC3_DRIVER_NAME : "hinic5";
 	char path[PATH_MAX];
 	int ret;
@@ -434,47 +435,6 @@ hinic3_read_module_param(struct hinic3_nic_dev *nic_dev, const char *param_name,
 }
 
 bool
-is_sp620_nic(struct hinic3_nic_dev *nic_dev)
-{
-	struct rte_pci_device *pci_dev = NULL;
-	struct hinic3_hwdev *hwdev = nic_dev->hwdev;
-	struct rte_eth_dev *eth_dev = &rte_eth_devices[hwdev->port_id];
-
-	pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
-
-	switch (pci_dev->id.device_id) {
-	case HINIC3_DEV_ID_SP620:
-	case HINIC3_DEV_ID_VF_SP620:
-	case HINIC3_DEV_ID_BP2_620:
-	case HINIC3_DEV_ID_VF_BP2_620:
-	case HINIC3_DEV_ID_BP3_620:
-	case HINIC3_DEV_ID_VF_BP3_620:
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool
-is_sp560_nic(struct hinic3_nic_dev *nic_dev)
-{
-	struct rte_pci_device *pci_dev = NULL;
-	struct hinic3_hwdev *hwdev = nic_dev->hwdev;
-	struct rte_eth_dev *eth_dev = &rte_eth_devices[hwdev->port_id];
-
-	pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
-
-	switch (pci_dev->id.device_id) {
-	case HINIC3_DEV_ID_SP560:
-	case HINIC3_DEV_ID_VF_SP560:
-	case HINIC3_DEV_ID_HYPER_VF_SP560:
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool
 is_sp230_pci_dev(struct rte_pci_device *pci_dev)
 {
 	switch (pci_dev->id.device_id) {
@@ -489,16 +449,31 @@ is_sp230_pci_dev(struct rte_pci_device *pci_dev)
 	}
 }
 
-bool
-is_sp230_nic(struct hinic3_nic_dev *nic_dev)
+static enum hinic3_nic_type
+hinic3_get_nic_type(struct rte_pci_device *pci_dev)
 {
-	struct rte_pci_device *pci_dev = NULL;
-	struct hinic3_hwdev *hwdev = nic_dev->hwdev;
-	struct rte_eth_dev *eth_dev = &rte_eth_devices[hwdev->port_id];
-
-	pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
-
-	return is_sp230_pci_dev(pci_dev);
+	switch (pci_dev->id.device_id) {
+	case HINIC3_DEV_ID_SP230:
+	case HINIC3_DEV_ID_VF_SP230:
+	case HINIC3_DEV_ID_VF_SP230_OLD:
+	case HINIC3_DEV_ID_BP4_230:
+	case HINIC3_DEV_ID_VF_BP4_230:
+		return HINIC3_NIC_TYPE_SP230;
+	case HINIC3_DEV_ID_SP560:
+	case HINIC3_DEV_ID_VF_SP560:
+	case HINIC3_DEV_ID_HYPER_VF_SP560:
+		return HINIC3_NIC_TYPE_SP560;
+	case HINIC3_DEV_ID_SP620:
+	case HINIC3_DEV_ID_VF_SP620:
+	case HINIC3_DEV_ID_SP920:
+	case HINIC3_DEV_ID_BP2_620:
+	case HINIC3_DEV_ID_VF_BP2_620:
+	case HINIC3_DEV_ID_BP3_620:
+	case HINIC3_DEV_ID_VF_BP3_620:
+		return HINIC3_NIC_TYPE_SP620;
+	default:
+		return HINIC3_NIC_TYPE_UNKNOWN;
+	}
 }
 
 /**
@@ -735,7 +710,7 @@ static int hinic3_get_link_state_qpool(struct hinic3_nic_dev *nic_dev)
 	struct drv_cmd_kernel_nic_data cfg_kernel_data = { 0 };
 	struct msg_module msg_to_kernel = { 0 };
 	int err = 0;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
 		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
 		       &cfg_kernel_data, &cfg_kernel_data);
@@ -774,7 +749,7 @@ static int hinic3_get_kernel_mtu(struct rte_eth_dev *eth_dev)
  	struct drv_cmd_kernel_nic_data cfg_kernel_data  = { 0 };
  	struct msg_module msg_to_kernel = { 0 };
  	int err = 0;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
  	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
  		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
  		       &cfg_kernel_data, &cfg_kernel_data);
@@ -795,7 +770,7 @@ static int hinic3_verify_queue_depth(struct hinic3_nic_dev *nic_dev, u16 *q_dept
 	struct drv_cmd_kernel_nic_data cfg_kernel_data  = { 0 };
  	struct msg_module msg_to_kernel = { 0 };
  	int err = 0;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
  	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
  		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
  		       &cfg_kernel_data, &cfg_kernel_data);
@@ -823,7 +798,7 @@ static int hinic3_get_kernel_addr(struct rte_eth_dev *eth_dev)
  	struct drv_cmd_kernel_nic_data cfg_kernel_data  = { 0 };
  	struct msg_module msg_to_kernel = { 0 };
  	int err = 0;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
  	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
  		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
  		       &cfg_kernel_data, &cfg_kernel_data);
@@ -1049,6 +1024,7 @@ static void hinic3_reset_rx_queue(struct rte_eth_dev *dev)
 		rxq->delta = rxq->q_depth;
 		rxq->next_to_update = 0;
 		rxq->hw_cons_idx = 0;
+		rxq->warmup_done = 0;
 		/*
 		 * Hardware does not clear the CI write-back memory on reset,
 		 * so the stale hw_ci must be cleared as well, otherwise the
@@ -1136,7 +1112,7 @@ static int hinic3_get_rx_user_queue(struct hinic3_nic_dev *nic_dev, struct hinic
 	queueinfo.lcore_id = nic_dev->global_id;
 	queueinfo.func_id = hinic3_global_func_id(nic_dev->hwdev);
 	queueinfo.qid = rxq->q_id;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	in_size = sizeof(queueinfo);
@@ -1161,7 +1137,7 @@ static int hinic3_release_user_queue(struct hinic3_nic_dev *nic_dev, int queue_i
 	queueinfo.lcore_id = nic_dev->global_id;
 	queueinfo.func_id = hinic3_global_func_id(nic_dev->hwdev);
 	queueinfo.qid = queue_id;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	fill_ioctl_msg(&msg_to_kernel, module, DEL_USER_QUEUE_ID,
 			sizeof(queueinfo), sizeof(queueinfo),
@@ -1208,7 +1184,7 @@ hinic3_rx_queue_dma_create(struct rte_eth_dev *dev, struct hinic3_rxq *rxq,
 	int ci_mz_size = sizeof(*rxq->rq_ci), ci_mz_align = RTE_CACHE_LINE_SIZE;
 
 	if (IS_QPOOL_MODE(nic_dev->hwdev)) {
-		if (!is_sp230_nic(nic_dev)) {
+		if (!IS_SP230_NIC(nic_dev)) {
 			/* alloc template if not */
 			if (hwdev->qpool_qgrp_id == 0) {
 				err = hinic3_alloc_template(nic_dev);
@@ -1279,6 +1255,20 @@ hinic3_rx_queue_dma_create(struct rte_eth_dev *dev, struct hinic3_rxq *rxq,
 	}
 
 	if (nic_dev->config.rx_cqe_compact_en) {
+		/*
+		 * Cache the per-slot CQE virtual address so the fast path can
+		 * prefetch it without walking mbuf->buf_addr/data_off first.
+		 */
+		rxq->cqe_addrs = rte_zmalloc_socket("cqe_addrs",
+						    vector_len * sizeof(void *),
+						    RTE_CACHE_LINE_SIZE, (int)socket_id);
+		if (!rxq->cqe_addrs) {
+			PMD_DRV_LOG(ERR, "Allocate cqe_addrs failed, dev_name: %s",
+				    dev->data->name);
+			err = -ENOMEM;
+			goto alloc_cqe_addrs_fail;
+		}
+
 		ci_mz = hinic3_dma_zone_reserve(dev, "hinic3_ci_mz", qid,
 						ci_mz_size, ci_mz_align, (int)socket_id);
 
@@ -1325,6 +1315,9 @@ fill_rx_wqe_fail:
 	hinic3_memzone_free(rxq->cqe_mz);
 
 alloc_cqe_ci_mz_fail:
+	rte_free(rxq->cqe_addrs);
+
+alloc_cqe_addrs_fail:
 	rte_free(rxq->rx_info);
 
 alloc_rx_info_fail:
@@ -1340,7 +1333,7 @@ alloc_pi_mz_fail:
 		hinic3_release_user_queue(nic_dev, qid);
 mbuf_size_err:
 get_rx_user_queue_fail:
-	if (IS_QPOOL_MODE(nic_dev->hwdev) && !is_sp230_nic(nic_dev) && hwdev->qpool_qgrp_id != 0)
+	if (IS_QPOOL_MODE(nic_dev->hwdev) && !IS_SP230_NIC(nic_dev) && hwdev->qpool_qgrp_id != 0)
 		hinic3_release_template(nic_dev);
 
 alloc_template_fail:
@@ -1424,8 +1417,14 @@ static int hinic3_rx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 	 *  -rx_free_thresh must be less than the size of the ring minus 1.
 	 * When set to zero use default values.
 	 */
-	rx_free_thresh = (u16)((rx_conf->rx_free_thresh) ?
-		rx_conf->rx_free_thresh : HINIC3_DEFAULT_RX_FREE_THRESH);
+	if (rx_conf->rx_free_thresh) {
+		rx_free_thresh = (u16)rx_conf->rx_free_thresh;
+	} else if (nic_dev->config.rx_cqe_compact_en) {
+		/* The compact rearm watermark is raised to cut rearm overhead. */
+		rx_free_thresh = HINIC3_COMPACT_RX_FREE_THRESH;
+	} else {
+		rx_free_thresh = HINIC3_DEFAULT_RX_FREE_THRESH;
+	}
 	if (rx_free_thresh >= (rq_depth - 1)) {
 		PMD_DRV_LOG(ERR, "rx_free_thresh must be less than the number "
 			    "of RX descriptors minus 1, rx_free_thresh: %u port: %d queue: %d)",
@@ -1447,6 +1446,7 @@ static int hinic3_rx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 	/* Init rq parameters */
 	rxq->nic_dev = nic_dev;
 	nic_dev->rxqs[qid] = rxq;
+	rxq->is_sp560_nic = IS_SP560_NIC(nic_dev);
 	rxq->mb_pool = mp;
 	rxq->q_id = qid;
 	rxq->next_to_update = 0;
@@ -1547,7 +1547,7 @@ static int hinic3_get_tx_user_queue(struct hinic3_nic_dev *nic_dev, struct hinic
 	struct drv_cmd_user_queue_get queueinfo;
 	struct msg_module msg_to_kernel;
 	int in_size, out_size, err;
-	u32 module = is_sp230_nic(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 	queueinfo.lcore_id = nic_dev->global_id;
 	queueinfo.func_id = hinic3_global_func_id(nic_dev->hwdev);
 	queueinfo.qid = txq->q_id;
@@ -1581,7 +1581,7 @@ hinic3_tx_queue_dma_create(struct rte_eth_dev *dev, struct hinic3_txq *txq,
 
 	if (IS_QPOOL_MODE(nic_dev->hwdev)) {
 		/* alloc template if not */
-		if (!is_sp230_nic(nic_dev) && hwdev->qpool_qgrp_id == 0) {
+		if (!IS_SP230_NIC(nic_dev) && hwdev->qpool_qgrp_id == 0) {
 			err = hinic3_alloc_template(nic_dev);
 			if (err < 0)
 				goto alloc_template_fail;
@@ -1669,7 +1669,7 @@ alloc_sq_mz_fail:
 
 alloc_ci_mz_fail:
 get_tx_user_queue_fail:
-	if (IS_QPOOL_MODE(nic_dev->hwdev) && !is_sp230_nic(nic_dev) && hwdev->qpool_qgrp_id != 0)
+	if (IS_QPOOL_MODE(nic_dev->hwdev) && !IS_SP230_NIC(nic_dev) && hwdev->qpool_qgrp_id != 0)
 		(void)hinic3_release_template(nic_dev);
 alloc_template_fail:
 	rte_free(txq);
@@ -1776,9 +1776,9 @@ static int hinic3_tx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 	txq->wqebb_size = (u16)BIT(txq->wqebb_shift);
 	txq->tx_free_thresh = tx_free_thresh;
 	txq->owner = 1;
-	txq->is_sp620_nic = is_sp620_nic(nic_dev);
+	txq->is_sp620_nic = IS_SP620_NIC(nic_dev);
 	txq->non_tso_max_pkt_len = 
-		!is_sp230_nic(nic_dev) ? MAX_SINGLE_SGE_SIZE : HINIC3_MAX_JUMBO_FRAME_SIZE;
+		!IS_SP230_NIC(nic_dev) ? MAX_SINGLE_SGE_SIZE : HINIC3_MAX_JUMBO_FRAME_SIZE;
 	txq->tx_free_loop = nic_dev->config.tx_free_loop;
 	if (nic_dev->dcb->dcb_on)
 		txq->cos = nic_dev->dcb->txq_cos[qid];
@@ -1790,7 +1790,7 @@ static int hinic3_tx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 			txq->cos = nic_dev->default_cos;
 	}
 
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 			txq->cos = nic_dev->cos_map[(int)(txq->cos) & nic_dev->cos_mask];
 
 	txq->tx_wqe_compact_task = HINIC3_SUPPORT_TX_WQE_COMPACT_TASK(nic_dev);
@@ -1861,10 +1861,12 @@ static void hinic3_rx_queue_release(struct rte_eth_dev *dev, uint16_t queue_id)
 	}
 release_resources:
 	if (!rxq->is_hairpin) {
-		if (nic_dev->config.rx_cqe_compact_en)
+		if (nic_dev->config.rx_cqe_compact_en) {
 			hinic3_memzone_free(rxq->ci_mz);
-		else
+			rte_free(rxq->cqe_addrs);
+		} else {
 			hinic3_memzone_free(rxq->cqe_mz);
+		}
 		hinic3_memzone_free(rxq->rq_mz);
 		hinic3_memzone_free(rxq->pi_mz);
 
@@ -1944,7 +1946,7 @@ static int hinic3_dev_rx_queue_start(__rte_unused struct rte_eth_dev *dev,
 		dev->data->rx_queue_state[rq_id] = RTE_ETH_QUEUE_STATE_STARTED;
 	}
 
-	if (!IS_QPOOL_MODE(nic_dev->hwdev) && !is_sp230_nic(nic_dev)) {
+	if (!IS_QPOOL_MODE(nic_dev->hwdev) && !IS_SP230_NIC(nic_dev)) {
  		rc = hinic3_enable_rxq_fdir_filter(dev, (u32)rq_id, (u32)true);
  		if (rc) {
  			PMD_DRV_LOG(ERR, "Failed to enable rq : %d fdir filter.", rq_id);
@@ -1975,7 +1977,7 @@ static int hinic3_dev_rx_queue_stop(__rte_unused struct rte_eth_dev *dev,
 		dev->data->rx_queue_state[rq_id] = RTE_ETH_QUEUE_STATE_STOPPED;
 	}
 
-	if (!IS_QPOOL_MODE(nic_dev->hwdev) && !is_sp230_nic(nic_dev)) {
+	if (!IS_QPOOL_MODE(nic_dev->hwdev) && !IS_SP230_NIC(nic_dev)) {
  		rc = hinic3_enable_rxq_fdir_filter(dev, (u32)rq_id, (u32)false);
  		if (rc) {
  			PMD_DRV_LOG(ERR, "Failed to disable rq : %d fdir filter.", rq_id);
@@ -2043,7 +2045,7 @@ int hinic3_dev_rx_queue_intr_enable(struct rte_eth_dev *dev,
 	if (!rte_intr_dp_is_en(intr_handle) || !intr_handle->intr_vec)
 		return 0;
 
-	if (is_sp230_nic(nic_dev) && !dev->data->dev_conf.intr_conf.rxq)
+	if (IS_SP230_NIC(nic_dev) && !dev->data->dev_conf.intr_conf.rxq)
 		return 0;
 
 	if (queue_id >= dev->data->nb_rx_queues)
@@ -2361,7 +2363,7 @@ static int hinic3_init_rxq_intr(struct rte_eth_dev *dev)
 	intr_handle = dev->intr_handle;
 	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 
-	if (!is_sp230_nic(nic_dev) && !dev->data->dev_conf.intr_conf.rxq)
+	if (!IS_SP230_NIC(nic_dev) && !dev->data->dev_conf.intr_conf.rxq)
 		return 0;
 
 	if (!rte_intr_cap_multiple(intr_handle)) {
@@ -3269,7 +3271,7 @@ static int hinic3_dev_start(struct rte_eth_dev *eth_dev)
  		return hinic3_dev_start_qpool(eth_dev);
 
 	hinic3_disable_interrupt(eth_dev);
-	if (!is_sp230_nic(nic_dev)) {
+	if (!IS_SP230_NIC(nic_dev)) {
 		err = hinic3_refill_hairpinq(eth_dev);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Refill hairpinq fail, dev_name: %s", eth_dev->data->name);
@@ -3473,7 +3475,7 @@ static void hinic3_dev_stop(struct rte_eth_dev *dev)
 	}
 	/* sp230 and sp560 vf function not support dcb cmd */
 	if (nic_dev->dcb->dcb_on) {
-		if (is_sp620_nic(nic_dev) ||
+		if (IS_SP620_NIC(nic_dev) ||
 		    !HINIC3_IS_VF(nic_dev->hwdev))
 			hinic3_sync_dcb_state(nic_dev->hwdev, 1, 0);
 	}
@@ -3540,7 +3542,7 @@ static void hinic3_dev_stop(struct rte_eth_dev *dev)
 
 	/* Clear scatter rx flag */
 	dev->data->scattered_rx = false;
-	if (is_sp620_nic(nic_dev)) {
+	if (IS_SP620_NIC(nic_dev)) {
 		(void)hinic3_fdir_cfg_sec_tcam(nic_dev->hwdev, &sec_tcam_en);
 
 		(void)hinic3_flush_tcam_rule(nic_dev->hwdev);
@@ -4255,7 +4257,7 @@ static int hinic3_rss_reta_query(struct rte_eth_dev *dev,
 	}
 
 	if ((reta_size != HINIC3_RSS_INDIR_SIZE && !IS_QPOOL_MODE(nic_dev->hwdev)) ||
-	    (reta_size != nic_dev->indir_table_size && IS_QPOOL_MODE(nic_dev->hwdev) && is_sp230_nic(nic_dev))) {
+	    (reta_size != nic_dev->indir_table_size && IS_QPOOL_MODE(nic_dev->hwdev) && IS_SP230_NIC(nic_dev))) {
 		PMD_DRV_LOG(ERR, "Invalid reta size, reta_size: %d", reta_size);
 		return -EINVAL;
 	}
@@ -4438,7 +4440,7 @@ hinic3_dev_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats)
 				  txq->txq_stats.off_errs);
 	}
 
-	if (IS_QPOOL_MODE(nic_dev->hwdev) || (HINIC3_IS_VF(nic_dev->hwdev) && is_sp230_nic(nic_dev))) {
+	if (IS_QPOOL_MODE(nic_dev->hwdev) || (HINIC3_IS_VF(nic_dev->hwdev) && IS_SP230_NIC(nic_dev))) {
 		q_num = (nic_dev->num_rqs < HINIC3_QUEUE_STAT_CNTRS) ?
 			nic_dev->num_rqs : HINIC3_QUEUE_STAT_CNTRS;
 
@@ -4536,7 +4538,7 @@ get_port_cir_drop(struct hinic3_nic_dev *nic_dev,
 
 	memset(&port_stats, 0, sizeof(port_stats));
 
-	if (is_sp620_nic(nic_dev)) {
+	if (IS_SP620_NIC(nic_dev)) {
 		err = hinic3_get_cir_drop(nic_dev->hwdev, &port_stats);
 		if (err) {
 			PMD_DRV_LOG(ERR, "Failed to get CPB cir drops from fw.");
@@ -5609,6 +5611,7 @@ static int hinic3_func_init(struct rte_eth_dev *eth_dev)
 	}
 
 	nic_dev->id_table = pci_id_hinic3_map;
+	nic_dev->nic_type = hinic3_get_nic_type(pci_dev);
 
 	(void)snprintf(nic_dev->dev_name, sizeof(nic_dev->dev_name),
 		       "dbdf-%.4x:%.2x:%.2x.%x",
@@ -5701,7 +5704,7 @@ static int hinic3_func_init(struct rte_eth_dev *eth_dev)
 		goto get_cap_fail;
 	}
 
-	if (!is_sp620_nic(nic_dev)) {
+	if (!IS_SP620_NIC(nic_dev)) {
 		if (hinic3_read_module_param(nic_dev, "rq_wqe_type", &compact_cqe) != 0) {
 			err = -EINVAL;
 			goto get_cap_fail;
@@ -5839,7 +5842,7 @@ static int hinic3_get_nic_fd(struct rte_eth_dev *eth_dev)
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
 	char dev_file[PATH_MAX];
 	int fd;
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		snprintf(dev_file, sizeof(dev_file), "/dev/bifur_cdev/" PCI_PRI_FMT,
 			 pci_dev->addr.domain,
 		 	 pci_dev->addr.bus,
@@ -6025,6 +6028,7 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
 	memset(nic_dev, 0, sizeof(*nic_dev));
 	nic_dev->id_table = pci_id_hinic3_map;
+	nic_dev->nic_type = hinic3_get_nic_type(pci_dev);
 
 	(void)snprintf(nic_dev->dev_name, sizeof(nic_dev->dev_name),
 		       "dbdf-%.4x:%.2x:%.2x.%x",
@@ -6114,7 +6118,7 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 		goto get_cap_fail;
 	}
 
-	if (!is_sp620_nic(nic_dev)) {
+	if (!IS_SP620_NIC(nic_dev)) {
 		if (hinic3_read_module_param(nic_dev, "rq_wqe_type", &compact_cqe) != 0)
 			goto get_cap_fail;
 

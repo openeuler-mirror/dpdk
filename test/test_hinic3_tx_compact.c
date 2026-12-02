@@ -252,7 +252,7 @@ txc_test_setup(void)
 	g_nic_dev->txqs[0] = g_txq;
 
 	/* Reset mock state */
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 
 	return TEST_SUCCESS;
 
@@ -1140,7 +1140,7 @@ test_compact_xmit_ipinip_sp620(void)
 	g_txq->prod_idx = 0;
 	g_txq->owner = 1;
 	*g_ci_vaddr = 0;
-	g_mock_is_sp620_nic = true;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_SP620;
 
 	pkt = create_ipinip_mbuf(256, 0);
 	RTE_TEST_ASSERT_NOT_NULL(pkt, "failed to create mbuf");
@@ -1151,7 +1151,7 @@ test_compact_xmit_ipinip_sp620(void)
 	RTE_TEST_ASSERT_EQUAL(nb_tx, 1,
 			      "should transmit 1 IP-in-IP packet");
 
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	return TEST_SUCCESS;
 }
 
@@ -1169,7 +1169,7 @@ test_compact_xmit_ipinip_no_sp620(void)
 	g_txq->prod_idx = 0;
 	g_txq->owner = 1;
 	*g_ci_vaddr = 0;
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 
 	pkt = create_ipinip_mbuf(256, 0);
 	RTE_TEST_ASSERT_NOT_NULL(pkt, "failed to create mbuf");
@@ -1676,7 +1676,7 @@ test_compact_xmit_ipinip_tso_error(void)
 	g_txq->prod_idx = 0;
 	g_txq->owner = 1;
 	*g_ci_vaddr = 0;
-	g_mock_is_sp620_nic = true;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_SP620;
 
 	pkt = create_ipinip_mbuf(256, HINIC3_PKT_TX_TCP_SEG);
 	RTE_TEST_ASSERT_NOT_NULL(pkt, "failed to create mbuf");
@@ -1691,7 +1691,7 @@ test_compact_xmit_ipinip_tso_error(void)
 	RTE_TEST_ASSERT(g_txq->txq_stats.off_errs > 0,
 			"off_errs should be incremented");
 
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	rte_pktmbuf_free(pkt);
 	return TEST_SUCCESS;
 }
@@ -1774,7 +1774,7 @@ test_compact_xmit_ipinip_inner_cksum(void)
 	g_txq->prod_idx = 0;
 	g_txq->owner = 1;
 	*g_ci_vaddr = 0;
-	g_mock_is_sp620_nic = true;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_SP620;
 
 	pkt = create_ipinip_mbuf(256, HINIC3_PKT_TX_IP_CKSUM |
 				 HINIC3_PKT_TX_TCP_CKSUM);
@@ -1786,7 +1786,7 @@ test_compact_xmit_ipinip_inner_cksum(void)
 	RTE_TEST_ASSERT_EQUAL(nb_tx, 1,
 			      "should transmit 1 IPinIP with inner cksum");
 
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	return TEST_SUCCESS;
 }
 
@@ -1878,7 +1878,7 @@ test_compact_xmit_ipinip_ipv6_outer(void)
 	g_txq->prod_idx = 0;
 	g_txq->owner = 1;
 	*g_ci_vaddr = 0;
-	g_mock_is_sp620_nic = true;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_SP620;
 
 	mbuf = rte_pktmbuf_alloc(g_mp);
 	RTE_TEST_ASSERT_NOT_NULL(mbuf, "failed to alloc mbuf");
@@ -1925,7 +1925,7 @@ test_compact_xmit_ipinip_ipv6_outer(void)
 	RTE_TEST_ASSERT_EQUAL(nb_tx, 1,
 			      "should transmit 1 IPv6-over-IPv4 IPinIP packet");
 
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	return TEST_SUCCESS;
 }
 
@@ -2244,7 +2244,7 @@ test_compact_xmit_ipinip_fragment(void)
 	g_txq->prod_idx = 0;
 	g_txq->owner = 1;
 	*g_ci_vaddr = 0;
-	g_mock_is_sp620_nic = true;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_SP620;
 
 	pkt = create_ipinip_mbuf(256, 0);
 	RTE_TEST_ASSERT_NOT_NULL(pkt, "failed to create mbuf");
@@ -2261,7 +2261,7 @@ test_compact_xmit_ipinip_fragment(void)
 	RTE_TEST_ASSERT_EQUAL(nb_tx, 1,
 			      "should transmit 1 fragmented IPinIP packet");
 
-	g_mock_is_sp620_nic = false;
+	g_nic_dev->nic_type = HINIC3_NIC_TYPE_UNKNOWN;
 	return TEST_SUCCESS;
 }
 

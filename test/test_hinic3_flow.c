@@ -149,8 +149,7 @@ mock_flow_dev_setup(void)
 	g_mock_rss_queue_set_indir_tbl_ret = 0;
 	g_mock_rss_cfg_ret = 0;
 	g_mock_flow_query_fdir_ret = 0;
-	g_mock_is_sp620_nic = true;
-	g_mock_is_sp230_nic = false;
+	g_mock_nic_dev.nic_type = HINIC3_NIC_TYPE_SP620;
 
 	/* Reset global mode */
 	g_qinfo_type = HINIC3_QINFO_TYPE_NORMAL;
@@ -161,8 +160,7 @@ static void
 mock_setup_sp230(void)
 {
 	g_mock_pci_dev.id.device_id = HINIC3_DEV_ID_SP230;
-	g_mock_is_sp620_nic = false;
-	g_mock_is_sp230_nic = true;
+	g_mock_nic_dev.nic_type = HINIC3_NIC_TYPE_SP230;
 }
 
 static void

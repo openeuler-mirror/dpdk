@@ -1164,6 +1164,8 @@ static int
 rx_compact_setup(void)
 {
     int ret = rx_recv_setup();
+    int i;
+
     if (ret != TEST_SUCCESS)
         return ret;
 
@@ -1186,6 +1188,20 @@ rx_compact_setup(void)
     g_rxq->hw_cons_idx = 0;
     g_rxq->prefetch_flag = false;
 
+    /*
+     * The fast path looks the integrated CQE up through cqe_addrs, which
+     * rearm fills in. Mirror it here: the CQE of a slot sits at the head of
+     * its buffer, at data_off (= headroom with alignment disabled).
+     */
+    g_rxq->cqe_addrs = rte_zmalloc_socket("test_cqe_addrs",
+                                          TEST_RXQ_DEPTH * sizeof(void *),
+                                          RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
+    if (!g_rxq->cqe_addrs)
+        return TEST_FAILED;
+    for (i = 0; i < TEST_RXQ_DEPTH; i++)
+        g_rxq->cqe_addrs[i] = (char *)g_rx_info[i].mbuf->buf_addr +
+                              RTE_PKTMBUF_HEADROOM;
+
     return TEST_SUCCESS;
 }
 
@@ -1195,6 +1211,10 @@ rx_compact_teardown(void)
     if (g_rq_ci) {
         rte_free(g_rq_ci);
         g_rq_ci = NULL;
+    }
+    if (g_rxq && g_rxq->cqe_addrs) {
+        rte_free(g_rxq->cqe_addrs);
+        g_rxq->cqe_addrs = NULL;
     }
     rx_recv_teardown();
 }

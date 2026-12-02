@@ -1316,7 +1316,7 @@ int hinic3_rss_get_indir_tbl(void *hwdev, u32 *indir_table, u32 indir_table_size
 	cmd_buf->size = sizeof(struct nic_rss_indirect_tbl);
 	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev)) {
-		if (is_sp230_nic(nic_dev)) {
+		if (IS_SP230_NIC(nic_dev)) {
 			err = hinic3_rss_get_indir_tbl_qpool_htn(nic_dev->fd, &cmd_indir_tbl, &indir_table_size);
 			cmd_buf->buf = cmd_indir_tbl.rss_indir.entry;
 			nic_dev->indir_table_size = indir_table_size;
@@ -1335,7 +1335,7 @@ int hinic3_rss_get_indir_tbl(void *hwdev, u32 *indir_table, u32 indir_table_size
 			err = hinic3_rss_get_indir_tbl_qpool_stn(nic_indir_tbl, nic_dev->fd);
 		}
 	} else {
-		if (is_sp230_nic(nic_dev))
+		if (IS_SP230_NIC(nic_dev))
 			cmd = hinic3_prepare_cmd_buf_get_rss_indir_table_htn(nic_dev, cmd_buf);
 		else
 			cmd = hinic3_prepare_cmd_buf_get_rss_indir_table_stn(nic_dev, cmd_buf);
@@ -1347,7 +1347,7 @@ int hinic3_rss_get_indir_tbl(void *hwdev, u32 *indir_table, u32 indir_table_size
 		return err;
 	}
 
-	if (is_sp230_nic(nic_dev)) 
+	if (IS_SP230_NIC(nic_dev)) 
 		hinic3_cmd_buf_to_rss_indir_table_htn((struct hinic3_hwdev *)hwdev, cmd_buf, indir_table, indir_table_size);
 	else
 		hinic3_cmd_buf_to_rss_indir_table_stn((struct hinic3_hwdev *)hwdev, cmd_buf, indir_table, indir_table_size);
@@ -1370,7 +1370,7 @@ int hinic3_rss_set_indir_tbl_qpool(void *hwdev, const u32 *indir_table, u32 indi
 	if (!hwdev || !indir_table)
 		return -EINVAL;
 
-	if (is_sp230_nic(nic_dev)) {
+	if (IS_SP230_NIC(nic_dev)) {
 		cmd_indir_tbl.func_id = hinic3_global_func_id(hwdev);
 		cmd_indir_tbl.pid = nic_dev->global_id;
 		module = SEND_TO_BIFUR_DRIVER;
@@ -1414,7 +1414,7 @@ int hinic3_rss_set_indir_tbl(void *hwdev, const u32 *indir_table, u32 indir_tabl
 	}
 
 	nic_dev = (struct hinic3_nic_dev *)(((struct hinic3_hwdev *)hwdev)->dev_handle);
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		cmd = hinic3_prepare_cmd_buf_set_rss_indir_table_htn(nic_dev, indir_table, cmd_buf, indir_table_size);
 	else
 		cmd = hinic3_prepare_cmd_buf_set_rss_indir_table_stn(nic_dev, indir_table, cmd_buf, indir_table_size);
@@ -1573,7 +1573,7 @@ int hinic3_set_rss_type(void *hwdev, struct hinic3_rss_type rss_type)
 	struct hinic3_nic_dev *nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 	int err;
 
-	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !is_sp230_nic(nic_dev))
+	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !IS_SP230_NIC(nic_dev))
 		return hinic3_cmdq_set_rss_type_ioctl(nic_dev, rss_type);
 
 	err = hinic3_mgmt_set_rss_type(hwdev, rss_type);
@@ -1592,7 +1592,7 @@ int hinic3_get_rss_type(void *hwdev, struct hinic3_rss_type *rss_type)
 		return -EINVAL;
 
 	memset(&ctx_tbl, 0, sizeof(struct hinic3_rss_context_table));
-	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !is_sp230_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !IS_SP230_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
  		ctx_tbl.func_id = ((struct hinic3_hwdev *)hwdev)->qpool_qgrp_id;
  	else
 		ctx_tbl.func_id = hinic3_global_func_id(hwdev);
@@ -1626,7 +1626,7 @@ static int hinic3_rss_cfg_hash_engine(void *hwdev, u8 opcode, u8 *type)
 		return -EINVAL;
 
 	memset(&hash_type, 0, sizeof(struct hinic3_cmd_rss_engine_type));
-	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !is_sp230_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !IS_SP230_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
  		hash_type.func_id = ((struct hinic3_hwdev *)hwdev)->qpool_qgrp_id;
  	else
 		hash_type.func_id = hinic3_global_func_id(hwdev);
@@ -1778,7 +1778,7 @@ int hinic3_del_tcam_rule(void *hwdev, u32 index, u8 tcam_rule_type)
 	}
 
 	memset(&tcam_cmd, 0, sizeof(struct hinic3_fdir_del_rule));
-	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !is_sp230_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !IS_SP230_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
  		tcam_cmd.func_id = ((struct hinic3_hwdev *)hwdev)->qpool_qgrp_id;
  	else
 		tcam_cmd.func_id = hinic3_global_func_id(hwdev);
@@ -1806,7 +1806,7 @@ static int hinic3_cfg_tcam_block(void *hwdev, u8 alloc_en, u16 *index)
 	int err;
 
 	memset(&tcam_block_info, 0, sizeof(struct hinic3_tcam_block));
-	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !is_sp230_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !IS_SP230_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
  		tcam_block_info.func_id = ((struct hinic3_hwdev *)hwdev)->qpool_qgrp_id;
  	else
 		tcam_block_info.func_id = hinic3_global_func_id(hwdev);
@@ -1853,7 +1853,7 @@ int hinic3_flush_tcam_rule(void *hwdev)
 		return -EINVAL;
 
 	memset(&tcam_flush, 0, sizeof(struct hinic3_flush_tcam_rules));
-	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !is_sp230_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev) && !IS_SP230_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
  	 	tcam_flush.func_id = ((struct hinic3_hwdev*)hwdev)->qpool_qgrp_id;
  	else
 		tcam_flush.func_id = hinic3_global_func_id(hwdev);
@@ -2043,7 +2043,7 @@ hinic3_sync_dcb_state(void *hwdev, u8 op_code, u8 state)
 		return -EINVAL;
 
 	if (HINIC3_IS_VF((struct hinic3_hwdev *)hwdev) &&
-	    !is_sp620_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	    !IS_SP620_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
 		return -EPERM;
 
 	memset(&dcb_state, 0, sizeof(dcb_state));
@@ -2077,7 +2077,7 @@ hinic3_sync_qos_map(void *hwdev, struct hinic3_dcb_config *dcb_cfg)
 		return -EINVAL;
 
 	if(HINIC3_IS_VF((struct hinic3_hwdev *)hwdev) &&
-	   !is_sp620_nic(((struct hinic3_hwdev *)hwdev)->dev_handle))
+	   !IS_SP620_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle))
 		return -EPERM;
 
 	memset(&qos_cfg, 0, sizeof(qos_cfg));
@@ -2229,7 +2229,7 @@ hinic3_get_bifur_enable(void *hwdev, u8 *bifur_en, u8 *iso_en, u8 *bifur_type)
 	if (bifur_type != NULL)
 		*bifur_type = 0;
 
-	if (is_sp230_nic(((struct hinic3_hwdev *)hwdev)->dev_handle) ||
+	if (IS_SP230_NIC(((struct hinic3_hwdev *)hwdev)->dev_handle) ||
 	    IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev))
 		return 0;
 
@@ -2687,7 +2687,7 @@ int hinic3_fdir_cfg_sec_tcam(void *hwdev, u8 *en)
 	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 	cmd_buf.op_code = TCAM_EXTEND_OPCODE_GET_FLAG;
 
-	if(!is_sp620_nic(nic_dev))
+	if(!IS_SP620_NIC(nic_dev))
  	 	return 0;
 
 	err = l2nic_msg_to_mgmt_sync(hwdev, HINIC3_NIC_CMD_FDIR_EXT,

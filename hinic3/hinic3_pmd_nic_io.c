@@ -140,7 +140,7 @@ void hinic3_sq_prepare_ctxt(struct hinic3_txq *sq, u16 sq_id, struct hinic3_sq_c
 	u32 wq_block_pfn_hi, wq_block_pfn_lo;
 	u16 pi_start, ci_start;
 
-	if (is_sp230_nic(sq->nic_dev))
+	if (IS_SP230_NIC(sq->nic_dev))
 		hinic3_prepare_sq_ctxt_drop_and_prefetch_htn(sq_ctxt);
 	else
 		hinic3_prepare_sq_ctxt_drop_and_prefetch_stn(sq_ctxt);
@@ -234,7 +234,7 @@ void hinic3_rq_prepare_ctxt(struct hinic3_rxq *rq, struct hinic3_rq_ctxt *rq_ctx
 	rq_ctxt->pi_paddr_lo = lower_32_bits(rq->pi_dma_addr);
 
 	/* RQ doesn't need ceq, msix_entry_idx set 1, but mask not enable */
-	if (is_sp230_nic(rq->nic_dev))
+	if (IS_SP230_NIC(rq->nic_dev))
 		hinic3_prepare_rq_ctxt_ceq_and_prefetch_htn(rq, rq_ctxt);
 	else
 		hinic3_prepare_rq_ctxt_ceq_and_prefetch_stn(rq, rq_ctxt);
@@ -293,7 +293,7 @@ static int init_sq_ctxts(struct hinic3_nic_dev *nic_dev)
 	while (q_id < nic_dev->num_sqs) {
 		max_ctxts = (nic_dev->num_sqs - q_id) > HINIC3_Q_CTXT_MAX ?
 					HINIC3_Q_CTXT_MAX : (nic_dev->num_sqs - q_id);
-		if (is_sp230_nic(nic_dev))
+		if (IS_SP230_NIC(nic_dev))
 			cmd = hinic3_prepare_cmd_buf_qp_context_multi_store_htn(nic_dev, cmd_buf,
 					HINIC3_QP_CTXT_TYPE_SQ, q_id, max_ctxts);
 		else
@@ -303,7 +303,7 @@ static int init_sq_ctxts(struct hinic3_nic_dev *nic_dev)
 		if (!IS_QPOOL_MODE(nic_dev->hwdev))
 			err = hinic3_cmdq_direct_resp(nic_dev->hwdev, HINIC3_MOD_L2NIC, cmd, cmd_buf, &out_param, 0);
 		else
-			if (is_sp230_nic(nic_dev))
+			if (IS_SP230_NIC(nic_dev))
 				err = hinic3_cmd_modify_queue_ctx_htn(nic_dev, cmd_buf->buf, nic_dev->txqs[q_id]->local_qid);
 			else
 				err = hinic3_cmd_modify_queue_ctx_stn(nic_dev, cmd_buf->buf);
@@ -342,7 +342,7 @@ static int init_rq_ctxts(struct hinic3_nic_dev *nic_dev)
 	while (q_id < nic_dev->num_rqs) {
 		max_ctxts = (nic_dev->num_rqs - q_id) > HINIC3_Q_CTXT_MAX ?
 			    HINIC3_Q_CTXT_MAX : (nic_dev->num_rqs - q_id);
-		if (is_sp230_nic(nic_dev))
+		if (IS_SP230_NIC(nic_dev))
 			cmd = hinic3_prepare_cmd_buf_qp_context_multi_store_htn(nic_dev, cmd_buf,
 					HINIC3_QP_CTXT_TYPE_RQ, q_id, max_ctxts);
 		else
@@ -353,7 +353,7 @@ static int init_rq_ctxts(struct hinic3_nic_dev *nic_dev)
 		if (!IS_QPOOL_MODE(nic_dev->hwdev))
 			err = hinic3_cmdq_direct_resp(nic_dev->hwdev, HINIC3_MOD_L2NIC, cmd, cmd_buf, &out_param, 0);
 		else
-			if (is_sp230_nic(nic_dev))
+			if (IS_SP230_NIC(nic_dev))
 				err = hinic3_cmd_modify_queue_ctx_htn(nic_dev, cmd_buf->buf, nic_dev->rxqs[q_id]->local_qid);
 			else
 				err = hinic3_cmd_modify_queue_ctx_stn(nic_dev, cmd_buf->buf);
@@ -384,7 +384,7 @@ static int clean_queue_offload_ctxt(struct hinic3_nic_dev *nic_dev,
 		PMD_DRV_LOG(ERR, "Allocate cmd buf for LRO/TSO space failed");
 		return -ENOMEM;
 	}
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		cmd = hinic3_prepare_cmd_buf_clean_tso_lro_space_htn(nic_dev, cmd_buf, ctxt_type);
 	else
 		cmd = hinic3_prepare_cmd_buf_clean_tso_lro_space_stn(nic_dev, cmd_buf, ctxt_type);

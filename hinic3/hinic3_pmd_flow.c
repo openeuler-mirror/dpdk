@@ -1193,11 +1193,11 @@ static hinic3_parse_filter_t hinic3_find_parse_filter_func(struct rte_eth_dev *d
 		return parse_filter;
 	}
 
-	if (is_sp230_nic(nic_dev))
+	if (IS_SP230_NIC(nic_dev))
 		return hinic3_get_match_filter_func_in_list(hinic3_supported_patterns_sp230,
 							    RTE_DIM(hinic3_supported_patterns_sp230),
 							    pattern);
-	else if (is_sp560_nic(nic_dev))
+	else if (IS_SP560_NIC(nic_dev))
 		return hinic3_get_match_filter_func_in_list(hinic3_supported_patterns_sp560,
 							    RTE_DIM(hinic3_supported_patterns_sp560),
 							    pattern);
@@ -1647,7 +1647,7 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 		act_r = (const struct rte_flow_action_rss *)act->conf;
 		if (IS_BIFUR_MODE(nic_dev->hwdev) ||
 		   (IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) ||
-		   (IS_QPOOL_MODE(nic_dev->hwdev) && is_sp230_nic(nic_dev))) {
+		   (IS_QPOOL_MODE(nic_dev->hwdev) && IS_SP230_NIC(nic_dev))) {
 			for (i = 0; i < HINIC3_QUEUE_MAX; i++) {
 		 		rte_bit_relaxed_clear32(i, &filter->fdir_filter.rq_index);
 		 	}
@@ -1674,7 +1674,7 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 			if (act_r->key)
 				return hinic3_flow_set_rss_action_config(dev, actions, error);
 		} else {
-			if (is_sp230_nic(nic_dev)) {
+			if (IS_SP230_NIC(nic_dev)) {
 				if (act_r->level != 0) {
 					rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 							   "Current rss not support level");
@@ -1702,7 +1702,7 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 					return -rte_errno;
 				}
 			}
-			if (is_sp230_nic(nic_dev)) {
+			if (IS_SP230_NIC(nic_dev)) {
 				err = hinic3_flow_set_group_rss_action_config(dev, act_r, act, error, &filter->template_entry);
 				if (err)
 					return err;
@@ -1719,7 +1719,7 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 		}
 		break;
 	case RTE_FLOW_ACTION_TYPE_DROP:
-		if (is_sp230_nic(nic_dev)) {
+		if (IS_SP230_NIC(nic_dev)) {
 			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 					   "Not support drop acrion.");
 			return -rte_errno;
@@ -2958,7 +2958,7 @@ hinic3_flow_create(struct rte_eth_dev          *dev,
 			break;
 
 		template_entry = filter_rules->template_entry;
-		if (is_sp230_nic(nic_dev)) {
+		if (IS_SP230_NIC(nic_dev)) {
 			ret = hinic3_flow_cfg_rss_indir_group_num(nic_dev,
 					HINIC3_RSS_INDIR_GROUP_NUM);
 			if (ret) {
@@ -3101,7 +3101,7 @@ hinic3_flow_destroy(struct rte_eth_dev *dev, struct rte_flow *flow,
 			TAILQ_REMOVE(&nic_dev->filter_fdir_rule_list, flow, node);
 
 		if (!ret && rules->template_entry != NULL) {
-			if (!is_sp230_nic(nic_dev))
+			if (!IS_SP230_NIC(nic_dev))
  	 			hinic3_flow_release_rss_template(nic_dev, rules->template_entry);
 			else
 				hinic3_flow_release_rss_group(nic_dev, rules->template_entry);
@@ -3151,7 +3151,7 @@ hinic3_flow_flush_fdir_filter(struct rte_eth_dev *dev)
 			return ret;
 
 		if (filter_rules->template_entry != NULL) {
- 	 		if (!is_sp230_nic(nic_dev))
+ 	 		if (!IS_SP230_NIC(nic_dev))
  	 			hinic3_flow_release_rss_template(nic_dev, filter_rules->template_entry);
 			else
 				hinic3_flow_release_rss_group(nic_dev, filter_rules->template_entry);
