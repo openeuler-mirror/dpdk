@@ -1,4 +1,4 @@
-From 0c14de84ef27e0781a0eacfcf43887bfccacd41d Mon Sep 17 00:00:00 2001
+From 0f5607a4f20cf6074f9f6b139e1c54bbf1875f32 Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:37:41 +0800
 Subject: [PATCH 1/7] net/af_xdp: enlarge UMEM rings and refill FILL before
@@ -19,11 +19,11 @@ after a successful peek, degenerating to one-packet-at-a-time wakeups.
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/rte_eth_af_xdp.c | 71 +++++++++++++++++++++++++++--
- 1 file changed, 68 insertions(+), 3 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 67 +++++++++++++++++++++++++++--
+ 1 file changed, 64 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index f2a8fb95d1..d9c506ef78 100644
+index f2a8fb95d1..4b08231ac6 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -69,7 +69,10 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
@@ -97,18 +97,7 @@ index f2a8fb95d1..d9c506ef78 100644
  		.flags = XDP_UMEM_UNALIGNED_CHUNK_FLAG};
  	struct rte_mempool *mb_pool = rxq->mb_pool;
  	void *aligned_addr;
-@@ -1212,6 +1242,10 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
- 					  rte_socket_id());
- 		if (umem == NULL) {
- 			AF_XDP_LOG_LINE(ERR, "Failed to allocate umem info");
-+			if (internals->multi_hw_queue) {
-+				rte_mempool_free(mb_pool);
-+				rxq->mb_pool = NULL;
-+			}
- 			return NULL;
- 		}
- 
-@@ -1225,6 +1259,16 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1225,6 +1255,16 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  			AF_XDP_LOG_LINE(ERR, "Can't mapped to umem as mempool is not contiguous");
  			goto err;
  		}
@@ -125,7 +114,7 @@ index f2a8fb95d1..d9c506ef78 100644
  		/*
  		 * umem requires the memory area be page aligned, safe to map with a large area as
  		 * the memory pointer for each XSK TX/RX descriptor is derived from mbuf data area.
-@@ -1239,6 +1283,18 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1239,6 +1279,18 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  			goto err;
  		}
  		umem->buffer = aligned_addr;
@@ -144,7 +133,7 @@ index f2a8fb95d1..d9c506ef78 100644
  
  		if (internals->shared_umem) {
  			umem->max_xsks = mb_pool->populated_size /
-@@ -1316,6 +1372,15 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1316,6 +1368,15 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  		goto err;
  	}
  
