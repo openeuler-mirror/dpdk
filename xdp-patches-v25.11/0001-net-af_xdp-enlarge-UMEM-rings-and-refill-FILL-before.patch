@@ -1,4 +1,4 @@
-From 7b51cfd8a781988a8826db59f65d1f349794df3f Mon Sep 17 00:00:00 2001
+From 54fb838227d436c46178ce833abec65856d753ab Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:37:41 +0800
 Subject: [PATCH 1/7] net/af_xdp: enlarge UMEM rings and refill FILL before
@@ -11,7 +11,7 @@ grew. Double the pool to 8192 buffers.
 Double the COMP ring to the FILL size (2x descriptors) so it can drain
 fully alongside FILL, avoiding COMP-full stalls on TX. Record the ring
 sizes and UMEM range in the umem info, warn when the pool cannot fill
-the FILL ring, and clamp the initial FILL refill to the ring size.
+the FILL ring.
 
 In the zero-copy RX path, refill FILL to half-ring before peeking so the
 kernel always has a batch of buffers available; upstream only refilled
@@ -19,11 +19,11 @@ after a successful peek, degenerating to one-packet-at-a-time wakeups.
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/rte_eth_af_xdp.c | 68 +++++++++++++++++++++++++++--
- 1 file changed, 65 insertions(+), 3 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 61 +++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index f2a8fb95d1..fa5fe9cf79 100644
+index f2a8fb95d1..c62ab0ce26 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -69,7 +69,10 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
@@ -143,20 +143,6 @@ index f2a8fb95d1..fa5fe9cf79 100644
  	return umem;
  
  err:
-@@ -1690,6 +1745,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
- 	rxq->umem = xdp_umem_configure(internals, rxq);
- 	if (rxq->umem == NULL)
- 		return -ENOMEM;
-+	/* Clamp the initial FILL refill to the FILL ring size (2048 <= 4096 in
-+	 * the default config, so the common path is unchanged).
-+	 */
-+	if (rxq->umem->fill_size != 0 &&
-+	    (uint32_t)reserve_size > rxq->umem->fill_size)
-+		reserve_size = (int)rxq->umem->fill_size;
-+	/* Same-queue TX/RX: TX and RX share the umem. */
- 	txq->umem = rxq->umem;
- 	reserve_before = rte_atomic_load_explicit(&rxq->umem->refcnt,
- 			rte_memory_order_acquire) <= 1;
 
 base-commit: ed957165eadbe60a47d5ec223578cdd1c13d0bd9
 -- 
