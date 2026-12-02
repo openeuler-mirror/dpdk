@@ -1,4 +1,4 @@
-From 7dc30e8ab730643c20faf6fd281283a321beb007 Mon Sep 17 00:00:00 2001
+From ac3ce4b7c81e2a2c65a6f004a951bbc815da75bb Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 17:02:44 +0800
 Subject: [PATCH 7/7] examples/af_xdp: add GRE steering XDP program
@@ -15,15 +15,16 @@ Supported tunnel formats (24 combinations):
   - L2 GRE: outer IPv4/IPv6 + GRE(0x6558) + inner Eth [+ single 802.1Q VLAN]
             + inner IPv4/IPv6 + TCP/UDP
 Outer IPv4 is option-less (ihl==5); IPv6 carries no extension headers;
-packets with options/extension headers pass to the stack. Inner IPv4
-options (ihl 5..15) remain supported.
+IPv4 fragments (outer and inner) and GRE ACK/Recur/source-route packets
+pass to the stack. Inner IPv4 options (ihl 5..15) remain supported.
 
-The inner hash is a compile-time alternative (HASH_METHOD): the default
-XOR fold to 8 bits (256 buckets), or Toeplitz with the standard RSS key.
-The IPv4 L3 XOR fold is byte-for-byte identical to the original
-single-format program, so steering of existing traffic is unchanged; the
-new formats are cold branches that do not penalize the IPv4 L3 fast path.
-IPv6 folds the 128-bit addresses plus ports in the same XOR style.
+The inner hash defaults to Toeplitz with the standard RSS key
+(HASH_METHOD=1): it has avalanche and stays uniform even when inner
+fields are correlated. A compile-time XOR fold (HASH_METHOD=0) is kept
+as an alternative, but XOR cancels equal/synchronized fields (e.g.
+sport==dport) and skews under such traffic. Address byte order is
+normalized (bpf_ntohl) so Toeplitz matches the standard RSS hash on both
+endiannesses.
 
 The program reads the runtime topology from config_map, written by the
 PMD at load time; the {M,S,N} wire order is pinned by _Static_assert on
@@ -41,8 +42,8 @@ BPF program, not a DPDK application, so it is not wired into meson.
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
  examples/af_xdp/Makefile        |  30 +++
- examples/af_xdp/xdp_gre_steer.c | 421 ++++++++++++++++++++++++++++++++
- 2 files changed, 451 insertions(+)
+ examples/af_xdp/xdp_gre_steer.c | 429 ++++++++++++++++++++++++++++++++
+ 2 files changed, 459 insertions(+)
  create mode 100644 examples/af_xdp/Makefile
  create mode 100644 examples/af_xdp/xdp_gre_steer.c
 
@@ -84,10 +85,10 @@ index 0000000000..fbc3bb93b9
 +	rm -f $(TARGET)
 diff --git a/examples/af_xdp/xdp_gre_steer.c b/examples/af_xdp/xdp_gre_steer.c
 new file mode 100644
-index 0000000000..ef119441a9
+index 0000000000..65c7d3322c
 --- /dev/null
 +++ b/examples/af_xdp/xdp_gre_steer.c
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,429 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* xdp_gre_steer.c - XDP GRE inner-quad hash + redirect (IPv4/IPv6, L3/L2 GRE) */
 +#include <linux/bpf.h>
@@ -111,11 +112,13 @@ index 0000000000..ef119441a9
 +	       (XSKMAP_SIZE & (XSKMAP_SIZE - 1)) == 0,
 +	       "XSKMAP_SIZE must be a positive power of two");
 +
-+/* Hash method compile-time switch: 0 = XOR fold (default), 1 = Toeplitz
-+ * with the standard RSS key. Kept as a build-time alternative for
-+ * distribution-quality experiments; switch by editing this value.
++/* Hash method compile-time switch: 1 = Toeplitz with the standard RSS key
++ * (default), 0 = XOR fold. Toeplitz is the default because it has avalanche
++ * and stays uniform even when inner fields are correlated; the XOR fold
++ * cancels equal/synchronized fields (e.g. sport==dport) and skews under such
++ * traffic. Switch by editing this value.
 + */
-+#define HASH_METHOD  0
++#define HASH_METHOD  1
 +
 +/* GRE protocol constants */
 +#define GRE_VERSION_MASK  0x0007
@@ -126,6 +129,12 @@ index 0000000000..ef119441a9
 +#define GRE_SSR           0x0800
 +#define GRE_ACK           0x0080
 +#define GRE_RECUR         0x0700
++
++/* IPv4 "more fragments" (0x2000) + fragment offset (0x1FFF) mask. Defined
++ * locally: <linux/ip.h> does not reliably expose IP_MF/IP_OFFSET to BPF
++ * builds (they live in glibc <netinet/ip.h>).
++ */
++#define IPV4_FRAG_MASK    0x3FFF
 +
 +#if HASH_METHOD == 1
 +/* Precomputed RSS key (big-endian u32 x10) for the Toeplitz hash */
@@ -259,7 +268,7 @@ index 0000000000..ef119441a9
 +	/* Fragments (MF or non-zero offset) carry no L4 header in non-first
 +	 * fragments; hand them to the stack rather than hash payload bytes.
 +	 */
-+	if (inner_ip->frag_off & bpf_htons(IP_MF | IP_OFFSET))
++	if (inner_ip->frag_off & bpf_htons(IPV4_FRAG_MASK))
 +		return -1;
 +	if (inner_ip->protocol != IPPROTO_TCP && inner_ip->protocol != IPPROTO_UDP)
 +		return -1;
@@ -377,7 +386,7 @@ index 0000000000..ef119441a9
 +		/* Outer fragments: non-first fragments carry no GRE header; hand
 +		 * the datagram to the stack for reassembly.
 +		 */
-+		if (outer_ip->frag_off & bpf_htons(IP_MF | IP_OFFSET))
++		if (outer_ip->frag_off & bpf_htons(IPV4_FRAG_MASK))
 +			return XDP_PASS;
 +		gre_ptr = (void *)(outer_ip + 1);
 +	} else if (outer_eth->h_proto == bpf_htons(ETH_P_IPV6)) {
