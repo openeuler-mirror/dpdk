@@ -1031,6 +1031,11 @@ static bool hinic3_is_tso_sge_valid(struct rte_mbuf *mbuf,
 		PMD_DRV_LOG(ERR, "TSO segment size is zero");
 		return false;
 	}
+	if (unlikely(mbuf_head->tso_segsz > SQ_CTRL_QUEUE_INFO_MSS_MASK)) {
+		PMD_DRV_LOG(ERR, "TSO segment size over MSS field limit, tso_segsz: 0x%x",
+			    mbuf_head->tso_segsz);
+		return false;
+	}
 	payload_len = mbuf_head->pkt_len - wqe_info->payload_offset;
 	frag_num = (payload_len + mbuf_head->tso_segsz - 1) / mbuf_head->tso_segsz;
 	if (frag_num > MAX_TSO_NUM_FRAG) {

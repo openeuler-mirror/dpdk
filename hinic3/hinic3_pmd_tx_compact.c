@@ -862,7 +862,7 @@ set_tx_wqe_offload:
 static bool hinic3_is_tso_sge_valid(struct rte_mbuf *mbuf,
 				    struct hinic3_wqe_info *wqe_info)
 {
-	u32 payload_len, frag_num, adjust_mss, limit_len, total_used_len;
+	u32 payload_len, frag_num, adjust_mss, limit_len;
 	u32 i = 0, window_len = 0, no_copy_total_len = 0;
 	u8 copy_mbuf_num;
 	struct rte_mbuf *mbuf_pkt;
@@ -876,6 +876,11 @@ static bool hinic3_is_tso_sge_valid(struct rte_mbuf *mbuf,
 	payload_len = mbuf->pkt_len - wqe_info->payload_offset;
 	if (unlikely(mbuf->tso_segsz == 0)) {
 		PMD_DRV_LOG(ERR, "TSO segment size is zero");
+		return false;
+	}
+	if (unlikely(mbuf->tso_segsz > SQ_CTRL_QUEUE_INFO_MSS_MASK)) {
+		PMD_DRV_LOG(ERR, "TSO segment size over MSS field limit, tso_segsz: 0x%x",
+			    mbuf->tso_segsz);
 		return false;
 	}
 	frag_num = (payload_len + mbuf->tso_segsz - 1) / mbuf->tso_segsz;
@@ -926,13 +931,12 @@ copy:
 	}
 
 	if (unlikely(mbuf->pkt_len - no_copy_total_len > HINIC3_TSO_MBUF_NUM_MAX * HINIC3_COPY_MBUF_SIZE)) {
-		copy_mbuf_num = HINIC3_TSO_MBUF_NUM_MAX;
-		/* The len of the first (HINIC3_TSO_PKT_MAX_SGE-1) mbufs + last one(last_cpy_mbuf_usable) = header + N * MSS */
-		total_used_len = no_copy_total_len - wqe_info->payload_offset + (HINIC3_TSO_MBUF_NUM_MAX - 1) * HINIC3_COPY_MBUF_SIZE;
-		wqe_info->last_cpy_mbuf_usable = adjust_mss - total_used_len % adjust_mss;
-	} else {
-		copy_mbuf_num = (mbuf->pkt_len - no_copy_total_len + HINIC3_COPY_MBUF_SIZE - 1) / HINIC3_COPY_MBUF_SIZE;
+		PMD_DRV_LOG(WARNING, "tso pkt copy len over hw limit, pkt_len: 0x%x",
+			    mbuf->pkt_len);
+		return false;
 	}
+
+	copy_mbuf_num = (mbuf->pkt_len - no_copy_total_len + HINIC3_COPY_MBUF_SIZE - 1) / HINIC3_COPY_MBUF_SIZE;
 
 	/* Total SGE = 28 normal SGEs + copy mbufs */
 	wqe_info->sge_cnt = HINIC3_NON_COPY_SGE_NUM + copy_mbuf_num;
@@ -1029,6 +1033,7 @@ static void *hinic3_copy_tx_mbuf_multi(struct hinic3_nic_dev *nic_dev,
 				  struct rte_mbuf *mbuf, struct hinic3_wqe_info *wqe_info)
 {
 	u8 i;
+	u8 *src;
 	u32 remaining_len, dst_mbuf_space, copy_size, copy_offset = 0;
 	struct rte_mbuf *prev_mbuf = NULL;
 	struct rte_mbuf *head_mbuf = NULL;
@@ -1059,15 +1064,16 @@ static void *hinic3_copy_tx_mbuf_multi(struct hinic3_nic_dev *nic_dev,
 	/* Copy data to mbufs - mbuf already points to first SGE to copy */
 	cur_mbuf = head_mbuf;
 	while (mbuf != NULL) {
+		src = (u8 *)mbuf->buf_addr + mbuf->data_off;
 		remaining_len = mbuf->data_len;
 		while (remaining_len > 0 && cur_mbuf != NULL) {
 			dst_mbuf_space = HINIC3_COPY_MBUF_SIZE - copy_offset;
 			copy_size = RTE_MIN(remaining_len, dst_mbuf_space);
 
 			rte_memcpy((u8 *)cur_mbuf->buf_addr + copy_offset,
-				   (u8 *)mbuf->buf_addr + mbuf->data_off,
-				   copy_size);
+				   src, copy_size);
 
+			src += copy_size;
 			cur_mbuf->data_len += copy_size;
 			copy_offset += copy_size;
 			remaining_len -= copy_size;
@@ -1078,15 +1084,6 @@ static void *hinic3_copy_tx_mbuf_multi(struct hinic3_nic_dev *nic_dev,
 			}
 		}
 		mbuf = mbuf->next;
-	}
-
-	/* all copy_mbuf cann't store packet data, cut off last mbuf, ensure the len of all mbuf = header + N * MSS */
-	if (unlikely(wqe_info->last_cpy_mbuf_usable != 0)) {
-		cur_mbuf = head_mbuf;
-		for (i = 0; i < wqe_info->cpy_mbuf_cnt - 1; i++) {
-			cur_mbuf = cur_mbuf->next;
-		}
-		cur_mbuf->data_len = wqe_info->last_cpy_mbuf_usable;
 	}
 
 	return head_mbuf;
