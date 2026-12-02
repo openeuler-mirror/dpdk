@@ -57,12 +57,15 @@ subdir('htn')
 
 objs = [base_objs] + [mml_objs] + [stn_objs] + [htn_objs]
 
+deps += ['security']
+
 sources = files(
 	'hinic3_pmd_ethdev.c',
 	'hinic3_pmd_rx.c',
 	'hinic3_pmd_tx.c',
 	'hinic3_pmd_tx_compact.c',
  	'hinic3_pmd_flow.c',
+	'hinic3_pmd_ipsec.c',
 	'hinic3_pmd_nic_io.c',
 	'hinic3_pmd_fdir.c',
 	'hinic3_pmd_bifur.c',

@@ -58,6 +58,7 @@
 #include "hinic3_pmd_tm.h"
 #include "hinic3_pmd_hairpin.h"
 #include "hinic3_pmd_bifur.h"
+#include "hinic3_pmd_ipsec.h"
 
 #define HINIC3_MIN_RX_BUF_SIZE		1024
 
@@ -831,6 +832,10 @@ static int hinic3_dev_infos_get(struct rte_eth_dev *dev,
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	hinic3_dev_info_get(info, nic_dev);
+	if (hinic3_pmd_ipsec_get_dev(nic_dev)) {
+		info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_SECURITY;
+		info->tx_offload_capa |= RTE_ETH_TX_OFFLOAD_SECURITY;
+	}
 
 	return 0;
 }
@@ -3560,6 +3565,7 @@ static void hinic3_dev_release(struct rte_eth_dev *eth_dev)
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
 	int qid;
+	hinic3_pmd_ipsec_uninit(eth_dev);
 
 	/* Release io resource */
 	for (qid = 0; qid < nic_dev->num_sqs; qid++)
@@ -5791,6 +5797,7 @@ static int hinic3_func_init(struct rte_eth_dev *eth_dev)
 	}
 
 	hinic3_tm_conf_init(eth_dev);
+	(void)hinic3_pmd_ipsec_init(eth_dev);
 
 	return 0;
 
@@ -6198,6 +6205,7 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 		PMD_DRV_LOG(ERR, "Failed to init dcb: %d", err);
 		goto dcb_init_fail;
 	}
+	(void)hinic3_pmd_ipsec_init(eth_dev);
 
 	return 0;
 

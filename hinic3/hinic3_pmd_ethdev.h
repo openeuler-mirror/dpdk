@@ -187,6 +187,7 @@ struct hinic3_ptype_table {
 	uint32_t ptype[HINIC3_PTYPE_NUM] __rte_cache_aligned;
 #endif
 };
+struct hinic3_pmd_ipsec_dev; /* defined in hinic3_pmd_ipsec.h */
 
 struct hinic3_nic_common_dev_config {
 	unsigned int rx_empty_threshold;
@@ -303,6 +304,7 @@ struct hinic3_nic_dev {
 		/* ===== VXLAN-GPE SW RSS fields ===== */
 	struct rte_ring **sw_rss_rings;        /* array of num_rqs pointers to MP/SC rings */
 	bool sw_rss_enabled;  
+	struct hinic3_pmd_ipsec_dev *ipsec_dev; /* IPsec offload control plane */
 };
 
 enum netdev_event_type {
