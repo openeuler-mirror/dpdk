@@ -927,7 +927,10 @@ static int hinic3_remove_port_qos(uint32_t meter_id, uint16_t vport_id)
         HINIC3_LOG(ERR, QOS, "Multi delete: remove port tx qos failed.");
     }
     meter->type = QOS_TYPE_MAX;
-    hinic3_free(meter->flow);
+    /* 流表句柄归应用所有，这里只解除关联，由应用 destroy 时释放 */
+    if (meter->flow != NULL) {
+        meter->flow->flags.is_qos_detached = 1;
+    }
     meter->flow = NULL;
     hinic3_meter_list_unlock();
     return 0;
@@ -942,8 +945,12 @@ void hinic3_port_meter_clear(struct hinic3_vf_dev *vf_dev, uint16_t vport_id)
                 HINIC3_LOG(ERR, QOS, "Multi qos: remove port qos failed. vport id is %u, index is %d.",
                     vport_id, i);
             }
+            vf_dev->mtr[i].is_used = false;
+            vf_dev->mtr[i].mtr_id = INVALID_MTR_ID;
+            vf_dev->mtr[i].direction = INVALID_MTR_DIR;
         }
     }
+    vf_dev->qos_type = VF_NONE_QOS_FLAG;
 
     ret = hinic3_vf_qos_statistics_clear(&vf_dev->vport_id);
     if (ret != 0) {
@@ -1553,23 +1560,45 @@ static int hinic3_meter_clear_by_flow(struct rte_flow *flow, struct hinic3_vf_de
     return 0;
 }
 
+/* 解除所有 meter 对 'flow' 的引用。调用者持有 meter 列表锁。 */
+static void hinic3_meter_unbind_flow(struct rte_flow *flow)
+{
+    struct hinic3_meter_node *iter = NULL;
+
+    LIST_FOR_EACH(iter, node, &g_hinic3_meter_list.node) {
+        if (iter->flow == flow) {
+            iter->flow = NULL;
+        }
+    }
+}
+
 int hinic3_qos_flow_delete(struct rte_flow *flow)
 {
     int ret;
     struct hinic3_vf_dev *vf_dev = NULL;
-
-    vf_dev = (struct hinic3_vf_dev*)hinic3_get_private_data(flow->port_id);
-    if (vf_dev == NULL) {
-        HINIC3_LOG(ERR, QOS, "The current device private_data is NULL.");
-        return -1;
-    }
+    struct hinic3_meter_node *meter = NULL;
 
     hinic3_meter_list_lock();
-    ret = hinic3_meter_clear_by_flow(flow, vf_dev);
-    hinic3_meter_list_unlock();
-    if (ret != 0) {
-        return -1;
+    if (flow->flags.is_qos_detached == 0) {
+        vf_dev = (struct hinic3_vf_dev *)hinic3_get_private_data(flow->port_id);
+        if (vf_dev != NULL) {
+            meter = hinic3_meter_find(vf_dev->mtr[flow->flags.multi_level_qos_index].mtr_id);
+        }
+        if (meter != NULL && meter->flow == flow) {
+            /* 流表仍绑定在这个 VF 的 meter 上，按原流程清限速 */
+            ret = hinic3_meter_clear_by_flow(flow, vf_dev);
+            if (ret != 0) {
+                hinic3_meter_list_unlock();
+                return -1;
+            }
+        } else {
+            /* VF 已不存在，或端口号已被其他 VF 复用：不能再按 port_id 操作限速 */
+            HINIC3_LOG(WARNING, QOS, "Multi qos: flow is not bound to port %u, only release it.",
+                flow->port_id);
+            hinic3_meter_unbind_flow(flow);
+        }
     }
+    hinic3_meter_list_unlock();
     hinic3_free(flow);
     return 0;
 }

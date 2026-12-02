@@ -119,7 +119,8 @@ struct rte_flow {
         uint32_t has_flow_qos : 1;          // 0：非流量控制的流表；1：流量控制的流表
         uint32_t is_multi_level_qos : 1;    // 0：其他流表；1：多级限速绑定的流表
         uint32_t multi_level_qos_index : 2; // 0：BW_TX；1：PPS_TX；2：BW_RX；3：PPS_RX
-        uint32_t reserved : 6;
+        uint32_t is_qos_detached : 1;       // 1：限速已随端口清理，流表只等应用 destroy 释放
+        uint32_t reserved : 5;
     } flags;
 };
 /*
