@@ -1,4 +1,4 @@
-From 680fb5d0eb4f7340964ce26e691b16b5b256de0f Mon Sep 17 00:00:00 2001
+From f9004722aa381425c8fda12be8c5eec9d82a903d Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:54:50 +0800
 Subject: [PATCH 5/7] net/af_xdp: add multi-hw-queue interleaved steering
@@ -14,16 +14,15 @@ Each hardware-queue group builds a dedicated mempool and UMEM (sharing
 one pool across groups would corrupt it); the group's first socket
 creates the UMEM and the rest reuse it by xsk_queue_idx. Force
 shared_umem, validate queue_count divisibility and the NIC queue range,
-and log the interleaved map. Free the per-group mempool if UMEM info
-allocation fails, so a failed setup does not leak it.
+and log the interleaved map.
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/rte_eth_af_xdp.c | 160 +++++++++++++++++++++++-----
- 1 file changed, 132 insertions(+), 28 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 179 +++++++++++++++++++++++-----
+ 1 file changed, 151 insertions(+), 28 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index 1525382d7e..d40efcd6d9 100644
+index f2c47fc8e7..994d8ae724 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -257,6 +257,7 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
@@ -42,7 +41,7 @@ index 1525382d7e..d40efcd6d9 100644
  	ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
  	NULL
  };
-@@ -1409,6 +1411,35 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1410,6 +1412,35 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  	}
  
  	if (umem == NULL) {
@@ -78,18 +77,7 @@ index 1525382d7e..d40efcd6d9 100644
  		usr_config.frame_size =
  			rte_mempool_calc_obj_size(mb_pool->elt_size,
  						  mb_pool->flags, NULL);
-@@ -1421,6 +1452,10 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
- 					  rte_socket_id());
- 		if (umem == NULL) {
- 			AF_XDP_LOG_LINE(ERR, "Failed to allocate umem info");
-+			if (internals->multi_hw_queue) {
-+				rte_mempool_free(mb_pool);
-+				rxq->mb_pool = NULL;
-+			}
- 			return NULL;
- 		}
- 
-@@ -1473,7 +1508,10 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1479,7 +1510,10 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  				usr_config.fill_size, usr_config.comp_size);
  
  		if (internals->shared_umem) {
@@ -101,7 +89,7 @@ index 1525382d7e..d40efcd6d9 100644
  				/* single-queue multi-socket: queue_cnt sockets share one UMEM. */
  				umem->max_xsks = internals->queue_cnt;
  			} else {
-@@ -2484,7 +2522,7 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+@@ -2495,7 +2529,7 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
  		 int *queue_cnt, int *shared_umem, char *prog_path,
  		 int *busy_budget, int *force_copy, int *use_cni,
  		 int *use_pinned_map, char *dp_path, uint32_t *xdp_mode,
@@ -110,7 +98,21 @@ index 1525382d7e..d40efcd6d9 100644
  {
  	int ret;
  
-@@ -2587,7 +2625,8 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2558,6 +2592,13 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 	if (ret < 0)
+ 		goto free_kvlist;
+ 
++	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_RX_HW_QUEUES_ARG,
++				 &parse_integer_arg, rx_hw_queues);
++	if (ret < 0 || *rx_hw_queues <= 0) {
++		ret = -EINVAL;
++		goto free_kvlist;
++	}
++
+ 	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
+ 				 &parse_integer_arg, socks_per_queue);
+ 	if (ret < 0 || *socks_per_queue < 0) {
+@@ -2605,7 +2646,8 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	       int start_queue_idx, int queue_cnt, int shared_umem,
  	       const char *prog_path, int busy_budget, int force_copy,
  	       int use_cni, int use_pinned_map, const char *dp_path,
@@ -120,7 +122,7 @@ index 1525382d7e..d40efcd6d9 100644
  {
  	const char *name = rte_vdev_device_name(dev);
  	const unsigned int numa_node = dev->device.numa_node;
-@@ -2620,33 +2659,59 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2638,33 +2680,59 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  		goto err_free_internals;
  	}
  #endif
@@ -196,7 +198,30 @@ index 1525382d7e..d40efcd6d9 100644
  
  	/* use_cni/use_pinned_map registers by queue_id, collapsing keys when many
  	 * sockets share one hw queue; reject those topologies.
-@@ -2740,6 +2805,22 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2711,6 +2779,22 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 		goto err_free_internals;
+ 	}
+ 
++	/* Multi-hw-queue interleaving registers xsk_map_key = SW index i, which
++	 * only the custom program's key (hw_queue - start_queue) + sub * N
++	 * matches. The default libbpf program redirects by absolute hw queue
++	 * index, so without a custom program traffic is silently misdirected
++	 * (all sockets when start_queue > 0). Require xdp_prog for multi-hw.
++	 */
++	if (internals->multi_hw_queue &&
++	    strnlen(internals->prog_path, PATH_MAX) == 0) {
++		AF_XDP_LOG_LINE(ERR,
++			"rx_hw_queues=%d (multi-hw-queue interleaving) requires "
++			"xdp_prog=<xdp_gre_steer.o>: the default libbpf program redirects "
++			"by absolute hw queue index and cannot match the interleaved XSK map keys",
++			internals->rx_hw_queues);
++		goto err_free_internals;
++	}
++
+ 	/* Custom XDP hash is 8-bit (256 buckets); warn if M exceeds it. Only
+ 	 * applies when a custom program is loaded.
+ 	 */
+@@ -2758,6 +2842,22 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  		goto err_free_internals;
  	}
  
@@ -219,7 +244,7 @@ index 1525382d7e..d40efcd6d9 100644
  	internals->rx_queues = rte_zmalloc_socket(NULL,
  					sizeof(struct pkt_rx_queue) * queue_cnt,
  					0, numa_node);
-@@ -2766,14 +2847,26 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2784,14 +2884,26 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  			 */
  			internals->rx_queues[i].xsk_queue_idx = start_queue_idx;
  			internals->rx_queues[i].xsk_map_key = i;
@@ -253,7 +278,7 @@ index 1525382d7e..d40efcd6d9 100644
  			 */
  			internals->rx_queues[i].xsk_queue_idx = start_queue_idx + i;
  			if (strnlen(internals->prog_path, PATH_MAX) &&
-@@ -2791,6 +2884,13 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2809,6 +2921,13 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  			"(start_queue, shared UMEM). This queue must match the hw queue where GRE packets actually land; "
  			"otherwise XDP redirect is dropped by the kernel queue_id check, so no packets are received.",
  			queue_cnt, start_queue_idx);
@@ -267,7 +292,7 @@ index 1525382d7e..d40efcd6d9 100644
  	else
  		AF_XDP_LOG_LINE(INFO, "Multi-queue mode: sockets bound to queues %d-%d",
  				start_queue_idx, start_queue_idx + queue_cnt - 1);
-@@ -2951,6 +3051,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2969,6 +3088,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	int use_pinned_map = 0;
  	uint32_t xdp_mode = 0;
  	char dp_path[PATH_MAX] = {'\0'};
@@ -275,7 +300,7 @@ index 1525382d7e..d40efcd6d9 100644
  	int socks_per_queue = 0;
  	struct rte_eth_dev *eth_dev = NULL;
  	const char *name = rte_vdev_device_name(dev);
-@@ -2995,7 +3096,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -3013,7 +3133,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	if (parse_parameters(kvlist, if_name, &xsk_start_queue_idx,
  			     &xsk_queue_cnt, &shared_umem, prog_path,
  			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
@@ -285,7 +310,7 @@ index 1525382d7e..d40efcd6d9 100644
  		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
  		return -EINVAL;
  	}
-@@ -3068,7 +3170,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -3086,7 +3207,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	eth_dev = init_internals(dev, if_name, xsk_start_queue_idx,
  				 xsk_queue_cnt, shared_umem, prog_path,
  				 busy_budget, force_copy, use_cni, use_pinned_map,
@@ -295,7 +320,7 @@ index 1525382d7e..d40efcd6d9 100644
  	if (eth_dev == NULL) {
  		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
  		return -1;
-@@ -3133,4 +3236,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+@@ -3151,4 +3273,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
  			      "use_pinned_map=<int> "
  			      "dp_path=<string> "
  			      "mode=<string> "
