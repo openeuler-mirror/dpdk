@@ -1,4 +1,4 @@
-From 6d64b7d1047995eb4d883df3b290c618605d3917 Mon Sep 17 00:00:00 2001
+From 279ec547795638b5ea870afd2ea5680ede37f618 Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:49:57 +0800
 Subject: [PATCH 4/7] net/af_xdp: add single-queue multi-socket GRE steering
@@ -148,7 +148,7 @@ index b35888b869..0ac490f999 100644
                       dependencies : bpf_dep, args: cflags)
        cflags += ['-DRTE_NET_AF_XDP_LIBBPF_OBJ_OPEN']
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index 990effbcc0..f2c47fc8e7 100644
+index c3f64ff802..1574105aa4 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -89,6 +89,11 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
@@ -345,7 +345,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		}
  	}
  
-@@ -1364,6 +1430,8 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1360,6 +1426,8 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  		}
  
  		umem->mb_pool = mb_pool;
@@ -354,7 +354,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		ret = rte_mempool_get_mem_range(mb_pool, &range);
  		if (ret < 0) {
  			AF_XDP_LOG_LINE(ERR, "Failed(%d) to get range from mempool", ret);
-@@ -1411,8 +1479,14 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1407,8 +1475,14 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  				usr_config.fill_size, usr_config.comp_size);
  
  		if (internals->shared_umem) {
@@ -371,7 +371,7 @@ index 990effbcc0..f2c47fc8e7 100644
  			AF_XDP_LOG_LINE(INFO, "Max xsks for UMEM %s: %u",
  						mb_pool->name, umem->max_xsks);
  		}
-@@ -1519,12 +1593,14 @@ get_pinned_map(const char *dp_path, int *map_fd)
+@@ -1515,12 +1589,14 @@ get_pinned_map(const char *dp_path, int *map_fd)
  }
  
  static int
@@ -388,7 +388,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	if (prog_fd < 0) {
  		AF_XDP_LOG_LINE(ERR, "Failed to load program %s", prog_path);
  		return -1;
-@@ -1551,6 +1627,11 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+@@ -1547,6 +1623,11 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
  		return -1;
  	}
  
@@ -400,7 +400,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	AF_XDP_LOG_LINE(INFO, "Successfully loaded XDP program %s with fd %d",
  				prog_path, prog_fd);
  
-@@ -1875,11 +1956,41 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1871,11 +1952,41 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  	reserve_before = rte_atomic_load_explicit(&rxq->umem->refcnt,
  			rte_memory_order_acquire) <= 1;
  
@@ -446,7 +446,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	}
  #endif
  
-@@ -1912,15 +2023,47 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1908,15 +2019,47 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  
  	if (strnlen(internals->prog_path, PATH_MAX)) {
  		if (!internals->custom_prog_configured) {
@@ -495,7 +495,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		}
  		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
  	}
-@@ -1947,7 +2090,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1943,7 +2086,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		goto out_umem;
  	}
  
@@ -504,7 +504,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		/* reserve fill queue of queues sharing UMEM */
  		ret = reserve_fill_queue(rxq->umem, reserve_size, fq_bufs, &rxq->fq);
  		if (ret) {
-@@ -1962,7 +2105,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1958,7 +2101,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  
  		fd = xsk_socket__fd(rxq->xsk);
  		err = bpf_map_update_elem(bpf_map__fd(internals->map),
@@ -513,7 +513,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
  			ret = -EINVAL;
-@@ -1991,7 +2134,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1987,7 +2130,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  			}
  		}
  
@@ -522,7 +522,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
  			ret = -EINVAL;
-@@ -2351,7 +2494,8 @@ static int
+@@ -2347,7 +2490,8 @@ static int
  parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
  		 int *queue_cnt, int *shared_umem, char *prog_path,
  		 int *busy_budget, int *force_copy, int *use_cni,
@@ -532,7 +532,7 @@ index 990effbcc0..f2c47fc8e7 100644
  {
  	int ret;
  
-@@ -2414,6 +2558,13 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+@@ -2410,6 +2554,13 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
  	if (ret < 0)
  		goto free_kvlist;
  
@@ -546,7 +546,7 @@ index 990effbcc0..f2c47fc8e7 100644
  free_kvlist:
  	rte_kvargs_free(kvlist);
  	return ret;
-@@ -2453,7 +2604,8 @@ static struct rte_eth_dev *
+@@ -2449,7 +2600,8 @@ static struct rte_eth_dev *
  init_internals(struct rte_vdev_device *dev, const char *if_name,
  	       int start_queue_idx, int queue_cnt, int shared_umem,
  	       const char *prog_path, int busy_budget, int force_copy,
@@ -556,7 +556,7 @@ index 990effbcc0..f2c47fc8e7 100644
  {
  	const char *name = rte_vdev_device_name(dev);
  	const unsigned int numa_node = dev->device.numa_node;
-@@ -2469,6 +2621,12 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2465,6 +2617,12 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  
  	internals->start_queue_idx = start_queue_idx;
  	internals->queue_cnt = queue_cnt;
@@ -569,7 +569,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	strlcpy(internals->if_name, if_name, IFNAMSIZ);
  	strlcpy(internals->prog_path, prog_path, PATH_MAX);
  	internals->custom_prog_configured = 0;
-@@ -2480,6 +2638,90 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2476,6 +2634,90 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  		goto err_free_internals;
  	}
  #endif
@@ -660,7 +660,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	internals->shared_umem = shared_umem;
  	internals->force_copy = force_copy;
  	internals->use_cni = use_cni;
-@@ -2487,16 +2729,32 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2483,16 +2725,32 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	internals->mode_flag = XDP_FLAGS_UPDATE_IF_NOEXIST | xdp_mode;
  	strlcpy(internals->dp_path, dp_path, PATH_MAX);
  
@@ -697,7 +697,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		goto err_free_internals;
  	}
  
-@@ -2518,11 +2776,43 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2514,11 +2772,43 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	for (i = 0; i < queue_cnt; i++) {
  		internals->tx_queues[i].pair = &internals->rx_queues[i];
  		internals->rx_queues[i].pair = &internals->tx_queues[i];
@@ -743,7 +743,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	ret = get_iface_info(if_name, &internals->eth_addr,
  			     &internals->if_index);
  	if (ret)
-@@ -2679,6 +2969,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2675,6 +2965,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	int use_pinned_map = 0;
  	uint32_t xdp_mode = 0;
  	char dp_path[PATH_MAX] = {'\0'};
@@ -751,7 +751,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	struct rte_eth_dev *eth_dev = NULL;
  	const char *name = rte_vdev_device_name(dev);
  
-@@ -2722,7 +3013,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2718,7 +3009,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	if (parse_parameters(kvlist, if_name, &xsk_start_queue_idx,
  			     &xsk_queue_cnt, &shared_umem, prog_path,
  			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
@@ -760,7 +760,7 @@ index 990effbcc0..f2c47fc8e7 100644
  		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
  		return -EINVAL;
  	}
-@@ -2795,7 +3086,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2791,7 +3082,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	eth_dev = init_internals(dev, if_name, xsk_start_queue_idx,
  				 xsk_queue_cnt, shared_umem, prog_path,
  				 busy_budget, force_copy, use_cni, use_pinned_map,
@@ -769,7 +769,7 @@ index 990effbcc0..f2c47fc8e7 100644
  	if (eth_dev == NULL) {
  		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
  		return -1;
-@@ -2859,4 +3150,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+@@ -2855,4 +3146,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
  			      "use_cni=<int> "
  			      "use_pinned_map=<int> "
  			      "dp_path=<string> "
