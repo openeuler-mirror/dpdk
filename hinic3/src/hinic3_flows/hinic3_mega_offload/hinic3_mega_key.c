@@ -45,7 +45,8 @@ hinic3_mega_input_port_key(const struct rte_flow_item *pattern, struct hinic3_me
 static int
 hinic3_mega_vxlan_key(const struct rte_flow_item *pattern, struct hinic3_mega_flow_full_key *mega_full_key)
 {
-    if ((pattern->spec == NULL) || (pattern->mask == NULL))
+    if ((pattern->spec == NULL) || (pattern->mask == NULL) ||
+        (mega_full_key->item_num >= HINIC3_MEGA_ITEM_TYPE_MAX))
         return -EINVAL;
 
     mega_full_key->mega_key.vxlan.hdr.vx_vni =

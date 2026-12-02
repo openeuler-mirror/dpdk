@@ -62,7 +62,7 @@ static int hinic3_flow_destroy_check(struct rte_flow *flow, struct rte_flow_erro
     return 0;
 }
 
-static void hinic3_remove_aged_flow_ele(struct rte_eth_dev *dev, struct rte_flow *flow)
+void hinic3_remove_aged_flow_ele(struct rte_eth_dev *dev, struct rte_flow *flow)
 {
     if (hinic3_is_ethdev_valid(dev) == false)
         return;

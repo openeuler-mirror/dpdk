@@ -1443,6 +1443,11 @@ pcap_file_rotate(struct pcap_task_t *task)
     if (task->filenum <= 1)
         return 0;
 
+    if (task->save_file == NULL) {
+        HINIC3_LOG(ERR, CAPTURE, "pcap_file_rotate save file is NULL!");
+        return -1;
+    }
+
     ret = fflush(task->save_file);
     if (ret != 0) {
         HINIC3_LOG(ERR, CAPTURE, "fflush fail before rotate, err is %d!", ret);

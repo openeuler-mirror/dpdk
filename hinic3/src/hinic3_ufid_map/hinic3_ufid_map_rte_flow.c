@@ -647,6 +647,12 @@ static int hinic3_release_hmap_node_by_port(struct rte_flow *flow, struct hinic3
         HINIC3_LOG(ERR, FLOW, "Flow del failed in hmap!");
         return -1;
     }
+    if (flow->flags.is_aged != 0 && hinic3_support_hardware_flow_age_set()) {
+        struct rte_eth_dev *dev = (struct rte_eth_dev *)hinic3_get_rte_eth_dev(flow->port_id);
+
+        if (dev != NULL)
+            (void)hinic3_remove_aged_flow_ele(dev, flow);
+    }
     hinic3_del_hw_flows_batch_rte_flow(batch, flow->hw_ufid);
     hinic3_rte_or_fuzzy_flow_dealloc(flow);
 
@@ -657,6 +663,7 @@ int hinic3_del_flow_in_hmap_by_port(uint16_t port_id)
 {
     int ret;
     struct hinic3_ufid_hmap_node *ufid_hmap_node = NULL;
+    struct hinic3_ufid_hmap_node *next_ufid_hmap_node = NULL;
     struct hinic3_flow_del_rte_flow_context *batch = hinic3_del_rte_flow_batch_context_alloc(port_id);
     if (batch == NULL)
     {
@@ -668,7 +675,7 @@ int hinic3_del_flow_in_hmap_by_port(uint16_t port_id)
     {
         struct hash_table_node *bucket = &hinic3_mpool_mgmt.hash_table_array[idx];
         hinic3_spinlock_lock(&bucket->spinlock);
-        HINIC3_HMAP_FOR_EACH(ufid_hmap_node, node, &bucket->key_hmap)
+        HINIC3_HMAP_FOR_EACH_SAFE(ufid_hmap_node, next_ufid_hmap_node, node, &bucket->key_hmap)
         {
             ret = hinic3_release_hmap_node_by_port(ufid_hmap_node->key, batch, bucket);
             if (ret != 0)

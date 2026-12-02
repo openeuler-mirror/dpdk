@@ -90,7 +90,8 @@ static void
 hinic3_speed_task_wait(struct hinic3_speed_measure_task_t *task)
 {
     hinic3_pthread_mutex_lock(&task->mutex);
-    hinic3_mutex_cond_wait(&task->cond, &task->mutex);
+    while (task->command == 0)
+        hinic3_mutex_cond_wait(&task->cond, &task->mutex);
     hinic3_pthread_mutex_unlock(&task->mutex);
 }
 
@@ -187,11 +188,7 @@ hinic3_speed_measure_thread(void *args)
 
         while (true) {
             hinic3_speed_task_wait(task);
-            if (task->command == 0) {
-                continue;
-            } else {
-                break;
-            }
+            break;
         }
 
         if (task->command == HINIC3_SPEED_TASK_CMD_STOP) {
