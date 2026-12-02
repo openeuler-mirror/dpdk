@@ -1,4 +1,4 @@
-From 67d8db8efcbcf71bcf395c03e7e0a9bde7ce7131 Mon Sep 17 00:00:00 2001
+From ae485f4393e08c695c7633bec7a109d537e19ffb Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:49:57 +0800
 Subject: [PATCH 4/7] net/af_xdp: add single-queue multi-socket GRE steering
@@ -21,8 +21,12 @@ and verify xsks_map capacity matches queue_count.
 Mount the shared FILL/COMP rings prepared earlier: the creating socket
 is the fill_owner; later members reuse its rings and skip individual
 FILL reservation. Match shared UMEM by mempool within a device, allow
-same-device sharing, and guard NULL umem. Register sockets by
-xsk_map_key (software index) so the XDP key is isomorphic.
+same-device sharing, and guard NULL umem, and reject sharing beyond
+max_xsks instead of reusing without a reference (which underflows
+refcnt). On an xsks_map capacity mismatch, detach the already-linked
+program before reload so a retry does not fail on
+XDP_FLAGS_UPDATE_IF_NOEXIST. Register sockets by xsk_map_key (software
+index) so the XDP key is isomorphic.
 
 Force shared_umem for multi-socket single-queue mode; reject
 use_cni/use_pinned_map with multiple sockets per queue (they register
@@ -31,13 +35,13 @@ space (256 buckets).
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/compat.h         |  54 ++++-
+ drivers/net/af_xdp/compat.h         |  58 ++++-
  drivers/net/af_xdp/meson.build      |   3 +
- drivers/net/af_xdp/rte_eth_af_xdp.c | 339 +++++++++++++++++++++++++---
- 3 files changed, 358 insertions(+), 38 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 367 ++++++++++++++++++++++++----
+ 3 files changed, 385 insertions(+), 43 deletions(-)
 
 diff --git a/drivers/net/af_xdp/compat.h b/drivers/net/af_xdp/compat.h
-index 3b5a5c1ed5..48de7b976d 100644
+index 3b5a5c1ed5..331a3f17cd 100644
 --- a/drivers/net/af_xdp/compat.h
 +++ b/drivers/net/af_xdp/compat.h
 @@ -10,6 +10,7 @@
@@ -48,7 +52,7 @@ index 3b5a5c1ed5..48de7b976d 100644
  
  #if KERNEL_VERSION(5, 10, 0) <= LINUX_VERSION_CODE && \
  	defined(RTE_NET_AF_XDP_SHARED_UMEM)
-@@ -75,10 +76,41 @@ tx_syscall_needed(struct xsk_ring_prod *q __rte_unused)
+@@ -75,10 +76,42 @@ tx_syscall_needed(struct xsk_ring_prod *q __rte_unused)
  }
  #endif
  
@@ -64,9 +68,8 @@ index 3b5a5c1ed5..48de7b976d 100644
 +};
 +
 +/* Pin the {socks-per-queue, start-queue, hw-queue-count} wire order written
-+ * by load_program (cfg_val[3]) to match struct bpf_config in
-+ * xdp_gre_steer.c. max_entries is NOT part of the wire value (it sizes
-+ * xsks_map separately).
++ * by load_program to match struct bpf_config in xdp_gre_steer.c.
++ * max_entries is NOT part of the wire value (it sizes xsks_map separately).
 + */
 +_Static_assert(offsetof(struct af_xdp_prog_config, per_queue_socks) == 4,
 +	       "wire order: socks-per-queue follows max_entries");
@@ -74,6 +77,13 @@ index 3b5a5c1ed5..48de7b976d 100644
 +	       "wire order: start-queue after socks-per-queue");
 +_Static_assert(offsetof(struct af_xdp_prog_config, rx_hw_queues) == 12,
 +	       "wire order: hw-queue-count after start-queue");
++/* load_program passes &cfg->per_queue_socks as the wire value; ensure the
++ * struct ends right after rx_hw_queues so that span is exactly the three
++ * u32 fields (no trailing field/padding).
++ */
++_Static_assert(sizeof(struct af_xdp_prog_config) ==
++	       offsetof(struct af_xdp_prog_config, rx_hw_queues) + sizeof(__u32),
++	       "wire value ends at rx_hw_queues (no trailing field/padding)");
 +
  #ifdef RTE_NET_AF_XDP_LIBBPF_OBJ_OPEN
 -static int load_program(const char *prog_path, struct bpf_object **obj)
@@ -82,16 +92,11 @@ index 3b5a5c1ed5..48de7b976d 100644
  {
  	struct bpf_program *prog;
 +	struct bpf_map *xsks_map, *config_map;
-+	/* config_map value = {socks-per-queue, start-queue, hw-queue-count},
-+	 * order must match struct bpf_config.
-+	 */
-+	__u32 cfg_val[3] = { cfg->per_queue_socks, cfg->start_queue,
-+			     cfg->rx_hw_queues };
 +	__u32 ck = 0;
  	int err;
  
  	*obj = bpf_object__open_file(prog_path, NULL);
-@@ -86,10 +118,27 @@ static int load_program(const char *prog_path, struct bpf_object **obj)
+@@ -86,10 +119,30 @@ static int load_program(const char *prog_path, struct bpf_object **obj)
  	if (err)
  		return -1;
  
@@ -107,11 +112,14 @@ index 3b5a5c1ed5..48de7b976d 100644
  		goto out;
  
 +	/* config_map is an explicit ARRAY map; write key=0 after load (skip if the
-+	 * program predates config_map).
++	 * program predates config_map). The value is the three contiguous u32
++	 * fields after max_entries ({socks-per-queue, start-queue, hw-queue-count}),
++	 * whose layout is pinned by the _Static_asserts above; pass them directly.
 +	 */
 +	config_map = bpf_object__find_map_by_name(*obj, "config_map");
 +	if (config_map) {
-+		err = bpf_map_update_elem(bpf_map__fd(config_map), &ck, cfg_val, 0);
++		err = bpf_map_update_elem(bpf_map__fd(config_map), &ck,
++					  &cfg->per_queue_socks, 0);
 +		if (err)
 +			goto out;
 +	}
@@ -119,7 +127,7 @@ index 3b5a5c1ed5..48de7b976d 100644
  	prog = bpf_object__next_program(*obj, NULL);
  	if (!prog)
  		goto out;
-@@ -101,7 +150,8 @@ static int load_program(const char *prog_path, struct bpf_object **obj)
+@@ -101,7 +154,8 @@ static int load_program(const char *prog_path, struct bpf_object **obj)
  	return -1;
  }
  #else
@@ -144,7 +152,7 @@ index b35888b869..0ac490f999 100644
                       dependencies : bpf_dep, args: cflags)
        cflags += ['-DRTE_NET_AF_XDP_LIBBPF_OBJ_OPEN']
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index cc1145a121..6550e5989d 100644
+index e89147fa8e..1525382d7e 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -89,6 +89,11 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
@@ -226,7 +234,7 @@ index cc1145a121..6550e5989d 100644
  	NULL
  };
  
-@@ -1216,6 +1241,16 @@ eth_dev_close(struct rte_eth_dev *dev)
+@@ -1212,6 +1237,16 @@ eth_dev_close(struct rte_eth_dev *dev)
  			xdp_umem_destroy(rxq->umem);
  	}
  
@@ -243,7 +251,7 @@ index cc1145a121..6550e5989d 100644
  	/* rx_queues/tx_queues are one rte_zmalloc'd array; free them as a whole
  	 * outside the loop (freeing one element would be use-after-free).
  	 */
-@@ -1274,11 +1309,11 @@ ctx_exists(struct pkt_rx_queue *rxq, const char *ifname,
+@@ -1273,11 +1308,11 @@ ctx_exists(struct pkt_rx_queue *rxq, const char *ifname,
  
  /* Get a pointer to an existing UMEM which overlays the rxq's mb_pool */
  static inline int
@@ -258,7 +266,7 @@ index cc1145a121..6550e5989d 100644
  	int i = 0, ret = 0;
  	struct rte_mempool *mb_pool = rxq->mb_pool;
  
-@@ -1288,21 +1323,35 @@ get_shared_umem(struct pkt_rx_queue *rxq, const char *ifname,
+@@ -1287,21 +1322,41 @@ get_shared_umem(struct pkt_rx_queue *rxq, const char *ifname,
  	pthread_mutex_lock(&internal_list_lock);
  
  	TAILQ_FOREACH(list, &internal_list, next) {
@@ -275,34 +283,40 @@ index cc1145a121..6550e5989d 100644
  			struct pkt_rx_queue *list_rxq =
 -						&internals->rx_queues[i];
 +						&list_int->rx_queues[i];
++			bool match;
++
  			if (rxq == list_rxq)
  				continue;
 -			if (mb_pool == internals->rx_queues[i].mb_pool) {
 -				if (ctx_exists(rxq, ifname, list_rxq,
 -						internals->if_name)) {
-+			/* multi-hw matches by xsk_queue_idx (per-group UMEM); other modes
-+			 * match by mb_pool (upstream behavior). Shared UMEM implies shared
-+			 * FILL/COMP under one owner, with per-socket RX/TX rings.
++			/* multi-hw: one UMEM per hw-queue group, match by queue index
++			 * within the same device. Other modes: match by mempool
++			 * (upstream behavior). Shared UMEM implies shared FILL/COMP
++			 * under one owner, with per-socket RX/TX rings.
 +			 */
-+			if ((internals->multi_hw_queue && same_dev &&
-+			     rxq->xsk_queue_idx == list_rxq->xsk_queue_idx) ||
-+			    (!internals->multi_hw_queue &&
-+			     mb_pool == list_int->rx_queues[i].mb_pool)) {
++			if (internals->multi_hw_queue)
++				match = same_dev &&
++					rxq->xsk_queue_idx == list_rxq->xsk_queue_idx;
++			else
++				match = mb_pool == list_rxq->mb_pool;
++
++			if (match) {
 +				if (!same_dev && ctx_exists(rxq, ifname, list_rxq,
 +						list_int->if_name)) {
  					ret = -1;
  					goto out;
  				}
 -				if (rte_atomic_load_explicit(&internals->rx_queues[i].umem->refcnt,
-+				if (list_int->rx_queues[i].umem != NULL &&
-+				    rte_atomic_load_explicit(&list_int->rx_queues[i].umem->refcnt,
++				if (list_rxq->umem != NULL &&
++				    rte_atomic_load_explicit(&list_rxq->umem->refcnt,
  						    rte_memory_order_acquire)) {
 -					*umem = internals->rx_queues[i].umem;
-+					*umem = list_int->rx_queues[i].umem;
++					*umem = list_rxq->umem;
  					goto out;
  				}
  			}
-@@ -1331,7 +1380,8 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1330,15 +1385,26 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  	struct rte_mempool_mem_range_info range;
  
  	if (internals->shared_umem) {
@@ -311,8 +325,31 @@ index cc1145a121..6550e5989d 100644
 +				    &umem) < 0)
  			return NULL;
  
- 		if (umem != NULL &&
-@@ -1360,6 +1410,8 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+-		if (umem != NULL &&
+-			rte_atomic_load_explicit(&umem->refcnt, rte_memory_order_acquire) <
++		if (umem != NULL) {
++			if (rte_atomic_load_explicit(&umem->refcnt, rte_memory_order_acquire) <
+ 					umem->max_xsks) {
+-			AF_XDP_LOG_LINE(INFO, "%s,qid%i sharing UMEM",
+-					internals->if_name, rxq->xsk_queue_idx);
+-			rte_atomic_fetch_add_explicit(&umem->refcnt, 1, rte_memory_order_acquire);
++				AF_XDP_LOG_LINE(INFO, "%s,qid%i sharing UMEM",
++						internals->if_name, rxq->xsk_queue_idx);
++				rte_atomic_fetch_add_explicit(&umem->refcnt, 1, rte_memory_order_acquire);
++			} else {
++				/* Sharing limit reached: do NOT reuse the UMEM without
++				 * taking a reference (would underflow refcnt and destroy
++				 * it while still in use). Fail this queue's setup.
++				 */
++				AF_XDP_LOG_LINE(ERR,
++					"shared UMEM max_xsks(%u) reached, cannot share",
++					umem->max_xsks);
++				return NULL;
++			}
+ 		}
+ 	}
+ 
+@@ -1359,6 +1425,8 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  		}
  
  		umem->mb_pool = mb_pool;
@@ -321,7 +358,7 @@ index cc1145a121..6550e5989d 100644
  		ret = rte_mempool_get_mem_range(mb_pool, &range);
  		if (ret < 0) {
  			AF_XDP_LOG_LINE(ERR, "Failed(%d) to get range from mempool", ret);
-@@ -1406,8 +1458,14 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+@@ -1405,8 +1473,14 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
  				usr_config.fill_size, usr_config.comp_size);
  
  		if (internals->shared_umem) {
@@ -338,7 +375,7 @@ index cc1145a121..6550e5989d 100644
  			AF_XDP_LOG_LINE(INFO, "Max xsks for UMEM %s: %u",
  						mb_pool->name, umem->max_xsks);
  		}
-@@ -1509,12 +1567,14 @@ get_pinned_map(const char *dp_path, int *map_fd)
+@@ -1508,12 +1582,14 @@ get_pinned_map(const char *dp_path, int *map_fd)
  }
  
  static int
@@ -355,7 +392,7 @@ index cc1145a121..6550e5989d 100644
  	if (prog_fd < 0) {
  		AF_XDP_LOG_LINE(ERR, "Failed to load program %s", prog_path);
  		return -1;
-@@ -1541,6 +1601,11 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+@@ -1540,6 +1616,11 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
  		return -1;
  	}
  
@@ -367,7 +404,7 @@ index cc1145a121..6550e5989d 100644
  	AF_XDP_LOG_LINE(INFO, "Successfully loaded XDP program %s with fd %d",
  				prog_path, prog_fd);
  
-@@ -1872,11 +1937,41 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1864,11 +1945,41 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  	reserve_before = rte_atomic_load_explicit(&rxq->umem->refcnt,
  			rte_memory_order_acquire) <= 1;
  
@@ -413,7 +450,7 @@ index cc1145a121..6550e5989d 100644
  	}
  #endif
  
-@@ -1909,15 +2004,45 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1901,15 +2012,47 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  
  	if (strnlen(internals->prog_path, PATH_MAX)) {
  		if (!internals->custom_prog_configured) {
@@ -449,9 +486,11 @@ index cc1145a121..6550e5989d 100644
 +					internals->queue_cnt);
 +				ret = -EINVAL;
 +				internals->custom_prog_configured = 0;
-+				/* Reset for retry: release the obj just loaded so the
-+				 * next setup's reload does not leak it.
++				/* Detach the program already linked to the NIC, else a
++				 * retry fails on XDP_FLAGS_UPDATE_IF_NOEXIST. Then release
++				 * the obj so the next setup's reload does not leak it.
 +				 */
++				remove_xdp_program(internals);
 +				bpf_object__close(internals->bpf_obj);
 +				internals->bpf_obj = NULL;
 +				internals->map = NULL;
@@ -460,7 +499,7 @@ index cc1145a121..6550e5989d 100644
  		}
  		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
  	}
-@@ -1944,7 +2069,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1936,7 +2079,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		goto out_umem;
  	}
  
@@ -469,7 +508,7 @@ index cc1145a121..6550e5989d 100644
  		/* reserve fill queue of queues sharing UMEM */
  		ret = reserve_fill_queue(rxq->umem, reserve_size, fq_bufs, &rxq->fq);
  		if (ret) {
-@@ -1959,7 +2084,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1951,7 +2094,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  
  		fd = xsk_socket__fd(rxq->xsk);
  		err = bpf_map_update_elem(bpf_map__fd(internals->map),
@@ -478,7 +517,7 @@ index cc1145a121..6550e5989d 100644
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
  			ret = -EINVAL;
-@@ -1988,7 +2113,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1980,7 +2123,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  			}
  		}
  
@@ -487,7 +526,7 @@ index cc1145a121..6550e5989d 100644
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
  			ret = -EINVAL;
-@@ -2348,7 +2473,8 @@ static int
+@@ -2340,7 +2483,8 @@ static int
  parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
  		 int *queue_cnt, int *shared_umem, char *prog_path,
  		 int *busy_budget, int *force_copy, int *use_cni,
@@ -497,7 +536,7 @@ index cc1145a121..6550e5989d 100644
  {
  	int ret;
  
-@@ -2450,7 +2576,8 @@ static struct rte_eth_dev *
+@@ -2442,7 +2586,8 @@ static struct rte_eth_dev *
  init_internals(struct rte_vdev_device *dev, const char *if_name,
  	       int start_queue_idx, int queue_cnt, int shared_umem,
  	       const char *prog_path, int busy_budget, int force_copy,
@@ -507,7 +546,7 @@ index cc1145a121..6550e5989d 100644
  {
  	const char *name = rte_vdev_device_name(dev);
  	const unsigned int numa_node = dev->device.numa_node;
-@@ -2466,6 +2593,12 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2458,6 +2603,12 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  
  	internals->start_queue_idx = start_queue_idx;
  	internals->queue_cnt = queue_cnt;
@@ -520,7 +559,7 @@ index cc1145a121..6550e5989d 100644
  	strlcpy(internals->if_name, if_name, IFNAMSIZ);
  	strlcpy(internals->prog_path, prog_path, PATH_MAX);
  	internals->custom_prog_configured = 0;
-@@ -2477,6 +2610,90 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2469,6 +2620,90 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  		goto err_free_internals;
  	}
  #endif
@@ -611,7 +650,7 @@ index cc1145a121..6550e5989d 100644
  	internals->shared_umem = shared_umem;
  	internals->force_copy = force_copy;
  	internals->use_cni = use_cni;
-@@ -2484,16 +2701,32 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2476,16 +2711,32 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	internals->mode_flag = XDP_FLAGS_UPDATE_IF_NOEXIST | xdp_mode;
  	strlcpy(internals->dp_path, dp_path, PATH_MAX);
  
@@ -648,7 +687,7 @@ index cc1145a121..6550e5989d 100644
  		goto err_free_internals;
  	}
  
-@@ -2515,11 +2748,43 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+@@ -2507,11 +2758,43 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
  	for (i = 0; i < queue_cnt; i++) {
  		internals->tx_queues[i].pair = &internals->rx_queues[i];
  		internals->rx_queues[i].pair = &internals->tx_queues[i];
@@ -694,7 +733,7 @@ index cc1145a121..6550e5989d 100644
  	ret = get_iface_info(if_name, &internals->eth_addr,
  			     &internals->if_index);
  	if (ret)
-@@ -2676,6 +2941,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2668,6 +2951,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	int use_pinned_map = 0;
  	uint32_t xdp_mode = 0;
  	char dp_path[PATH_MAX] = {'\0'};
@@ -702,7 +741,7 @@ index cc1145a121..6550e5989d 100644
  	struct rte_eth_dev *eth_dev = NULL;
  	const char *name = rte_vdev_device_name(dev);
  
-@@ -2719,7 +2985,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2711,7 +2995,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	if (parse_parameters(kvlist, if_name, &xsk_start_queue_idx,
  			     &xsk_queue_cnt, &shared_umem, prog_path,
  			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
@@ -711,7 +750,7 @@ index cc1145a121..6550e5989d 100644
  		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
  		return -EINVAL;
  	}
-@@ -2792,7 +3058,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2784,7 +3068,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  	eth_dev = init_internals(dev, if_name, xsk_start_queue_idx,
  				 xsk_queue_cnt, shared_umem, prog_path,
  				 busy_budget, force_copy, use_cni, use_pinned_map,
@@ -720,7 +759,7 @@ index cc1145a121..6550e5989d 100644
  	if (eth_dev == NULL) {
  		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
  		return -1;
-@@ -2856,4 +3122,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+@@ -2848,4 +3132,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
  			      "use_cni=<int> "
  			      "use_pinned_map=<int> "
  			      "dp_path=<string> "
