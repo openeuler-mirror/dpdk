@@ -1,4 +1,4 @@
-From 63f2381829572cb53d3cd6da795f79e56a7c6a6b Mon Sep 17 00:00:00 2001
+From 9160842ffe3cb430fedfbd9935b5b619d292f131 Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:40:35 +0800
 Subject: [PATCH 2/7] net/af_xdp: fix error-path and device-close lifecycle
@@ -18,9 +18,10 @@ Several error paths left dangling state or returned success:
   as a whole outside the loop (they are one rte_zmalloc'd block, so
   freeing individual elements was invalid); detach the XDP program
   before deleting sockets/umem so a leftover program cannot redirect
-  into freed objects.
-- af_xdp_tx_zc: drop mbufs with a NULL/stale pool, reject packets
-  larger than UINT16_MAX or the local buffer tailroom, and always use
+  into freed objects; reset the freed array pointers and queue_cnt so a
+  repeated close is safe.
+- af_xdp_tx_zc: drop mbufs with a NULL/stale pool or multiple segments,
+  reject packets larger than the local buffer tailroom, and always use
   goto out (tx_burst prefix semantics: a continue would double-free or
   misalign the caller-owned tail).
 - probe: force busy_budget=0 for use_cni/use_pinned_map, where busy
@@ -31,14 +32,14 @@ Also enrich the socket-creation failure log with errno and config.
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/rte_eth_af_xdp.c | 77 ++++++++++++++++++++++++-----
- 1 file changed, 65 insertions(+), 12 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 76 ++++++++++++++++++++++++-----
+ 1 file changed, 64 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index fa5fe9cf79..793baf2296 100644
+index c62ab0ce26..76f97b900e 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
-@@ -638,22 +638,43 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -638,6 +638,19 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  	for (i = 0; i < nb_pkts; i++) {
  		mbuf = bufs[i];
  
@@ -48,14 +49,17 @@ index fa5fe9cf79..793baf2296 100644
 +		 */
 +		if (unlikely(mbuf == NULL || mbuf->pool == NULL))
 +			goto out;
++		/* Single-segment only: zero-copy uses the first segment's address
++		 * and the copy path memcpy's pkt_len bytes from it. A multi-segment
++		 * mbuf would read past the first segment (out-of-bounds / bad packet).
++		 */
++		if (unlikely(mbuf->nb_segs != 1 || mbuf->pkt_len > mbuf->data_len))
++			goto out;
 +
  		if (mbuf->pool == umem->mb_pool) {
-+			/* Same UMEM: zero-copy direct send. */
  			desc = reserve_and_fill(txq, mbuf, umem, NULL);
  			if (!desc) {
- 				kick_tx(txq, cq);
- 				desc = reserve_and_fill(txq, mbuf, umem, NULL);
-+				/* Unsent mbuf stays owned by the caller; never free it here. */
+@@ -646,7 +659,6 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  				if (!desc)
  					goto out;
  			}
@@ -63,19 +67,11 @@ index fa5fe9cf79..793baf2296 100644
  			tx_bytes += desc->len;
  			count++;
  		} else {
-+			/* Foreign mbuf: copy into a local umem buffer before sending. */
-+			if (unlikely(mbuf->pkt_len > UINT16_MAX))
-+				goto out;
-+
- 			local_mbuf = rte_pktmbuf_alloc(umem->mb_pool);
+@@ -654,6 +666,11 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  			if (!local_mbuf)
-+				/* Pool exhausted: must goto out, not free(mbuf)+continue
-+				 * (prefix contract; a skip would double-free the tail).
-+				 */
  				goto out;
  
 +			if (unlikely(mbuf->pkt_len > rte_pktmbuf_tailroom(local_mbuf))) {
-+				/* Same as above: continue would misalign the tail. */
 +				rte_pktmbuf_free(local_mbuf);
 +				goto out;
 +			}
@@ -83,7 +79,7 @@ index fa5fe9cf79..793baf2296 100644
  			desc = reserve_and_fill(txq, local_mbuf, umem, &pkt);
  			if (!desc) {
  				rte_pktmbuf_free(local_mbuf);
-@@ -1090,30 +1111,36 @@ eth_dev_close(struct rte_eth_dev *dev)
+@@ -1090,30 +1107,39 @@ eth_dev_close(struct rte_eth_dev *dev)
  	AF_XDP_LOG_LINE(INFO, "Closing AF_XDP ethdev on numa socket %u",
  		rte_socket_id());
  
@@ -115,6 +111,9 @@ index fa5fe9cf79..793baf2296 100644
 +	 */
 +	rte_free(internals->tx_queues);
 +	rte_free(internals->rx_queues);
++	internals->tx_queues = NULL;
++	internals->rx_queues = NULL;
++	internals->queue_cnt = 0;
 +
  	/*
  	 * MAC is not allocated dynamically, setting it to NULL would prevent
@@ -128,7 +127,7 @@ index fa5fe9cf79..793baf2296 100644
  	if (internals->shared_umem) {
  		struct internal_list *list;
  
-@@ -1413,6 +1440,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+@@ -1413,6 +1439,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
  	*map = bpf_object__find_map_by_name(obj, "xsks_map");
  	if (!*map) {
  		AF_XDP_LOG_LINE(ERR, "Failed to find xsks_map in %s", prog_path);
@@ -136,7 +135,7 @@ index fa5fe9cf79..793baf2296 100644
  		return -1;
  	}
  
-@@ -1422,6 +1450,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+@@ -1422,6 +1449,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
  	if (ret) {
  		AF_XDP_LOG_LINE(ERR, "Failed to set prog fd %d on interface",
  				prog_fd);
@@ -144,7 +143,7 @@ index fa5fe9cf79..793baf2296 100644
  		return -1;
  	}
  
-@@ -1806,17 +1835,25 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1799,17 +1827,25 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
  	}
  
@@ -173,7 +172,7 @@ index fa5fe9cf79..793baf2296 100644
  		goto out_umem;
  	}
  
-@@ -1838,6 +1875,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1831,6 +1867,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  					  &rxq->xsk_queue_idx, &fd, 0);
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
@@ -181,7 +180,7 @@ index fa5fe9cf79..793baf2296 100644
  			goto out_xsk;
  		}
  	}
-@@ -1850,6 +1888,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1843,6 +1880,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  			map_fd = uds_get_xskmap_fd(internals->if_name, internals->dp_path);
  			if (map_fd < 0) {
  				AF_XDP_LOG_LINE(ERR, "Failed to receive xskmap fd from AF_XDP Device Plugin");
@@ -189,7 +188,7 @@ index fa5fe9cf79..793baf2296 100644
  				goto out_xsk;
  			}
  		} else {
-@@ -1857,6 +1896,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1850,6 +1888,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  			err = get_pinned_map(internals->dp_path, &map_fd);
  			if (err < 0 || map_fd < 0) {
  				AF_XDP_LOG_LINE(ERR, "Failed to retrieve pinned map fd");
@@ -197,7 +196,7 @@ index fa5fe9cf79..793baf2296 100644
  				goto out_xsk;
  			}
  		}
-@@ -1864,6 +1904,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1857,6 +1896,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		err = update_xskmap(rxq->xsk, map_fd, rxq->xsk_queue_idx);
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
@@ -205,7 +204,7 @@ index fa5fe9cf79..793baf2296 100644
  			goto out_xsk;
  		}
  
-@@ -1882,6 +1923,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1875,6 +1915,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  out_umem:
  	if (rte_atomic_fetch_sub_explicit(&rxq->umem->refcnt, 1, rte_memory_order_acquire) - 1 == 0)
  		xdp_umem_destroy(rxq->umem);
@@ -219,7 +218,7 @@ index fa5fe9cf79..793baf2296 100644
  
  	return ret;
  }
-@@ -2645,6 +2693,11 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2638,6 +2685,11 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  
  	busy_budget = busy_budget == -1 ? ETH_AF_XDP_DFLT_BUSY_BUDGET :
  					busy_budget;
