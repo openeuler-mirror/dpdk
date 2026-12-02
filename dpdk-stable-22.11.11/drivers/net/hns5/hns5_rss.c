@@ -49,19 +49,19 @@ void hns5_rss_unlock(void)
  */
 static uint16_t hns5_rss_real_qid_collect(struct rte_eth_dev *dev, uint16_t *qid)
 {
-	struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-	uint16_t real_num = 0;
-	uint16_t i;
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    uint16_t real_num = 0;
+    uint16_t i;
 
-	for (i = 0; i < dev->data->nb_rx_queues; i++) {
-		if (priv->rxq[i].is_hairpin == false) {
-			if (qid != NULL)
-				qid[real_num] = i;
-			real_num++;
-		}
-	}
+    for (i = 0; i < dev->data->nb_rx_queues; i++) {
+        if (priv->rxq[i].is_hairpin == false) {
+            if (qid != NULL)
+                qid[real_num] = i;
+            real_num++;
+        }
+    }
 
-	return real_num;
+    return real_num;
 }
 
 /**
@@ -72,7 +72,7 @@ static uint16_t hns5_rss_real_qid_collect(struct rte_eth_dev *dev, uint16_t *qid
  */
 uint16_t hns5_rss_real_rxq_num(struct rte_eth_dev *dev)
 {
-	return hns5_rss_real_qid_collect(dev, NULL);
+    return hns5_rss_real_qid_collect(dev, NULL);
 }
 
 /**

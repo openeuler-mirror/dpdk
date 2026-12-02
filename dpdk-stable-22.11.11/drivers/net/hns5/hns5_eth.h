@@ -91,7 +91,7 @@ struct hns5_eth_port_param
     uint32_t max_frame_len;
     uint32_t min_frame_len;
     uint8_t fw_tnl_enable;                  // fw_tnl enable: default 1 (devargs optional), set fw_tnl=0 to disable
-    uint32_t share_group;                   // RX shared group, devargs required (share_group=0~50), assigned externally to avoid conflicts
+    uint32_t share_group;                   // RX shared group, devargs required (0..23 except 1/12), assigned externally to avoid conflicts
     uint32_t rxq_mode;                      // RX queue mode: HNS5_ETH_RXQ_MODE_QUEUE (default) or _GROUP
     uint32_t base_tnl;                      // fw_tnl base, default=cport_id*8 (step HNS5_POE_CPU_GRP_QUE_NUM, 8 per cport), devargs override
 };

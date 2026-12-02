@@ -13,7 +13,6 @@
 #include <rte_eal.h>
 #include <rte_malloc.h>
 #include <rte_memcpy.h>
-#include <rte_memzone.h>
 #include <rte_string_fns.h>
 #include <rte_bus_vdev.h>
 #include <rte_bus_pci.h>
@@ -73,7 +72,6 @@
 #include "hns5_mp.h"
 #include "hns5_hairpin.h"
 
-#define HNS5_ETH_DEV_INFO_NAME_LEN     64
 #define HNS5_ETH_DEFAULT_HW_TXQ_NUM    8
 #define HNS5_ETH_POOL_MAX              64      // global max pool count
 #define HNS5_ETH_MAX_RX_MEMPOOLS       8       // max mempools per rxq
@@ -260,11 +258,11 @@ static void hns5_stop_rx_queues(struct rte_eth_dev *dev, uint32_t vcpu)
 
     for (uint32_t i = 0; i < dev->data->nb_rx_queues; i++) {
         struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[i];
-		if (rxq != NULL && rxq->is_hairpin) {
-			/* hairpin queue owns no POE group and must keep HAIRPIN state */
-			continue;
-		}
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+        if (rxq != NULL && rxq->is_hairpin) {
+            /* hairpin queue owns no POE group and must keep HAIRPIN state */
+            continue;
+        }
+        dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
         if (rxq != NULL)
             rxq->poe_enabled = 0; /* group cleared below disables the input */
         if (rxq != NULL && (cleared_grp_mask & (1U << rxq->group)) == 0) {
@@ -1600,9 +1598,6 @@ static int hns5_eth_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_con
 }
 
 
-static const char *MZ_RTE_ETH_DEV_RX_QUEUE = "rte_eth_dev_rx_queue";
-static const char *MZ_RTE_ETH_DEV_TX_QUEUE = "rte_eth_dev_tx_queue";
-
 /**
  * @brief Release RX queue
  * @param dev  ethdev instance
@@ -1695,26 +1690,26 @@ static const struct eth_dev_ops hns5_eth_dev_ops = {
     .allmulticast_enable = hns5_allmulticast_enable,
     .allmulticast_disable = hns5_allmulticast_disable,
     .mac_addr_set = hns5_mac_addr_set,
-	.hairpin_cap_get = hns5_eth_hairpin_cap_get,
-	.rx_hairpin_queue_setup = hns5_eth_rx_hairpin_queue_setup,
-	.tx_hairpin_queue_setup = hns5_eth_tx_hairpin_queue_setup,
-	.hairpin_get_peer_ports = hns5_eth_hairpin_get_peer_ports,
-	.hairpin_bind = hns5_eth_hairpin_bind,
-	.hairpin_unbind = hns5_eth_hairpin_unbind,
+    .hairpin_cap_get = hns5_eth_hairpin_cap_get,
+    .rx_hairpin_queue_setup = hns5_eth_rx_hairpin_queue_setup,
+    .tx_hairpin_queue_setup = hns5_eth_tx_hairpin_queue_setup,
+    .hairpin_get_peer_ports = hns5_eth_hairpin_get_peer_ports,
+    .hairpin_bind = hns5_eth_hairpin_bind,
+    .hairpin_unbind = hns5_eth_hairpin_unbind,
 };
 
 bool hns5_eth_dev_is_hns5(uint16_t port_id)
 {
-	struct rte_eth_dev *dev;
+    struct rte_eth_dev *dev;
 
-	if (!rte_eth_dev_is_valid_port(port_id))
-		return false;
+    if (!rte_eth_dev_is_valid_port(port_id))
+        return false;
 
-	dev = &rte_eth_devices[port_id];
-	if (dev->data == NULL || dev->data->dev_private == NULL)
-		return false;
+    dev = &rte_eth_devices[port_id];
+    if (dev->data == NULL || dev->data->dev_private == NULL)
+        return false;
 
-	return dev->dev_ops == &hns5_eth_dev_ops;
+    return dev->dev_ops == &hns5_eth_dev_ops;
 }
 
 bool hns5_eth_has_ppe_peer(struct rte_eth_dev *dev)
@@ -1742,10 +1737,6 @@ static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
     struct rte_eth_dev_data *data = NULL;
     struct rte_eth_dev *dev = NULL;
     struct hns5_eth_priv *priv = NULL;
-    const unsigned flags = 0;
-    const struct rte_memzone *mz_rx = NULL;
-    const struct rte_memzone *mz_tx = NULL;
-    char dev_name[HNS5_ETH_DEV_INFO_NAME_LEN] = {0};
     const char *name = NULL;
 
     name = rte_vdev_device_name(vdev);
@@ -1757,31 +1748,20 @@ static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
         return NULL;
     data = dev->data;
     priv = data->dev_private;
+
     priv->intr_fd = -1; /* lsc irq not requested yet */
     priv->intr_handle = NULL;
 
+    /*
+     * mac_addrs aliases priv->address inside dev_private;
+     * net_hns5_vdev_remove() clears it before rte_eth_dev_release_port() so
+     * ethdev does not free it separately from dev_private.
+     */
     data->mac_addrs = &priv->address;
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);
-    mz_rx = rte_memzone_reserve(dev_name, sizeof(void *) * HNS5_ETH_MAX_RXQ_NUM, rte_socket_id(), flags);
-    if (mz_rx == NULL) {
-        rte_errno = ENOMEM;
-        return NULL;
-    }
-    memset(mz_rx->addr, 0, sizeof(void *) * HNS5_ETH_MAX_RXQ_NUM);
-    data->rx_queues = mz_rx->addr;
 
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, dev->data->port_id);
-    mz_tx = rte_memzone_reserve(dev_name, sizeof(void *) * HNS5_ETH_MAX_TXQ_NUM, rte_socket_id(), flags);
-    if (mz_tx == NULL) {
-        rte_errno = ENOMEM;
-        (void)rte_memzone_free(mz_rx);
-        return NULL;
-    }
-    memset(mz_tx->addr, 0, sizeof(void *) * HNS5_ETH_MAX_TXQ_NUM);
-    data->tx_queues = mz_tx->addr;
+    data->nb_rx_queues = 0;
+    data->nb_tx_queues = 0;
 
-    data->nb_rx_queues = (uint16_t)HNS5_ETH_MAX_RXQ_NUM;
-    data->nb_tx_queues = (uint16_t)HNS5_ETH_MAX_TXQ_NUM;
     data->numa_node = rte_socket_id();
 
     priv->bp_grp = (uint8_t)HNS5_POE_BP_SLOT_INVALID;
@@ -1827,16 +1807,16 @@ static int hns5_kvargs_read_u32(const struct rte_kvargs *kvlist, const char *key
 static const char *
 hns5_kvargs_get(const struct rte_kvargs *kvlist, const char *key)
 {
-	unsigned int i;
+    unsigned int i;
 
-	if (kvlist == NULL)
-		return NULL;
-	for (i = 0; i < kvlist->count; ++i) {
-		if (key != NULL && strcmp(kvlist->pairs[i].key, key) != 0)
-			continue;
-		return kvlist->pairs[i].value;
-	}
-	return NULL;
+    if (kvlist == NULL)
+        return NULL;
+    for (i = 0; i < kvlist->count; ++i) {
+        if (key != NULL && strcmp(kvlist->pairs[i].key, key) != 0)
+            continue;
+        return kvlist->pairs[i].value;
+    }
+    return NULL;
 }
 
 /**
@@ -1903,6 +1883,8 @@ static int hns5_eth_params_parse(struct rte_vdev_device *vdev, struct rte_eth_de
         hns5_err(dev, "invalid share_group:%u, max:%u\n", priv->param.share_group, HNS5_ETH_GROUP_MAX);
         goto free_kvargs;
     }
+    if (hns5_poe_check_cpu_group(dev, priv->param.share_group) != 0)
+        goto free_kvargs;
 
     /* rxq_mode optional, default queue mode (supports per-queue start/stop) */
     priv->param.rxq_mode = HNS5_ETH_RXQ_MODE_QUEUE;
@@ -2094,9 +2076,6 @@ static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
 {
     const char *name = rte_vdev_device_name(vdev);
     struct rte_eth_dev *dev = (struct rte_eth_dev *)rte_eth_dev_allocated(name);
-    char dev_name[HNS5_ETH_DEV_INFO_NAME_LEN] = {0};
-    const struct rte_memzone *mz_rx = NULL;
-    const struct rte_memzone *mz_tx = NULL;
     int ret;
 
     if (name == NULL)
@@ -2123,15 +2102,13 @@ static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
     /* remove may happen without a prior close; return the bp_ppe slot here too */
     (void)hns5_poe_bp_grp_release(dev);
 
+    /*
+     * mac_addrs aliases priv->address inside dev_private; clear it so
+     * rte_eth_dev_release_port() does not free it separately from dev_private.
+     * rx_queues/tx_queues are ethdev-owned and freed by release_port().
+     */
+    dev->data->mac_addrs = NULL;
     rte_eth_dev_release_port(dev);
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);
-    mz_rx = rte_memzone_lookup(dev_name);
-    if (mz_rx != NULL)
-        rte_memzone_free(mz_rx);
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, dev->data->port_id);
-    mz_tx = rte_memzone_lookup(dev_name);
-    if (mz_tx != NULL)
-        rte_memzone_free(mz_tx);
     return 0;
 }
 

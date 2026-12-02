@@ -593,6 +593,11 @@ construct_mbuf_with_poe_msg(const union ndrv_poe_msg *get_msg, ppe_rx_desc_t *rx
     rte_pktmbuf_reset(mbuf);
     mbuf->data_off = rte_pktmbuf_ppe2m_data_offset(mbuf, data_offset);
     mbuf->port = get_msg->packet_msg.sourceport;
+    /* HW may leave the whole-packet length (BD word3) unwritten for a
+     * single-buffer packet while data_len is already valid; in that case the
+     * packet length equals the buffer data length. */
+    if (unlikely(pkt_len == 0 && data_len != 0))
+        pkt_len = data_len;
     mbuf->data_len = data_len;
     mbuf->pkt_len = pkt_len;
     mbuf->hash.rss = get_msg->packet_msg.vqi;

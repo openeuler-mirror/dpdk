@@ -64,6 +64,66 @@ static int hns5_poe_module_init(struct rte_eth_dev *dev)
     return 0;
 }
 
+/*
+ * Platform policy: which POE groups the packet path may not bind. On top of
+ * it the BSP reports which groups are reachable from the CPU (cpu_grp_*) and
+ * which belong to the accelerator/SEC (acc_grp_*), cross-checked below.
+ */
+int hns5_poe_check_cpu_group(struct rte_eth_dev *dev, uint32_t group)
+{
+    const char *reason;
+
+    if (group == HNS5_POE_GRP_KERNEL_SSH) {
+        reason = "group 1 is used by the kernel SSH path";
+    } else if (group >= HNS5_POE_CPU_GROUP_MAX_NUM) {
+        reason = "CPU groups 24..31 must not be used and 32..63 belong to the ACC side";
+    } else if (group == HNS5_POE_SEC_RESERVED_GRP) {
+        reason = "group 12 is the SEC completion group reserved by crypto/hns5";
+    } else {
+        return 0;
+    }
+    hns5_err(dev, "share_group:%u is forbidden: %s\n", group, reason);
+    return -EINVAL;
+}
+
+static int hns5_poe_validate_cpu_group(struct rte_eth_dev *dev, uint32_t group)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    struct ndrv_poe_pf_grp_range range = { 0 };
+    int ret;
+
+    ret = hns5_poe_check_cpu_group(dev, group);
+    if (ret != 0) {
+        return ret;
+    }
+
+    if (priv->poe_pfhandle == NULL) {
+        return 0;   /* nothing to cross-check yet */
+    }
+    if (ndrv_poe_pf_get_grp_range(priv->poe_pfhandle, &range) != 0 || range.cpu_grp_num == 0) {
+        hns5_warn(dev, "poe group range unavailable, keeping share_group:%u as is\n", group);
+        return 0;
+    }
+
+    if (group < range.cpu_grp_start || group >= range.cpu_grp_start + range.cpu_grp_num) {
+        hns5_err(dev, "share_group:%u out of the CPU-accessible range [%u, %u)\n",
+            group, range.cpu_grp_start, range.cpu_grp_start + range.cpu_grp_num);
+        return -EINVAL;
+    }
+    if (range.acc_grp_num != 0 && group >= range.acc_grp_start &&
+        group < range.acc_grp_start + range.acc_grp_num) {
+        hns5_err(dev, "share_group:%u falls into the accelerator(SEC) group range "
+            "[%u, %u); it cannot be used for the packet path\n", group,
+            range.acc_grp_start, range.acc_grp_start + range.acc_grp_num);
+        return -EINVAL;
+    }
+
+    hns5_info(dev, "share_group:%u accepted (cpu range [%u, %u), acc range [%u, %u))\n",
+        group, range.cpu_grp_start, range.cpu_grp_start + range.cpu_grp_num,
+        range.acc_grp_start, range.acc_grp_start + range.acc_grp_num);
+    return 0;
+}
+
 static int hns5_poe_port_init(struct rte_eth_dev *dev)
 {
     int ret = 0;
@@ -109,6 +169,12 @@ int hns5_eth_poe_init(struct rte_eth_dev *dev)
         return ret;
     }
     ret = hns5_poe_module_init(dev); // only order timeout is set
+    if (ret != 0) {
+        (void)hns5_poe_bp_grp_release(dev);
+        return ret;
+    }
+    ret = hns5_poe_validate_cpu_group(dev,
+        hns5_eth_priv_get(dev)->param.share_group);
     if (ret != 0) {
         (void)hns5_poe_bp_grp_release(dev);
         return ret;

@@ -244,6 +244,26 @@ static int hns5_ppe_port_init(struct rte_eth_dev *dev)
     return hns5_ppe_endian_mode_init(dev);
 }
 
+/*
+ * Drop the all-multicast ingress flow left by a process that exited uncleanly,
+ * so the PPE does not keep sending frames into pools this process does not own.
+ * Pools themselves are reopened at rx_queue_setup.
+ */
+static void hns5_ppe_cleanup_stale_state(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    static bool cleaned;
+
+    if (cleaned || priv == NULL || priv->ppe_pfhandle == NULL)
+        return;
+    cleaned = true;
+
+    /* Do not close pools or disable VLP here: that would return the previous
+     * process's buffers into the already reset BMU free list. */
+    (void)hns5_ppe_lsw_mcast_mode_config(dev, 0);
+    hns5_info(dev, "cleared residual PPE ingress flow\n");
+}
+
 int hns5_eth_ppe_init(struct rte_eth_dev *dev)
 {
     int ret = 0;
@@ -253,6 +273,7 @@ int hns5_eth_ppe_init(struct rte_eth_dev *dev)
     ret = hns5_ppe_port_init(dev);
     if (ret != 0)
         return ret;
+    hns5_ppe_cleanup_stale_state(dev);
     ret = hns5_ppe_cport_init(dev);
     if (ret != 0)
         return ret;
@@ -353,6 +374,7 @@ int hns5_eth_ppe_init_lsw(struct rte_eth_dev *dev)
     ret = hns5_ppe_port_init(dev);
     if (ret != 0)
         return ret;
+    hns5_ppe_cleanup_stale_state(dev);
     ret = hns5_ppe_cport_init_lsw(dev);
     if (ret != 0)
         return ret;
