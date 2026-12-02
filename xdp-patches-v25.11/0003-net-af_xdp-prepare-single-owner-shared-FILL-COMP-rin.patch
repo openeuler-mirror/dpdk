@@ -1,4 +1,4 @@
-From 84c2dbd2a08b93573cd669344870afe8956578c5 Mon Sep 17 00:00:00 2001
+From db923e54deeccfef2dc285dfee0a6fb78348646b Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:43:41 +0800
 Subject: [PATCH 3/7] net/af_xdp: prepare single-owner shared FILL/COMP rings
@@ -33,7 +33,7 @@ Signed-off-by: sxdtsj <liding37@huawei.com>
  1 file changed, 140 insertions(+), 50 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index b66be4c734..990effbcc0 100644
+index dac75373c2..c3f64ff802 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -129,8 +129,18 @@ struct xsk_umem_info {
@@ -384,7 +384,7 @@ index b66be4c734..990effbcc0 100644
  	umem->mb_pool = NULL;
  #else
  	rte_memzone_free(umem->mz);
-@@ -2008,6 +2095,9 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
+@@ -2004,6 +2091,9 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
  
  	txq = &internals->tx_queues[tx_queue_id];
  
