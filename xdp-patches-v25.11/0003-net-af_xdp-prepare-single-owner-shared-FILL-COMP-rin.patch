@@ -1,4 +1,4 @@
-From 1bad67447c99c6ba887a4e8592a231d34e65face Mon Sep 17 00:00:00 2001
+From 84c2dbd2a08b93573cd669344870afe8956578c5 Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:43:41 +0800
 Subject: [PATCH 3/7] net/af_xdp: prepare single-owner shared FILL/COMP rings
@@ -29,15 +29,15 @@ keep their own rings and the upstream behavior is preserved.
 
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
- drivers/net/af_xdp/rte_eth_af_xdp.c | 174 +++++++++++++++++++++-------
- 1 file changed, 132 insertions(+), 42 deletions(-)
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 190 ++++++++++++++++++++--------
+ 1 file changed, 140 insertions(+), 50 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index 76f97b900e..e89147fa8e 100644
+index b66be4c734..990effbcc0 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -129,8 +129,18 @@ struct xsk_umem_info {
- 	uint64_t buf_size; /* UMEM buffer size (TX copy bounds check) */
+ 	uint64_t buf_size; /* UMEM buffer size in bytes (range logging) */
  	uint32_t fill_size; /* FILL ring capacity (slots) */
  	uint32_t comp_size; /* COMP ring capacity (slots) */
 -	RTE_ATOMIC(uint8_t) refcnt;
@@ -238,16 +238,17 @@ index 76f97b900e..e89147fa8e 100644
  
  	/* statistics */
  	rxq->stats.rx_pkts += nb_pkts;
-@@ -447,7 +523,7 @@ af_xdp_rx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -447,6 +523,9 @@ af_xdp_rx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  	struct pkt_rx_queue *rxq = queue;
  	struct xsk_ring_cons *rx = &rxq->rx;
  	struct xsk_umem_info *umem = rxq->umem;
--	struct xsk_ring_prod *fq = &rxq->fq;
-+	struct xsk_ring_prod *fq = umem_fill_ring(umem, &rxq->fq);
++	/* Legacy copy path: shared rings are never enabled here, use the local
++	 * FILL ring directly (no fill_owner sharing contract applies).
++	 */
+ 	struct xsk_ring_prod *fq = &rxq->fq;
  	uint32_t idx_rx = 0;
  	unsigned long rx_bytes = 0;
- 	int i;
-@@ -567,13 +643,24 @@ pull_umem_cq(struct xsk_umem_info *umem, int size, struct xsk_ring_cons *cq)
+@@ -567,13 +646,23 @@ pull_umem_cq(struct xsk_umem_info *umem, int size, struct xsk_ring_cons *cq)
  }
  
  static void
@@ -255,7 +256,8 @@ index 76f97b900e..e89147fa8e 100644
 +kick_tx(struct pkt_tx_queue *txq)
  {
  	struct xsk_umem_info *umem = txq->umem;
- 
++	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
++
 +	/* Shared: single kick, no COMP recycle, no retry (COMP is owned by the
 +	 * RX fill_owner). Non-shared: recycle COMP here (upstream behavior).
 +	 */
@@ -264,9 +266,7 @@ index 76f97b900e..e89147fa8e 100644
 +			(void)send(xsk_socket__fd(txq->pair->xsk), NULL, 0, MSG_DONTWAIT);
 +		return;
 +	}
-+
-+	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
-+
+ 
  	pull_umem_cq(umem, XSK_RING_CONS__DEFAULT_NUM_DESCS, cq);
  
 -	if (tx_syscall_needed(&txq->tx))
@@ -274,7 +274,7 @@ index 76f97b900e..e89147fa8e 100644
  		while (send(xsk_socket__fd(txq->pair->xsk), NULL,
  			    0, MSG_DONTWAIT) < 0) {
  			/* some thing unexpected */
-@@ -586,6 +673,7 @@ kick_tx(struct pkt_tx_queue *txq, struct xsk_ring_cons *cq)
+@@ -586,6 +675,7 @@ kick_tx(struct pkt_tx_queue *txq, struct xsk_ring_cons *cq)
  					     XSK_RING_CONS__DEFAULT_NUM_DESCS,
  					     cq);
  		}
@@ -282,14 +282,13 @@ index 76f97b900e..e89147fa8e 100644
  }
  
  static inline struct xdp_desc *
-@@ -628,13 +716,10 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -628,13 +718,9 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  	int i;
  	uint16_t count = 0;
  	struct xdp_desc *desc;
 -	struct xsk_ring_cons *cq = &txq->pair->cq;
 -	uint32_t free_thresh = cq->size >> 1;
 +	/* COMP: recycled by kick_tx (non-shared) or fill_owner in RX (shared). */
-+	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
  	void *pkt;
  
 -	if (xsk_cons_nb_avail(cq, free_thresh) >= free_thresh)
@@ -298,16 +297,48 @@ index 76f97b900e..e89147fa8e 100644
  	for (i = 0; i < nb_pkts; i++) {
  		mbuf = bufs[i];
  
-@@ -654,7 +739,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -644,33 +730,29 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 		 */
+ 		if (unlikely(mbuf == NULL || mbuf->pool == NULL))
+ 			goto out;
++		/* Single-segment only: zero-copy uses the first segment's address
++		 * and the copy path memcpy's pkt_len bytes from it. A multi-segment
++		 * mbuf would read past the first segment (out-of-bounds / bad packet).
++		 */
++		if (unlikely(mbuf->nb_segs != 1 || mbuf->pkt_len > mbuf->data_len))
++			goto out;
+ 
  		if (mbuf->pool == umem->mb_pool) {
+-			/* Same UMEM: zero-copy direct send. */
  			desc = reserve_and_fill(txq, mbuf, umem, NULL);
  			if (!desc) {
 -				kick_tx(txq, cq);
 +				kick_tx(txq);
  				desc = reserve_and_fill(txq, mbuf, umem, NULL);
+-				/* Unsent mbuf stays owned by the caller; never free it here. */
  				if (!desc)
  					goto out;
-@@ -688,7 +773,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 			}
+ 			tx_bytes += desc->len;
+ 			count++;
+ 		} else {
+-			/* Foreign mbuf: copy into a local umem buffer before sending. */
+-			if (unlikely(mbuf->pkt_len > UINT16_MAX))
+-				goto out;
+-
+ 			local_mbuf = rte_pktmbuf_alloc(umem->mb_pool);
+ 			if (!local_mbuf)
+-				/* Pool exhausted: must goto out, not free(mbuf)+continue
+-				 * (prefix contract; a skip would double-free the tail).
+-				 */
+ 				goto out;
+ 
+ 			if (unlikely(mbuf->pkt_len > rte_pktmbuf_tailroom(local_mbuf))) {
+-				/* Same as above: continue would misalign the tail. */
+ 				rte_pktmbuf_free(local_mbuf);
+ 				goto out;
+ 			}
+@@ -692,7 +774,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  
  out:
  	xsk_ring_prod__submit(&txq->tx, count);
@@ -316,16 +347,17 @@ index 76f97b900e..e89147fa8e 100644
  
  	txq->stats.tx_pkts += count;
  	txq->stats.tx_bytes += tx_bytes;
-@@ -707,7 +792,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -711,6 +793,9 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  	unsigned long tx_bytes = 0;
  	int i;
  	uint32_t idx_tx;
--	struct xsk_ring_cons *cq = &txq->pair->cq;
-+	struct xsk_ring_cons *cq = umem_comp_ring(umem, &txq->pair->cq);
++	/* Legacy copy path: shared rings are never enabled here, use the local
++	 * COMP ring directly.
++	 */
+ 	struct xsk_ring_cons *cq = &txq->pair->cq;
  
  	pull_umem_cq(umem, nb_pkts, cq);
- 
-@@ -717,7 +802,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -721,7 +806,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  		return 0;
  
  	if (xsk_ring_prod__reserve(&txq->tx, nb_pkts, &idx_tx) != nb_pkts) {
@@ -334,7 +366,7 @@ index 76f97b900e..e89147fa8e 100644
  		rte_ring_enqueue_bulk(umem->buf_ring, addrs, nb_pkts, NULL);
  		return 0;
  	}
-@@ -740,7 +825,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -744,7 +829,7 @@ af_xdp_tx_cp(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
  
  	xsk_ring_prod__submit(&txq->tx, nb_pkts);
  
@@ -343,7 +375,7 @@ index 76f97b900e..e89147fa8e 100644
  
  	txq->stats.tx_pkts += nb_pkts;
  	txq->stats.tx_bytes += tx_bytes;
-@@ -1082,6 +1167,8 @@ xdp_umem_destroy(struct xsk_umem_info *umem)
+@@ -1086,6 +1171,8 @@ xdp_umem_destroy(struct xsk_umem_info *umem)
  	umem->umem = NULL;
  
  #if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
@@ -352,7 +384,7 @@ index 76f97b900e..e89147fa8e 100644
  	umem->mb_pool = NULL;
  #else
  	rte_memzone_free(umem->mz);
-@@ -1997,6 +2084,9 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
+@@ -2008,6 +2095,9 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
  
  	txq = &internals->tx_queues[tx_queue_id];
  
