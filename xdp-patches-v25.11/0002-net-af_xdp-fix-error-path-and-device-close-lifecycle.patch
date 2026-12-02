@@ -1,4 +1,4 @@
-From 999140024335711b40c2229ecd7d2f9597ae15e6 Mon Sep 17 00:00:00 2001
+From e082553330dfbdcd28b69b09fbad9dfd7e28ccc0 Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 16:40:35 +0800
 Subject: [PATCH 2/7] net/af_xdp: fix error-path and device-close lifecycle
@@ -35,7 +35,7 @@ Signed-off-by: sxdtsj <liding37@huawei.com>
  1 file changed, 65 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
-index d9c506ef78..b66be4c734 100644
+index 4b08231ac6..dac75373c2 100644
 --- a/drivers/net/af_xdp/rte_eth_af_xdp.c
 +++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
 @@ -638,22 +638,43 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
@@ -128,7 +128,7 @@ index d9c506ef78..b66be4c734 100644
  	if (internals->shared_umem) {
  		struct internal_list *list;
  
-@@ -1423,6 +1450,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+@@ -1419,6 +1446,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
  	*map = bpf_object__find_map_by_name(obj, "xsks_map");
  	if (!*map) {
  		AF_XDP_LOG_LINE(ERR, "Failed to find xsks_map in %s", prog_path);
@@ -136,7 +136,7 @@ index d9c506ef78..b66be4c734 100644
  		return -1;
  	}
  
-@@ -1432,6 +1460,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+@@ -1428,6 +1456,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
  	if (ret) {
  		AF_XDP_LOG_LINE(ERR, "Failed to set prog fd %d on interface",
  				prog_fd);
@@ -144,7 +144,7 @@ index d9c506ef78..b66be4c734 100644
  		return -1;
  	}
  
-@@ -1809,17 +1838,25 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1805,17 +1834,25 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
  	}
  
@@ -173,7 +173,7 @@ index d9c506ef78..b66be4c734 100644
  		goto out_umem;
  	}
  
-@@ -1841,6 +1878,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1837,6 +1874,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  					  &rxq->xsk_queue_idx, &fd, 0);
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
@@ -181,7 +181,7 @@ index d9c506ef78..b66be4c734 100644
  			goto out_xsk;
  		}
  	}
-@@ -1853,6 +1891,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1849,6 +1887,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  			map_fd = uds_get_xskmap_fd(internals->if_name, internals->dp_path);
  			if (map_fd < 0) {
  				AF_XDP_LOG_LINE(ERR, "Failed to receive xskmap fd from AF_XDP Device Plugin");
@@ -189,7 +189,7 @@ index d9c506ef78..b66be4c734 100644
  				goto out_xsk;
  			}
  		} else {
-@@ -1860,6 +1899,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1856,6 +1895,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  			err = get_pinned_map(internals->dp_path, &map_fd);
  			if (err < 0 || map_fd < 0) {
  				AF_XDP_LOG_LINE(ERR, "Failed to retrieve pinned map fd");
@@ -197,7 +197,7 @@ index d9c506ef78..b66be4c734 100644
  				goto out_xsk;
  			}
  		}
-@@ -1867,6 +1907,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1863,6 +1903,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  		err = update_xskmap(rxq->xsk, map_fd, rxq->xsk_queue_idx);
  		if (err) {
  			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
@@ -205,7 +205,7 @@ index d9c506ef78..b66be4c734 100644
  			goto out_xsk;
  		}
  
-@@ -1885,6 +1926,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+@@ -1881,6 +1922,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
  out_umem:
  	if (rte_atomic_fetch_sub_explicit(&rxq->umem->refcnt, 1, rte_memory_order_acquire) - 1 == 0)
  		xdp_umem_destroy(rxq->umem);
@@ -219,7 +219,7 @@ index d9c506ef78..b66be4c734 100644
  
  	return ret;
  }
-@@ -2648,6 +2696,11 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+@@ -2644,6 +2692,11 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
  
  	busy_budget = busy_budget == -1 ? ETH_AF_XDP_DFLT_BUSY_BUDGET :
  					busy_budget;
