@@ -1,4 +1,4 @@
-From 5ff384d47817876e79e9764ebe8b66b27f80cdcd Mon Sep 17 00:00:00 2001
+From 47daee6bee043a9e98c2fc7ac6dbd97b17e6a71a Mon Sep 17 00:00:00 2001
 From: sxdtsj <liding37@huawei.com>
 Date: Tue, 1 Dec 2026 17:02:44 +0800
 Subject: [PATCH 7/7] examples/af_xdp: add GRE steering XDP program
@@ -7,8 +7,12 @@ Add xdp_gre_steer, the companion XDP program for the AF_XDP PMD
 multi-socket modes. It parses the outer Eth + IPv4/IPv6 + GRE header and
 the inner payload, hashes the inner quad and redirects to xsks_map with
 the interleaved key (rx_queue - S) + (hash % M) * N, matching the PMD
-software queue layout. Non-GRE, malformed or out-of-range-queue packets
-pass to the kernel stack.
+software queue layout. Non-GRE, malformed, fragmented (inner or outer
+IPv4 MF/offset) or out-of-range-queue packets pass to the kernel stack.
+GRE ACK (RFC2890) and Recur fields, whose lengths gre_hlen does not
+account for, are rejected rather than misparsed. The Toeplitz
+alternative hashes the host-order u32 (bpf_ntohl) so its byte
+accumulation is correct.
 
 Supported tunnel formats (24 combinations):
   - L3 GRE: outer IPv4/IPv6 + GRE(0x0800/0x86DD) + inner IPv4/IPv6 + TCP/UDP
@@ -41,8 +45,8 @@ BPF program, not a DPDK application, so it is not wired into meson.
 Signed-off-by: sxdtsj <liding37@huawei.com>
 ---
  examples/af_xdp/Makefile        |  30 +++
- examples/af_xdp/xdp_gre_steer.c | 402 ++++++++++++++++++++++++++++++++
- 2 files changed, 432 insertions(+)
+ examples/af_xdp/xdp_gre_steer.c | 421 ++++++++++++++++++++++++++++++++
+ 2 files changed, 451 insertions(+)
  create mode 100644 examples/af_xdp/Makefile
  create mode 100644 examples/af_xdp/xdp_gre_steer.c
 
@@ -84,10 +88,10 @@ index 0000000000..fbc3bb93b9
 +	rm -f $(TARGET)
 diff --git a/examples/af_xdp/xdp_gre_steer.c b/examples/af_xdp/xdp_gre_steer.c
 new file mode 100644
-index 0000000000..f8ea39c0cb
+index 0000000000..ef119441a9
 --- /dev/null
 +++ b/examples/af_xdp/xdp_gre_steer.c
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,421 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* xdp_gre_steer.c - XDP GRE inner-quad hash + redirect (IPv4/IPv6, L3/L2 GRE) */
 +#include <linux/bpf.h>
@@ -124,6 +128,8 @@ index 0000000000..f8ea39c0cb
 +#define GRE_SEQ           0x1000
 +#define GRE_ROUTING       0x4000
 +#define GRE_SSR           0x0800
++#define GRE_ACK           0x0080
++#define GRE_RECUR         0x0700
 +
 +#if HASH_METHOD == 1
 +/* Precomputed RSS key (big-endian u32 x10) for the Toeplitz hash */
@@ -207,8 +213,10 @@ index 0000000000..f8ea39c0cb
 +static __always_inline void
 +toeplitz_add_u32(__u32 *hash, const __u32 *key_words, __be32 val, int *bit_pos)
 +{
++	__u32 host_val = bpf_ntohl(val);
++
 +	for (int i = 0; i < 4; i++) {
-+		__u8 byte = (val >> (24 - i * 8)) & 0xFF;
++		__u8 byte = (host_val >> (24 - i * 8)) & 0xFF;
 +
 +		toeplitz_add_byte(hash, key_words, byte, *bit_pos);
 +		*bit_pos += 8;
@@ -251,6 +259,11 @@ index 0000000000..f8ea39c0cb
 +	if ((void *)(inner_ip + 1) > data_end)
 +		return -1;
 +	if (inner_ip->version != 4)
++		return -1;
++	/* Fragments (MF or non-zero offset) carry no L4 header in non-first
++	 * fragments; hand them to the stack rather than hash payload bytes.
++	 */
++	if (inner_ip->frag_off & bpf_htons(IP_MF | IP_OFFSET))
 +		return -1;
 +	if (inner_ip->protocol != IPPROTO_TCP && inner_ip->protocol != IPPROTO_UDP)
 +		return -1;
@@ -365,6 +378,11 @@ index 0000000000..f8ea39c0cb
 +			return XDP_PASS;
 +		if (outer_ip->protocol != IPPROTO_GRE)
 +			return XDP_PASS;
++		/* Outer fragments: non-first fragments carry no GRE header; hand
++		 * the datagram to the stack for reassembly.
++		 */
++		if (outer_ip->frag_off & bpf_htons(IP_MF | IP_OFFSET))
++			return XDP_PASS;
 +		gre_ptr = (void *)(outer_ip + 1);
 +	} else if (outer_eth->h_proto == bpf_htons(ETH_P_IPV6)) {
 +		struct ipv6hdr *outer_ip6 = (struct ipv6hdr *)(outer_eth + 1);
@@ -395,6 +413,11 @@ index 0000000000..f8ea39c0cb
 +	 * header.
 +	 */
 +	if (gre_hdr->flags & bpf_htons(GRE_ROUTING | GRE_SSR))
++		return XDP_PASS;
++	/* ACK (RFC2890) and Recur fields are not accounted for by gre_hlen;
++	 * reject rather than misparse the inner header.
++	 */
++	if (gre_hdr->flags & bpf_htons(GRE_ACK | GRE_RECUR))
 +		return XDP_PASS;
 +	int gre_hlen = 4;
 +
