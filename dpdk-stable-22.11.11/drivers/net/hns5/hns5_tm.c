@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -25,7 +29,6 @@
 #include "ndrv_tm_pf_api.h"
 
 #include "hns5_mempool.h"
-#include "hns5_eth.h"
 #include "hns5_tm.h"
 #include "hns5_log.h"
 
@@ -353,48 +356,6 @@ static int hns5_tm_vf_init(uint32_t dev_id, uint32_t init_mode)
     }
 
     return 0;
-}
-
-/*
- * Refresh the TM packet counters that explain TX-side loss:
- *  - tm_drop_*:      packets dropped inside TM (queue/port not enabled, etc.)
- *  - tm_acc_ffull_drop: accelerator FIFO full, i.e. the TX path could not keep
- *                     up with the offered rate (the common "traffic is a bit
- *                     too high" case)
- * Values are read with clear=0 so they stay monotonic for telemetry.
- */
-void hns5_tm_diag_refresh(struct rte_eth_dev *dev)
-{
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    struct hidrv_tm_pf_total_pkt_cnt cnt = { 0 };
-    struct hidrv_tm_pf_acc_pkt_cnt acc = { 0 };
-    int pf_devid;
-
-    if (priv == NULL) {
-        return;
-    }
-    pf_devid = hidrv_tm_get_pf_devid(TM_DEV_ID, TM_PF_ID);
-    if (pf_devid < 0) {
-        return;
-    }
-
-    if (hidrv_tm_pf_get_total_pkt_cnt((uint32_t)pf_devid, &cnt, 0) == 0) {
-        priv->xstats.diag_stats.tm_add_ok = cnt.nor_add_pkt;
-        priv->xstats.diag_stats.tm_qm2tk = cnt.qm2tk_pkt_cnt;
-        priv->xstats.diag_stats.tm_drop_que_in = cnt.que_inq_nen_drop_cnt;
-        priv->xstats.diag_stats.tm_drop_que_out = cnt.que_ouq_nen_drop_cnt;
-        priv->xstats.diag_stats.tm_drop_loc_in = cnt.loc_inq_nen_drop_cnt;
-        priv->xstats.diag_stats.tm_drop_loc_out = cnt.loc_ouq_nen_drop_cnt;
-        priv->xstats.diag_stats.tm_drop_port_in = cnt.port_inq_nen_drop_cnt;
-        priv->xstats.diag_stats.tm_drop_port_out = cnt.port_ouq_nen_drop_cnt;
-        priv->xstats.diag_stats.tm_drop_port_urg = cnt.port_urg_que_drop_cnt;
-    }
-
-    if (hidrv_tm_pf_get_acc_pkt_cnt((uint32_t)pf_devid,
-            HIDRV_TM_ACC_OPS_POE_FORWARD_TM, 0, &acc, 0) == 0) {
-        priv->xstats.diag_stats.tm_acc_add = acc.acc_add_pkt_cnt;
-        priv->xstats.diag_stats.tm_acc_ffull_drop = acc.acc_ffull_drop_cnt;
-    }
 }
 
 int hns5_tm_platform_dev_probe(void)

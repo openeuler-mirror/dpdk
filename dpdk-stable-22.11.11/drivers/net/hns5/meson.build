@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright(c) 2017 Cavium, Inc
+# Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
 
 if not is_linux or not dpdk_conf.get('RTE_ARCH_64')
     build = false
@@ -27,7 +27,9 @@ sources = files(
     'hns5_stats.c',
     'hns5_tm.c',
     'hns5_rss.c',
-    'hns5_lsw.c'
+    'hns5_lsw.c',
+    'hns5_proc.c',
+    'hns5_mp.c'
 )
 
 so_dir = join_paths(meson.source_root(), 'drivers/net/hns5/dependency/lib64')
@@ -40,4 +42,5 @@ hidrv_dep = declare_dependency(
     ]
 )
 deps += ['mbuf', 'bus_vdev', 'mempool_hns5']
+# Add only the dependency object, do not mix in strings
 ext_deps  += hidrv_dep

@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #ifndef _HNS5_PPE_H_
 #define _HNS5_PPE_H_
 
@@ -22,6 +26,10 @@ extern enum hidrv_ppe_endian_type g_ppe_endian_mode;
 
 int hns5_eth_ppe_init(struct rte_eth_dev *dev);
 int hns5_eth_ppe_init_lsw(struct rte_eth_dev *dev);
+
+/** @brief Read RPU/TPU endianness into g_ppe_endian_mode (idempotent per process).
+ *  @note  Called by both primary ppe init and secondary process init. */
+int hns5_ppe_endian_mode_init(struct rte_eth_dev *dev);
 
 /**
  * @brief Configure port isolation (all-open by default)
@@ -55,22 +63,5 @@ int hns5_ppe_vlan_insert_config(struct rte_eth_dev *dev, uint8_t vlan_insert_en)
  * @return int 0 on success, other on failure
  */
 int hns5_ppe_lsw_mcast_mode_config(struct rte_eth_dev *dev, uint8_t enable);
-
-/**
- * @brief Refresh the PPE/MAM diagnostics exposed through xstats
- *
- * Reads the PPE "no buffer"/low-QoS drop counters and the per-vlp
- * "vpool pre-request buffer" enable bits. The second one is what decides how
- * many buffers the hardware holds outside the pool.
- */
-void hns5_ppe_diag_refresh(struct rte_eth_dev *dev);
-
-/**
- * @brief Dump the MAM sub-module DFX registers to the log
- *
- * Diagnostic only: the BSP prints text into a caller supplied buffer, so this
- * cannot be exposed as numeric xstats.
- */
-void hns5_ppe_log_mam_dfx(struct rte_eth_dev *dev, const char *tag);
 
 #endif /* _HNS5_PPE_H_ */

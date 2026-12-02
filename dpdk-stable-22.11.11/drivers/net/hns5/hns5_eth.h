@@ -1,8 +1,14 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #ifndef _HNS5_ETH_H_
 #define _HNS5_ETH_H_
 
+#include <rte_eal.h>
 #include <rte_ethdev.h>
 #include <ethdev_driver.h>
+#include <rte_spinlock.h>
 
 #include "native.h"
 #include "ndrv_mag_api.h"
@@ -20,6 +26,7 @@ extern "C" {
 
 #define HNS5_ETH_MAX_RXQ_NUM   64
 #define HNS5_ETH_MAX_TXQ_NUM   64
+#define HNS5_FWL_TNL_MAX_NUM   8           /* fw_tnl channels per cport */
 
 #define HNS5_ETH_RX_BURST_CNT  32
 #define HNS5_ETH_TX_BURST_CNT  32
@@ -39,6 +46,19 @@ extern "C" {
 #define hns5_set_bit(origin, shift, val) hns5_set_field((origin), (0x1UL << (shift)), (shift), (val))
 #define hns5_get_bit(origin, shift) hns5_get_field((origin), (0x1UL << (shift)), (shift))
 
+/* multi-process: only the primary process owns the device configuration */
+#define hns5_is_primary()   (rte_eal_process_type() == RTE_PROC_PRIMARY)
+#define hns5_is_secondary() (!hns5_is_primary())
+
+/* Reject a hw-touching op in a secondary; kept inline so the guard is visible. */
+#define HNS5_SECONDARY_EPERM(dev, op) \
+    do { \
+        if (hns5_is_secondary()) { \
+            hns5_err((dev), "secondary: %s must be called by the primary\n", (op)); \
+            return -EPERM; \
+        } \
+    } while (0)
+
 /**
  * @brief fw_tnl (hardware tunnel dispatch) config, vqi=base_vqi+qos selects target queue
  * @note Copied from lib/librte_ethdev/rte_ethdev.h into this driver; the public
@@ -55,11 +75,8 @@ struct rte_fw_tnl_conf {
     uint64_t rsvd : 27;
 };
 
-enum hns5_ppe_reset_mode {
-    HNS5_PPE_RESET_NONE = 0,
-    HNS5_PPE_RESET_PF = 1,
-    HNS5_PPE_RESET_MAM = 2,
-};
+#define HNS5_ETH_RXQ_MODE_QUEUE 0   /* per-queue POE input, supports queue start/stop */
+#define HNS5_ETH_RXQ_MODE_GROUP 1   /* group-level POE input, per-queue start/stop unsupported */
 
 struct hns5_eth_port_param
 {
@@ -74,10 +91,9 @@ struct hns5_eth_port_param
     uint32_t max_frame_len;
     uint32_t min_frame_len;
     uint8_t fw_tnl_enable;                  // fw_tnl enable: default 1 (devargs optional), set fw_tnl=0 to disable
-    uint32_t share_group;                   // RX shared group, devargs required, assigned externally to avoid conflicts; groups 1, 12 and 24..31 are rejected by hns5_poe_check_cpu_group()
+    uint32_t share_group;                   // RX shared group, devargs required (0..23 except 1/12), assigned externally to avoid conflicts
+    uint32_t rxq_mode;                      // RX queue mode: HNS5_ETH_RXQ_MODE_QUEUE (default) or _GROUP
     uint32_t base_tnl;                      // fw_tnl base, default=cport_id*8 (step HNS5_POE_CPU_GRP_QUE_NUM, 8 per cport), devargs override
-    uint32_t ppe_reset;                      // devargs ppe_reset: 0=none(default), 1=ppe pf unsetup+setup, 2=mam buffer-mode re-init
-    uint32_t bsp_log;                        // devargs bsp_log: 0=leave BSP default, 1=debug, 2=info, 3=warn, 4=err
 };
 
 struct hns5_eth_txq_stats {
@@ -93,56 +109,35 @@ struct hns5_eth_rxq_stats {
     uint64_t ibytes;                        // RX bytes count
     uint64_t ierrors_msg;                   // POE msg errors
     uint64_t ierrors_rxd;                   // PPE RXD errors
-    uint64_t ierrors_cksum;                 // L3/L4 checksum errors (packet kept)
 };
 
-/* POE queue drain / message-mapping diagnostics. Values persist for the run so
- * they can be read back through telemetry xstats. */
-struct hns5_eth_diag_stats {
-    uint64_t drain_start_msgs;              // msgs drained by dev_start
-    uint64_t drain_start_refused;           // dev_start drains refused by the BSP
-    uint64_t drain_start_rc;                // last BSP return code at dev_start
-    uint64_t drain_exit_msgs;               // msgs drained on remove
-    uint64_t drain_exit_refused;            // remove drains refused by the BSP
-    uint64_t drain_exit_rc;                 // last BSP return code on remove
-    uint64_t poe_msgs_read;                 // POE messages handed to the RX path
-    uint64_t unmapped_msgs;                 // messages whose buffer is not ours
-    uint64_t unmapped_first_addr;           // first such buffer address
-    uint64_t unmapped_last_addr;            // last such buffer address
-    uint64_t unmapped_addr0;                // first four unmapped buffer addresses
-    uint64_t unmapped_addr1;
-    uint64_t unmapped_addr2;
-    uint64_t unmapped_addr3;
-    uint64_t unmapped_w0;                   // raw words of the first unmapped message
-    uint64_t unmapped_w1;
-    uint64_t unmapped_w2;
-    uint64_t unmapped_w3;
-    uint64_t blk_phys;                      // first registered block: physical base
-    uint64_t blk_virt;                       // first registered block: virtual base
-    uint64_t blk_size;                      // first registered block: size
-    uint64_t pp_nobuf_drop;                 // PPE "no buffer" drop counter (hidrv_ppe_vf_get_his_pkt_loss)
-    uint64_t pp_lowqos_drop;                // PPE low-QoS drop counter
-    uint64_t mam_vlp_enable_mask;           // bitmask of vlp with "vpool pre-request buffer" enabled
-    uint64_t mam_dfx_rc;                    // last hidrv_ppe_vf_get_dfx() return code
-    uint64_t tm_add_ok;                     // TM: packets accepted into the queue
-    uint64_t tm_qm2tk;                      // TM: packets handed to the Trunk stage
-    uint64_t tm_drop_que_in;                // TM: queue ingress-not-enabled drops
-    uint64_t tm_drop_que_out;               // TM: queue egress-not-enabled drops
-    uint64_t tm_drop_loc_in;                // TM: LOC ingress-not-enabled drops
-    uint64_t tm_drop_loc_out;               // TM: LOC egress-not-enabled drops
-    uint64_t tm_drop_port_in;               // TM: port ingress-not-enabled drops
-    uint64_t tm_drop_port_out;              // TM: port egress-not-enabled drops
-    uint64_t tm_drop_port_urg;              // TM: urgent queue drops at the port
-    uint64_t tm_acc_add;                    // accelerator(POE forward_tm): packets added
-    uint64_t tm_acc_ffull_drop;             // accelerator(POE forward_tm): FIFO-full drops
-    uint64_t tx_accepted_not_sent;          // opackets - mac_tx_pkts_total (not on the wire)
+/* PPE hardware drop counters, exposed as "ppe_*" xstats. */
+struct hns5_eth_drop_stats {
+    /* SSU packet-drop counters */
+    uint64_t ssu_ppp_send_drop_cmd;
+    uint64_t ssu_recv_drop_cmd;
+    uint64_t ssu_rx_pkt_full_drop;
+    /* PPP stage-1 flow-table drop (rte_flow DROP without ingress attr) */
+    uint64_t ppp_fw_fd_stg1_drop;
+    /* LSW ingress flow-table drop (rte_flow DROP with ingress attr) */
+    uint64_t lsw_ing_fd_drop;
+    /* RPU (RX engine, packets on the way to CPU) drop counters */
+    uint64_t rpu_buf_drop_int;
+    uint64_t rpu_recv_err_pkt;
+    uint64_t rpu_prep_drop_pkt;
+    /* TM VF tail drop (queue full after the queue overflow DDR is exhausted) */
+    uint64_t tm_vf_tail_drop;
+    /* POE VF add-fail drop (group full / true-full / retry timeout) */
+    uint64_t poe_add_fail_drop;
+    /* PPP LSW L2 table lookup miss counter (64-bit) */
+    uint64_t l2_dmac_miss_drop;
 };
 
 struct hns5_eth_port_stats {
     struct hidrv_mag_mac_mib_stats mib_stats;
     struct hns5_eth_rxq_stats rxq_stats;
     struct hns5_eth_txq_stats txq_stats;
-    struct hns5_eth_diag_stats diag_stats;
+    struct hns5_eth_drop_stats drop_stats;
 };
 
 enum hns5_eth_rxq_type {
@@ -150,8 +145,6 @@ enum hns5_eth_rxq_type {
     HNS5_ETH_RXQ_TYPE_QUEUE,
     HNS5_ETH_RXQ_TYPE_INVALID,
 };
-
-#define HNS5_ETH_RXQ_BY_GROUP  0xffff
 
 #define HNS5_ETH_MAX_MC_ADDR_NUM 32   /* max multicast address count */
 
@@ -170,25 +163,34 @@ struct hns5_eth_rx_queue {
     uint16_t queue;                         // RX queue, special queues see HNS5_ETH_RXQ_BY_*
     uint16_t pool_id;                       // RX mempool
     uint16_t port_id;                       // DPDK port id
+    uint16_t queue_id;                      // DPDK queue id
     handle poe_vfhandle;                    // perf: set at queue init
-    struct hns5_eth_priv *priv;             /* diag counters live in priv */
+    uint8_t bp_drop_on;                     // 1: queue watermark + MAM source drop enabled
+    uint8_t poe_enabled;                    // 1: this port's POE queue input is enabled
     struct hns5_eth_rxq_stats stats;
-    bool is_hairpin;                        // whether this queue is used for hairpin
-    struct rte_eth_hairpin_conf hairpin_conf; // hairpin configuration information of the queue
+    bool is_hairpin;                        // rx queue used as hairpin
+    struct rte_eth_hairpin_conf hairpin_conf;
+    struct rte_mempool *mp;                 // RX mempool
+    uint16_t nb_rx_desc;                    // configured RX descriptor count
+    struct rte_eth_rxconf conf;             // RX queue config, reported by rxq info
 } __rte_cache_aligned;
 
 struct hns5_eth_tx_queue {
     union ndrv_poe_cpu_add_msg msgs[HNS5_ETH_TX_BURST_CNT] __rte_cache_aligned;    // perf: faster than local variable
     union ndrv_poe_cpu_add_msg default_tx_msg __rte_cache_aligned;                  // perf: reduce msg fill time per TX
     uint16_t port_id;                       // DPDK port id
+    uint16_t queue_id;                      // DPDK queue id
     uint32_t tm_port;                       // tm port
     uint32_t tm_queue_id;                   // tm queue
     uint32_t vcpu;                          // vcpu for TX poe msg, bound in tx path
     handle poe_vfhandle;                    // perf: set at queue init
     struct hns5_eth_priv *priv;            /* priv ptr, TX path reads port-level VLAN insert flag */
+    volatile uint8_t stopped;               // data plane stop gate
     struct hns5_eth_txq_stats stats;
-    bool is_hairpin;                        // whether this queue is used for hairpin
-    struct rte_eth_hairpin_conf hairpin_conf; // hairpin configuration information of the queue
+    bool is_hairpin;                        // tx queue used as hairpin
+    struct rte_eth_hairpin_conf hairpin_conf;
+    uint16_t nb_tx_desc;                    // configured TX descriptor count
+    struct rte_eth_txconf conf;             // TX queue config, reported by txq info
 } __rte_cache_aligned;
 
 struct hns5_flow {
@@ -211,17 +213,33 @@ struct hns5_eth_priv {
     struct hns5_eth_rx_queue rxq[HNS5_ETH_MAX_RXQ_NUM];
     struct hns5_eth_tx_queue txq[HNS5_ETH_MAX_TXQ_NUM];
     struct hns5_eth_port_stats xstats __rte_cache_aligned;
+    /* mib_inited gates the first MIB read so init traffic is not reported. */
+    uint8_t mib_inited;
+    /* drop_inited gates the first PPE counter read so init traffic is skipped. */
+    uint8_t drop_inited;
+    /* TM tail drop is a wrapped 64-bit cumulative value: own baseline. */
+    uint64_t tm_vf_tail_drop_last;
+    uint8_t tm_vf_tail_drop_inited;
+    /* POE add-fail is a wrapping 32-bit cumulative counter: own baseline. */
+    uint32_t poe_add_fail_last;
+    uint8_t poe_add_fail_inited;
     struct rte_ether_addr address;
     struct hns5_eth_port_param param;
     int ppe_pf_devid;
     int ppe_vf_devid;
     handle ppe_pfhandle;
+    handle ppe_vfhandle;
     int poe_pf_devid;
     int poe_vf_devid;
     handle poe_pfhandle;
     handle poe_vfhandle;
     int mag_pf_devid;
     handle mag_handle;
+    /* link status interrupts */
+    int intr_fd;                        /* LSC中断fd，小于0表示未申请 */
+    struct rte_intr_handle *intr_handle; /* LSC中断句柄 */
+    uint32_t last_link_status;          /* 已上报的链路状态 */
+    int alarm_cancel;                   /* teardown flag, accessed via __atomic */
     /* promiscuous mode */
     uint8_t promisc_mode;
     /* flow */
@@ -246,6 +264,9 @@ struct hns5_eth_priv {
     uint8_t mcast_mode_flow_added;  /* mcast mode flow table added: 0 no, 1 yes */
     /* crc offload */
     uint8_t crc_offload;        /* CRC offload enable: 0 off, 1 on */
+    /* poe->ppe queue backpressure / per-queue watermark */
+    uint8_t bp_grp;             /* claimed bp_ppe slot, HNS5_POE_BP_SLOT_INVALID if none */
+    uint32_t bp_ppe_th;         /* group share budget (packets) used to split per-queue quota */
 };
 
 static __rte_always_inline struct hns5_eth_priv *hns5_eth_priv_get(struct rte_eth_dev *dev)
@@ -258,10 +279,23 @@ static __rte_always_inline struct rte_eth_dev_data *hns5_eth_get_dev_data(struct
     return (struct rte_eth_dev_data *)dev->data;
 }
 
-/* Is port a hns5 device? */
+int hns5_get_fixed_mac(struct rte_ether_addr *mac);
+
+/**
+ * @brief Check whether port_id is a valid port driven by this PMD
+ * @param[in] port_id  port id to check
+ * @return true for a valid hns5 port; false for unprobed, released or non-hns5 ports
+ * @note Safe to call with any uint16_t value; no global array dereference happens
+ *       before the validity check.
+ */
 bool hns5_eth_dev_is_hns5(uint16_t port_id);
 
-int hns5_get_fixed_mac(struct rte_ether_addr *mac);
+/*
+ * @return true when another valid hns5 port shares the same PPE device as @dev.
+ *         Such ports share a single RSS indirect table.
+ */
+bool hns5_eth_has_ppe_peer(struct rte_eth_dev *dev);
+
 int hns5_lsw_mac_table_write(uint8_t port_id, struct rte_ether_addr *mac);
 int hns5_set_ppe_bypass_mode(uint8_t port_id, enum hidrv_ppe_bypass_mode mode);
 int hns5_promiscuous_enable(struct rte_eth_dev *dev);
@@ -327,8 +361,6 @@ int hns5_dev_mcast_add_port(struct rte_eth_dev *dev, uint32_t mgid,
 int hns5_dev_mcast_del_port(struct rte_eth_dev *dev, uint32_t mgid,
     enum ndrv_ppe_port_type port_type, uint32_t port_id);
 
-__rte_internal
-int hns5_net_get_version(void);
 
 #ifdef __cplusplus
 }

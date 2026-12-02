@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #ifndef _HNS5_TM_H_
 #define _HNS5_TM_H_
 
@@ -17,13 +21,6 @@
 #define TM_DEV_ID 0
 #define TM_INIT_PORT_NUM (32)
 
-struct rte_eth_dev;
-
 int hns5_tm_platform_dev_probe(void);
-
-/**
- * @brief Refresh the TM packet counters (accepted / dropped) for xstats
- */
-void hns5_tm_diag_refresh(struct rte_eth_dev *dev);
 
 #endif /* _HNS5_TM_H_ */

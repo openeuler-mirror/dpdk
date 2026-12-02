@@ -287,6 +287,16 @@ soc_generic = {
     'part_number': 'generic'
 }
 
+soc_hns5 = {
+    'description': 'HiSilicon hns5',
+    'implementer': 'generic',
+    'part_number': 'generic',
+    'flags': [
+        # hns5 硬件按 64B 缓存线工作，与 20.11 的 hns5 构建保持一致
+        ['RTE_CACHE_LINE_SIZE', 64]
+    ]
+}
+
 soc_generic_aarch32 = {
     'description': 'Generic un-optimized build for armv8 aarch32 exec mode',
     'implementer': 'generic',
@@ -506,6 +516,7 @@ socs = {
     'grace': soc_grace,
     'graviton2': soc_graviton2,
     'graviton3': soc_graviton3,
+    'hns5': soc_hns5,
     'kunpeng920': soc_kunpeng920,
     'kunpeng930': soc_kunpeng930,
     'n1sdp': soc_n1sdp,

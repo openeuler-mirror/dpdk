@@ -1,3 +1,7 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
+ */
+
 #include <stdint.h>
 
 #include <rte_mbuf.h>
@@ -21,8 +25,6 @@
 #include "hidrv_ppe_pf_api.h"
 #include "hidrv_ppe_xtp.h"
 #include "hidrv_ppe_vf_api.h"
-#include "hidrv_log_api.h"
-#include "limit.h"
 
 #include "hns5_ppe.h"
 #include "hns5_eth.h"
@@ -36,26 +38,50 @@
 
 enum hidrv_ppe_endian_type g_ppe_endian_mode = HIDRV_PPE_ENDIAN_INVALID_TYPE;
 
+/* read-only MMIO query, idempotent per process (see hns5_ppe.h) */
+int hns5_ppe_endian_mode_init(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    struct hidrv_ppe_endian_cfg ppe_endian_cfg = { 0 };
+    int ret;
+
+    if (g_ppe_endian_mode != HIDRV_PPE_ENDIAN_INVALID_TYPE)
+        return 0;
+    ret = hidrv_ppe_pf_get_tnl_endian_cfg(priv->ppe_pf_devid, 0, &ppe_endian_cfg);
+    if (ret != 0) {
+        hns5_err(dev, "failed to hidrv_ppe_pf_get_tnl_endian_cfg, ret:%d\n", ret);
+        return ret;
+    }
+    g_ppe_endian_mode = ppe_endian_cfg.rx_bd;
+    hns5_info(dev, "succeed to hidrv_ppe_pf_get_tnl_endian_cfg, ppe_endian:%u\n", g_ppe_endian_mode);
+    return 0;
+}
+
 int hns5_ppe_fwl_tnl_config(struct rte_eth_dev *dev, const struct rte_fw_tnl_conf *fw_tnl, uint32_t pool_id)
 {
     int ret = 0;
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    uint32_t i;
 
-    if (fw_tnl->enable == 0) {
+    if (fw_tnl->enable == 0)
         return 0;
-    }
     /* Dedup check: skip if fw_tnl has been initialized */
-    if (priv->fwl_tnl_inited == 1) {
+    if (priv->fwl_tnl_inited == 1)
         return 0;
+    if (fw_tnl->tnl_num > HNS5_FWL_TNL_MAX_NUM) {
+        hns5_err(dev, "fw_tnl tnl_num:%u exceeds max:%u\n",
+            fw_tnl->tnl_num, HNS5_FWL_TNL_MAX_NUM);
+        return -EINVAL;
     }
+
     /* Support batch fw_tnl programming */
-    for (uint32_t i = 0; i < fw_tnl->tnl_num; i++) {
+    for (i = 0; i < fw_tnl->tnl_num; i++) {
         struct hidrv_fw_tnl_conf hidrv_fw_conf = { 0 };
 
         hidrv_fw_conf.pool_id = pool_id;
         hidrv_fw_conf.base_vqi = fw_tnl->base_vqi;
         hidrv_fw_conf.vqi_add_qos_en = 1;     /* Enabled by default */
-        hidrv_fw_conf.poe_bp_grp_id = 0;
+        hidrv_fw_conf.poe_bp_grp_id = priv->bp_grp;  /* slot claimed at poe init */
         hidrv_fw_conf.aff_ind = 0;
         if (fw_tnl->def_qos_inc == 0) {
             hidrv_fw_conf.qos_conf.default_qos = fw_tnl->def_qos;
@@ -68,6 +94,10 @@ int hns5_ppe_fwl_tnl_config(struct rte_eth_dev *dev, const struct rte_fw_tnl_con
         hidrv_fw_conf.bmu_qos_drop_en = 1;    /* BMU QoS backpressure enabled by default */
         hidrv_fw_conf.poe_qos_drop_en = 0;
         hidrv_fw_conf.cacheline_allocate_length = 0;
+
+        hns5_info(dev, "apply fw_tnl[%u]: qos=%u base_vqi=%u pool_id=%u\n",
+                  fw_tnl->base_tnl + i, hidrv_fw_conf.qos_conf.default_qos,
+                  fw_tnl->base_vqi, pool_id);
         ret = hidrv_ppe_vf_set_fw_tnl(priv->ppe_vf_devid, fw_tnl->base_tnl + i, &hidrv_fw_conf);
         if (ret != 0) {
             hns5_err(dev, "failed to hidrv_ppe_vf_set_fw_tnl\n");
@@ -177,7 +207,6 @@ static int hns5_ppe_port_init(struct rte_eth_dev *dev)
     int ret = 0;
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     struct hidrv_ppe_pf_conf ppe_pf_conf = { 0 };
-    struct hidrv_ppe_endian_cfg ppe_endian_cfg = { 0 };
 
     ret = hidrv_ppe_get_pf_devid(PPE_DIE_ID, PPE_PF_ID);
     if (ret < 0) {
@@ -186,6 +215,12 @@ static int hns5_ppe_port_init(struct rte_eth_dev *dev)
     }
     priv->ppe_pf_devid = ret;
 
+    priv->ppe_pfhandle = hidrv_ppe_pf_get_ndrv_handle(priv->ppe_pf_devid);
+    if (priv->ppe_pfhandle == NULL) {
+        hns5_err(dev, "failed to hidrv_ppe_pf_get_ndrv_handle\n");
+        return -EINVAL;
+    }
+
     ret = hidrv_ppe_get_vf_devid(PPE_DIE_ID, PPE_PF_ID, PPE_VF_ID);
     if (ret < 0) {
         hns5_err(dev, "failed to hidrv_ppe_get_vf_devid, ret:%d\n", ret);
@@ -193,37 +228,41 @@ static int hns5_ppe_port_init(struct rte_eth_dev *dev)
     }
     priv->ppe_vf_devid = ret;
 
-    /*
-     * hidrv_ppe_pf_setup() opens/initializes the PF, so the ndrv handle must be
-     * taken afterwards: hidrv_ppe_pf_setup() is what opens the PF, so a handle
-     * fetched before it can be stale.
-     */
+    priv->ppe_vfhandle = hidrv_ppe_vf_get_ndrv_handle(priv->ppe_vf_devid);
+    if (priv->ppe_vfhandle == NULL) {
+        hns5_err(dev, "failed to hidrv_ppe_vf_get_ndrv_handle\n");
+        return -EINVAL;
+    }
+
     ret = hidrv_ppe_pf_setup(priv->ppe_pf_devid, &ppe_pf_conf, NULL);
     if (ret != 0) {
         hns5_err(dev, "failed to hidrv_ppe_pf_setup, ret:%d\n", ret);
         return ret;
     }
 
-    priv->ppe_pfhandle = hidrv_ppe_pf_get_ndrv_handle(priv->ppe_pf_devid);
-    if (priv->ppe_pfhandle == NULL) {
-        hns5_err(dev, "failed to hidrv_ppe_pf_get_ndrv_handle\n");
-        return -EINVAL;
-    }
-
     // RPU/TPU endianness is configured by kernel; DPDK only reads it
-    if (g_ppe_endian_mode == HIDRV_PPE_ENDIAN_INVALID_TYPE) {
-        ret = hidrv_ppe_pf_get_tnl_endian_cfg(priv->ppe_pf_devid, 0, &ppe_endian_cfg); // Get endianness
-        if (ret != 0) {
-            hns5_err(dev, "failed to hidrv_ppe_pf_get_tnl_endian_cfg, ret:%d\n", ret);
-            return ret;
-        }
-        g_ppe_endian_mode = ppe_endian_cfg.rx_bd;
-        hns5_info(dev, "succeed to hidrv_ppe_pf_get_tnl_endian_cfg, ppe_endian:%u\n", g_ppe_endian_mode);
-    }
-    return 0;
+    return hns5_ppe_endian_mode_init(dev);
 }
 
-static void hns5_ppe_cleanup_stale_state(struct rte_eth_dev *dev);
+/*
+ * Drop the all-multicast ingress flow left by a process that exited uncleanly,
+ * so the PPE does not keep sending frames into pools this process does not own.
+ * Pools themselves are reopened at rx_queue_setup.
+ */
+static void hns5_ppe_cleanup_stale_state(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    static bool cleaned;
+
+    if (cleaned || priv == NULL || priv->ppe_pfhandle == NULL)
+        return;
+    cleaned = true;
+
+    /* Do not close pools or disable VLP here: that would return the previous
+     * process's buffers into the already reset BMU free list. */
+    (void)hns5_ppe_lsw_mcast_mode_config(dev, 0);
+    hns5_info(dev, "cleared residual PPE ingress flow\n");
+}
 
 int hns5_eth_ppe_init(struct rte_eth_dev *dev)
 {
@@ -232,38 +271,15 @@ int hns5_eth_ppe_init(struct rte_eth_dev *dev)
 
     hns5_info(dev, "mport:%u cport:%u\n", priv->param.mport_id, priv->param.cport_id);
     ret = hns5_ppe_port_init(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     hns5_ppe_cleanup_stale_state(dev);
-
-    if (priv->param.ppe_reset == HNS5_PPE_RESET_MAM) {
-        /* Optional experiment (ppe_reset=mam): re-initialize the MAM buffer mode
-         * with the values currently in effect, which is the closest thing to a
-         * buffer-state reset the BSP exposes. */
-        struct ndrv_ppe_mam_buf_mode_info mode = { 0 };
-        handle vfh = hidrv_ppe_vf_get_ndrv_handle(priv->ppe_vf_devid);
-
-        if (vfh == NULL) {
-            hns5_warn(dev, "ppe_reset=mam: no vf handle\n");
-        } else if (ndrv_ppe_mam_vf_get_buffer_mode(vfh, &mode) != 0) {
-            hns5_warn(dev, "ppe_reset=mam: get_buffer_mode failed\n");
-        } else {
-            int rc = (int)ndrv_ppe_mam_vf_init_buffer_mode(vfh, &mode);
-
-            hns5_info(dev, "ppe_reset=mam: init_buffer_mode ret:%d "
-                "(endian=%d big_adp=%u adp=%u)\n", rc, (int)mode.buf_endian_mode,
-                mode.buf_big_adp_en, mode.buf_adp_en);
-        }
-    }
     ret = hns5_ppe_cport_init(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     ret = hns5_ppe_mport_init(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     return 0;
 }
 
@@ -351,101 +367,26 @@ static int hns5_ppe_cport_init_lsw(struct rte_eth_dev *dev)
  * @brief PPE LSW mode init entry
  *        Differs from bypass mode: uses HIDRV_PPE_LSW_MODE instead of HIDRV_PPE_BYPASS_MODE
  */
-/* PPE pools and the all-multicast ingress rule survive a process that did not
- * exit cleanly (SIGKILL, crash): the PPE would keep receiving into pools whose
- * memory is gone, and the next process fails to translate those buffers. Reset
- * that state once per process, before this process opens its own pools, so a
- * start always begins from the same state as a fresh boot. */
-static void hns5_ppe_cleanup_stale_state(struct rte_eth_dev *dev)
-{
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    static bool cleaned;    /* the ingress flow table belongs to the PF */
-
-    if (cleaned || priv == NULL || priv->ppe_vf_devid < 0) {
-        return;
-    }
-    cleaned = true;
-
-    /*
-     * Only the leftover ingress flow rule is cleared here.
-     *
-     * Closing the PPE pools or disabling their VLP must NOT be done at this
-     * point: set_vlp_enable(vlp, 0) makes the PPE return the buffers it
-     * pre-requested for that pool back into the BMU free list. Those buffers
-     * belong to the previous process, and this runs after the BMU has already
-     * been re-initialized (crypto/hns5 resets it at probe, or this driver's
-     * mempool does it for net-only runs), so the returned addresses would be
-     * re-injected into the freshly cleared free list. The PPE then hands them
-     * out for the first packets of this run, where they cannot be translated
-     * any more - that was the "first 24 packets are lost" bug.
-     *
-     * The pools this process needs are opened at rx_queue_setup anyway, which
-     * overwrites any stale configuration.
-     */
-    /* Ingress flow rule added for all-multicast mode by a previous run */
-    (void)hns5_ppe_lsw_mcast_mode_config(dev, 0);
-
-    hns5_info(dev, "cleared residual PPE ingress flow of a previous run\n");
-}
-
-/*
- * Apply the bsp_log= devargs once per process: the BSP logger
- * (libhidrv_api / hidrv_log) is global and unaffected by DPDK's --log-level,
- * so this argument is the only way to quieten its "DEBUG 0807 ..." output.
- */
-static void hns5_bsp_log_apply(struct rte_eth_dev *dev)
-{
-    static const enum hidrv_log_level map[] = {
-        HIDRV_LOG_DEBUG,    /* 0: unused, default is left untouched */
-        HIDRV_LOG_DEBUG,    /* 1: bsp_log=debug */
-        HIDRV_LOG_INFO,     /* 2: bsp_log=info  */
-        HIDRV_LOG_WARN,     /* 3: bsp_log=warn  */
-        HIDRV_LOG_ERROR     /* 4: bsp_log=err   */
-    };
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    static bool applied;
-
-    if (applied || priv == NULL || priv->param.bsp_log == 0) {
-        return;
-    }
-    applied = true;
-
-    if (priv->param.bsp_log >= RTE_DIM(map) ||
-        hidrv_set_log_level(map[priv->param.bsp_log]) != 0) {
-        hns5_warn(dev, "bsp_log: failed to set BSP log level %u\n",
-            priv->param.bsp_log);
-        return;
-    }
-    hns5_info(dev, "bsp_log: BSP log level set to %u\n", priv->param.bsp_log);
-}
-
 int hns5_eth_ppe_init_lsw(struct rte_eth_dev *dev)
 {
     int ret = 0;
 
-    hns5_bsp_log_apply(dev);
-
     ret = hns5_ppe_port_init(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     hns5_ppe_cleanup_stale_state(dev);
     ret = hns5_ppe_cport_init_lsw(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     ret = hns5_ppe_mport_init_lsw(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     ret = hns5_ppe_lsw_fltr_iso_set(dev);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     ret = hns5_ppe_lsw_set_ucast_loop(dev, 1);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
     return 0;
 }
 
@@ -458,9 +399,8 @@ int hns5_ppe_lsw_fltr_iso_set(struct rte_eth_dev *dev)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     struct hidrv_lsw_fltr_iso_cfg fltr_iso_cfg = {0};
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
 
     if (priv->ppe_pf_devid < 0) {
         hns5_err(dev, "ppe_pf_devid is invalid(%d)\n", priv->ppe_pf_devid);
@@ -508,9 +448,8 @@ int hns5_ppe_lsw_set_ucast_loop(struct rte_eth_dev *dev, unsigned int enable)
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     unsigned int loop_en = 0;
 
-    if (priv == NULL) {
+    if (priv == NULL)
         return -EINVAL;
-    }
 
     if (priv->ppe_pf_devid < 0) {
         hns5_err(dev, "ppe_pf_devid is invalid(%d)\n", priv->ppe_pf_devid);
@@ -696,21 +635,18 @@ int hns5_ppe_vlan_insert_config(struct rte_eth_dev *dev, uint8_t vlan_insert_en)
 
     if (vlan_insert_en) {
         /* Idempotency guard: skip if ingress flow already added */
-        if (priv->vlan_insert_flow_added) {
+        if (priv->vlan_insert_flow_added)
             return 0;
-        }
 
         /* Enable port ingress VLAN attr for VLAN Insert (reuse pvid semantics, def_vlan from port_def_vlan) */
         ret = hns5_vlan_pvid_set(dev, priv->port_def_vlan, 1);
-        if (ret != 0) {
+        if (ret != 0)
             return ret;
-        }
 
         /* Add ingress flow: match ingress_port=cport, redirect to macport */
         ret = hns5_ppe_vlan_insert_flow_add(dev);
-        if (ret != 0) {
+        if (ret != 0)
             return ret;
-        }
 
         priv->vlan_insert_flow_added = 1;
         hns5_info(dev, "vlan insert enabled: cport=%u, def_vlan=%u\n",
@@ -718,14 +654,12 @@ int hns5_ppe_vlan_insert_config(struct rte_eth_dev *dev, uint8_t vlan_insert_en)
     } else {
         /* Disable port VLAN attr, restore L2 VLAN match, delete ingress flow */
         ret = hns5_vlan_pvid_set(dev, 0, 0);
-        if (ret != 0) {
+        if (ret != 0)
             return ret;
-        }
 
         ret = hns5_ppe_vlan_insert_flow_del(dev);
-        if (ret != 0) {
+        if (ret != 0)
             return ret;
-        }
 
         priv->vlan_insert_flow_added = 0;
         hns5_info(dev, "vlan insert disabled: cport=%u\n", priv->param.cport_id);
@@ -832,99 +766,6 @@ static int hns5_ppe_mcast_mode_flow_del(struct rte_eth_dev *dev)
  *               0-disable multicast mode (delete the flow, mcast frames dropped by default path)
  * @return int 0 on success, other on failure
  */
-void hns5_ppe_diag_refresh(struct rte_eth_dev *dev)
-{
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    handle vfhandle;
-    uint32_t lowqos = 0, nobuf = 0;
-    uint64_t mask = 0;
-    unsigned int en = 0;
-    int i, ret;
-
-    if (priv == NULL) {
-        return;
-    }
-
-    ret = hidrv_ppe_vf_get_his_pkt_loss(priv->ppe_vf_devid, priv->param.cport_id,
-        &lowqos, &nobuf);
-    if (ret == 0) {
-        priv->xstats.diag_stats.pp_lowqos_drop = lowqos;
-        priv->xstats.diag_stats.pp_nobuf_drop = nobuf;
-    }
-
-    vfhandle = hidrv_ppe_vf_get_ndrv_handle(priv->ppe_vf_devid);
-    if (vfhandle == NULL) {
-        return;
-    }
-    for (i = 0; i < PPE_POOL_MAX_NUM; i++) {
-        if (ndrv_ppe_mam_vf_get_vlp_enable(vfhandle, (unsigned int)i, &en) == 0 && en != 0) {
-            mask |= (UINT64_C(1) << i);
-        }
-    }
-    priv->xstats.diag_stats.mam_vlp_enable_mask = mask;
-}
-
-void hns5_ppe_log_mam_dfx(struct rte_eth_dev *dev, const char *tag)
-{
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    char buf[4096];
-    struct hidrv_sbuf sbuf;
-    char *line, *save;
-    unsigned int used;
-    int ret, idx;
-
-    if (priv == NULL) {
-        return;
-    }
-
-    for (idx = 0; idx < 4; idx++) {
-        memset(buf, 0, sizeof(buf));
-        sbuf.head = buf;
-        sbuf.data = buf;
-        sbuf.len = sizeof(buf);
-
-        ret = hidrv_ppe_vf_get_dfx(priv->ppe_vf_devid,
-            HIDRV_PPE_VF_MODULE_MAM, (unsigned int)idx, &sbuf);
-        priv->xstats.diag_stats.mam_dfx_rc = (uint64_t)(uint32_t)ret;
-        if (ret != 0) {
-            if (idx == 0) {
-                hns5_info(dev, "mam dfx[%s] unsupported, ret:%d\n", tag, ret);
-            }
-            break;
-        }
-
-        /* The BSP appends into the caller buffer; accept either convention. */
-        if (sbuf.data > sbuf.head && sbuf.data <= sbuf.head + sizeof(buf)) {
-            used = (unsigned int)(sbuf.data - sbuf.head);
-        } else {
-            used = (unsigned int)strnlen(buf, sizeof(buf) - 1);
-        }
-        if (used == 0) {
-            /* Nothing recognised: still report what the BSP actually did with the
-             * buffer, so the sbuf convention can be pinned down from the log. */
-            hns5_info(dev, "mam dfx[%s] index %d returned 0 but wrote nothing "
-                "(data-head=%ld, first bytes %02x %02x %02x %02x %02x %02x %02x %02x)\n",
-                tag, idx, (long)(sbuf.data - sbuf.head),
-                (unsigned char)buf[0], (unsigned char)buf[1],
-                (unsigned char)buf[2], (unsigned char)buf[3],
-                (unsigned char)buf[4], (unsigned char)buf[5],
-                (unsigned char)buf[6], (unsigned char)buf[7]);
-            continue;
-        }
-        buf[sizeof(buf) - 1] = '\0';
-        hns5_info(dev, "mam dfx[%s] index %d (%u bytes):\n", tag, idx, used);
-        for (line = strtok_r(buf, "\n", &save); line != NULL;
-             line = strtok_r(NULL, "\n", &save)) {
-            if (*line != '\0') {
-                hns5_info(dev, "  mam| %s\n", line);
-            }
-        }
-        if (used < sizeof(buf) - 1) {
-            break;
-        }
-    }
-}
-
 int hns5_ppe_lsw_mcast_mode_config(struct rte_eth_dev *dev, uint8_t enable)
 {
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
@@ -937,25 +778,21 @@ int hns5_ppe_lsw_mcast_mode_config(struct rte_eth_dev *dev, uint8_t enable)
 
     if (enable) {
         /* Idempotency guard: skip if ingress flow already added */
-        if (priv->mcast_mode_flow_added) {
+        if (priv->mcast_mode_flow_added)
             return 0;
-        }
 
         ret = hns5_ppe_mcast_mode_flow_add(dev);
-        if (ret != 0) {
+        if (ret != 0)
             return ret;
-        }
 
         priv->mcast_mode_flow_added = 1;
     } else {
-        if (!priv->mcast_mode_flow_added) {
+        if (!priv->mcast_mode_flow_added)
             return 0;
-        }
 
         ret = hns5_ppe_mcast_mode_flow_del(dev);
-        if (ret != 0) {
+        if (ret != 0)
             return ret;
-        }
 
         priv->mcast_mode_flow_added = 0;
     }

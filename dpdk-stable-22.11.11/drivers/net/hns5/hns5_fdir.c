@@ -1,5 +1,5 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
+/* SPDX-License-Identifier: BSD-3-Clause
+ * Copyright (c) 2026-2027 Huawei Technologies Co., Ltd
  */
 
 #include <ethdev_driver.h>
@@ -456,7 +456,6 @@ int hns5_fdir_filter_program(struct rte_eth_dev *dev, struct hns5_fdir_rule *rul
         hns5_err(dev, "hns5 conflict with existing fdir entry(%u), %d", entry, ret);
         return -EINVAL;
     }
-
     if (rule->type == HIDRV_PPE_FD_LSW_INGRESS_STAGE1)
         ret = ing_lsw_key_soft_to_hardware(dev, &rule->key_conf, &fd_key, &actn);
     else
