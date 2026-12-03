@@ -960,7 +960,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	if (rc) { UB_DSM_LOG(ERR, "alloc %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
 	rc = ubsmem_shmem_map(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED,
 			      nm, 0, &h->self_shm);
-	if (rc) { UB_DSM_LOG(ERR, "map %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
+	if (rc) { UB_DSM_LOG(ERR, "map %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_self_shm; }
 	h->self_size = total;
 	memset(h->self_shm, 0, total);
 	h->meta = h->self_shm;
@@ -970,7 +970,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		       chunk_stride, cfg->nb_chunks, total);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
-		goto fail_reg;
+		goto fail_self_shm;
 	}
 	__atomic_fetch_or(&h->meta->state, UB_DSM_STATE_META_READY,
 			  __ATOMIC_RELEASE);
@@ -978,13 +978,13 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	/* phase 1: wait for all peers to be META_READY */
 	if (wait_all_peers_meta(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
-		goto fail_reg;
+		goto fail_self_shm;
 	}
 	/* phase 1b: every peer must echo back OUR generation, otherwise it
 	 * still belongs to an older incarnation of this endpoint */
 	if (wait_all_peers_ack(h) < 0) {
 		UB_DSM_LOG(ERR, "phase1 generation handshake failed");
-		goto fail_reg;
+		goto fail_self_shm;
 	}
 	dsm_cache_peer_rings(h);
 
@@ -996,6 +996,14 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		", phase2 by ub_ring)", h->generation);
 	return h;
 
+fail_self_shm:
+	/* Release this attempt's own shm and mapping: a failed init is often
+	 * just "the peer is not up yet", and the caller may retry the same
+	 * shm name in the same process. Reached only after a successful
+	 * allocation, so the shm name is always valid here. */
+	if (h->self_shm)
+		ubsmem_shmem_unmap(h->self_shm, h->self_size);
+	ubsmem_shmem_deallocate(nm);
 fail_reg: ubsmem_destroy_region(cfg->common.region);
 fail_ub: ubsmem_finalize();
 fail_free_names: rte_free(sorted_pn); rte_free(sorted_un);

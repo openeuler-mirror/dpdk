@@ -51,6 +51,8 @@ all_examples = [
         'service_cores',
         'skeleton',
         'timer',
+        'ub_pktgen',
+        'ub_ring_sink',
         'vdpa',
         'vhost',
         'vhost_blk',
