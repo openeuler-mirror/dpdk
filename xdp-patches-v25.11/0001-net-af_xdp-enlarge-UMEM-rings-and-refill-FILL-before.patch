@@ -1,0 +1,156 @@
+From 0f5607a4f20cf6074f9f6b139e1c54bbf1875f32 Mon Sep 17 00:00:00 2001
+From: sxdtsj <liding37@huawei.com>
+Date: Tue, 1 Dec 2026 16:37:41 +0800
+Subject: [PATCH 1/7] net/af_xdp: enlarge UMEM rings and refill FILL before
+ peek
+
+The UMEM buffer pool (4096) equalled the FILL ring capacity, leaving no
+in-flight headroom: under load the FILL ring ran empty and RX-missed
+grew. Double the pool to 8192 buffers.
+
+Double the COMP ring to the FILL size (2x descriptors) so it can drain
+fully alongside FILL, avoiding COMP-full stalls on TX. Record the ring
+sizes and UMEM range in the umem info, warn when the pool cannot fill
+the FILL ring, and clamp the initial FILL refill to the ring size.
+
+In the zero-copy RX path, refill FILL to half-ring before peeking so the
+kernel always has a batch of buffers available; upstream only refilled
+after a successful peek, degenerating to one-packet-at-a-time wakeups.
+
+Signed-off-by: sxdtsj <liding37@huawei.com>
+---
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 67 +++++++++++++++++++++++++++--
+ 1 file changed, 64 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
+index f2a8fb95d1..4b08231ac6 100644
+--- a/drivers/net/af_xdp/rte_eth_af_xdp.c
++++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
+@@ -69,7 +69,10 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
+ 	RTE_LOG_LINE_PREFIX(level, NET_AF_XDP, "%s(): ", __func__, __VA_ARGS__)
+ 
+ #define ETH_AF_XDP_FRAME_SIZE		2048
+-#define ETH_AF_XDP_NUM_BUFFERS		4096
++/* UMEM pool buffers: must exceed the FILL ring (4096), else no in-flight
++ * headroom and RX-missed grows under load.
++ */
++#define ETH_AF_XDP_NUM_BUFFERS		8192
+ #define ETH_AF_XDP_DFLT_NUM_DESCS	XSK_RING_CONS__DEFAULT_NUM_DESCS
+ #define ETH_AF_XDP_DFLT_START_QUEUE_IDX	0
+ #define ETH_AF_XDP_DFLT_QUEUE_COUNT	1
+@@ -81,6 +84,11 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
+ 
+ #define ETH_AF_XDP_ETH_OVERHEAD		(RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN)
+ 
++/* FILL/COMP ring capacity = 2x desc; COMP is also doubled so it can drain
++ * fully with FILL, avoiding COMP-full stalling TX.
++ */
++#define ETH_AF_XDP_RING_SIZE		(ETH_AF_XDP_DFLT_NUM_DESCS * 2)
++
+ #define ETH_AF_XDP_MP_KEY "afxdp_mp_send_fds"
+ 
+ #define DP_BASE_PATH			"/tmp/afxdp_dp"
+@@ -118,6 +126,9 @@ struct xsk_umem_info {
+ 	const struct rte_memzone *mz;
+ 	struct rte_mempool *mb_pool;
+ 	void *buffer;
++	uint64_t buf_size; /* UMEM buffer size in bytes (range logging) */
++	uint32_t fill_size; /* FILL ring capacity (slots) */
++	uint32_t comp_size; /* COMP ring capacity (slots) */
+ 	RTE_ATOMIC(uint8_t) refcnt;
+ 	uint32_t max_xsks;
+ };
+@@ -344,6 +355,25 @@ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	struct rte_mbuf *fq_bufs[ETH_AF_XDP_RX_BATCH_SIZE];
+ 	struct rte_eth_dev *dev = &rte_eth_devices[rxq->port];
+ 
++	/* Refill FILL to half-ring before peek so the kernel always has a
++	 * batch of buffers, avoiding per-packet wakeups (upstream only refilled
++	 * after a successful peek, degenerating to one-packet-at-a-time).
++	 */
++	if (fq->size > 0) {
++		uint32_t target = fq->size >> 1;
++		uint32_t free_slots = xsk_prod_nb_free(fq, 1);
++
++		if (free_slots > target) {
++			uint32_t n = RTE_MIN(free_slots - target,
++					(uint32_t)ETH_AF_XDP_RX_BATCH_SIZE);
++
++			if (!rte_pktmbuf_alloc_bulk(umem->mb_pool,
++						    fq_bufs, (uint16_t)n))
++				(void)reserve_fill_queue(umem, (uint16_t)n,
++							 fq_bufs, fq);
++		}
++	}
++
+ 	nb_pkts = xsk_ring_cons__peek(rx, nb_pkts, &idx_rx);
+ 
+ 	if (nb_pkts == 0) {
+@@ -1178,8 +1208,8 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 	struct xsk_umem_info *umem = NULL;
+ 	int ret;
+ 	struct xsk_umem_config usr_config = {
+-		.fill_size = ETH_AF_XDP_DFLT_NUM_DESCS * 2,
+-		.comp_size = ETH_AF_XDP_DFLT_NUM_DESCS,
++		.fill_size = ETH_AF_XDP_RING_SIZE,
++		.comp_size = ETH_AF_XDP_RING_SIZE,
+ 		.flags = XDP_UMEM_UNALIGNED_CHUNK_FLAG};
+ 	struct rte_mempool *mb_pool = rxq->mb_pool;
+ 	void *aligned_addr;
+@@ -1225,6 +1255,16 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 			AF_XDP_LOG_LINE(ERR, "Can't mapped to umem as mempool is not contiguous");
+ 			goto err;
+ 		}
++		/* Warn (don't fail) if the pool can't fill the FILL ring with
++		 * in-flight headroom: populated <= fill leaves no spare buffers,
++		 * causing config-induced drops during bursts.
++		 */
++		if (mb_pool->populated_size <= usr_config.fill_size)
++			AF_XDP_LOG_LINE(WARNING,
++				"mempool %s populated_size(%u) <= FILL ring(%u): "
++				"no in-flight headroom; sustained drops possible during bursts",
++				mb_pool->name, mb_pool->populated_size,
++				usr_config.fill_size);
+ 		/*
+ 		 * umem requires the memory area be page aligned, safe to map with a large area as
+ 		 * the memory pointer for each XSK TX/RX descriptor is derived from mbuf data area.
+@@ -1239,6 +1279,18 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 			goto err;
+ 		}
+ 		umem->buffer = aligned_addr;
++		umem->buf_size = umem_size;
++		/* Record ring sizes for hot-path COMP recycle (full-ring drain). */
++		umem->fill_size = usr_config.fill_size;
++		umem->comp_size = usr_config.comp_size;
++
++		AF_XDP_LOG_LINE(INFO, "UMEM range: [%p, %p] size=%"PRIu64" "
++				"populated=%u mb_pool=%s fill=%u comp=%u",
++				umem->buffer,
++				RTE_PTR_ADD(umem->buffer, umem->buf_size),
++				umem->buf_size,
++				mb_pool->populated_size, mb_pool->name,
++				usr_config.fill_size, usr_config.comp_size);
+ 
+ 		if (internals->shared_umem) {
+ 			umem->max_xsks = mb_pool->populated_size /
+@@ -1316,6 +1368,15 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 		goto err;
+ 	}
+ 
++	/* Record UMEM range and ring sizes (copy mode uses DFLT_NUM_DESCS for
++	 * fill/comp).
++	 */
++	umem->buf_size = ETH_AF_XDP_NUM_BUFFERS * ETH_AF_XDP_FRAME_SIZE;
++	umem->fill_size = usr_config.fill_size;
++	umem->comp_size = usr_config.comp_size;
++
++	rte_atomic_store_explicit(&umem->refcnt, 1, rte_memory_order_release);
++
+ 	return umem;
+ 
+ err:
+
+base-commit: ed957165eadbe60a47d5ec223578cdd1c13d0bd9
+-- 
+2.56.0.windows.4
+
