@@ -10,12 +10,13 @@
  * from the command line (stats / qstats), so the console stays quiet while
  * RX runs.
  *
- * Run: ./dpdk-ub_ring_sink --no-huge -l 1-6 --nq=4 [--providers=master]
+ * Run: ./dpdk-ub_ring_sink --no-huge -l 1-7 --nq=4 [--providers=master]
  *      [--users=worker1] [--region=region1] [--prefix=ubring]
  *      [--socket=0] [--numa=0] [--shared=0] [--share-level=super]
  *      [--burst=32] [--wait=0]
  *      lcore layout: first lcore = control (command line), then 1 drain
- *      lcore, then --nq RX workers (one queue each).
+ *      lcore, then --nq RX workers (one queue each), then 1 queue_index
+ *      monitor lcore.
  *      wait = max seconds to wait for the user endpoint at startup
  *      (0 = wait forever, the default); the process never exits just
  *      because the user has not been started yet.
@@ -36,7 +37,9 @@
 #include <rte_eal.h>
 #include <rte_launch.h>
 #include <rte_cycles.h>
+#include <rte_errno.h>
 #include <rte_ethdev.h>
+#include <rte_queue_index.h>
 
 #include <cmdline_rdline.h>
 #include <cmdline_parse.h>
@@ -236,9 +239,9 @@ main(int argc, char **argv)
 	for (unsigned int l = 0; l < RTE_MAX_LCORE; l++)
 		if (rte_lcore_is_enabled(l) && l != ml)
 			lc[nl++] = l;
-	if (g_cfg.nb_queues + 1 > nl) {
+	if (g_cfg.nb_queues + 2 > nl) {
 		fprintf(stderr, "need %u worker lcores (%u RX workers + 1 "
-			"drain), have %u\n", g_cfg.nb_queues + 1,
+			"drain + 1 monitor), have %u\n", g_cfg.nb_queues + 2,
 			g_cfg.nb_queues, nl);
 		rte_eal_cleanup();
 		return 1;
@@ -248,7 +251,7 @@ main(int argc, char **argv)
 
 	join_names(pns, sizeof pns, g_cfg.providers, g_cfg.nb_providers);
 	join_names(uns, sizeof uns, g_cfg.users, g_cfg.nb_users);
-	printf("\n===== ub_ring_sink (provider, %u rx queues + 1 drain, "
+	printf("\n===== ub_ring_sink (provider, %u rx queues + 1 drain + 1 monitor, "
 	       "region=%s prefix=%s socket=%u numa=%u shared=%u%% "
 	       "share-level=%s, providers=[%s] users=[%s]) =====\n",
 	       g_cfg.nb_queues, g_cfg.region, g_cfg.prefix, g_cfg.socket_id,
@@ -284,15 +287,40 @@ main(int argc, char **argv)
 		sleep(UB_SINK_RETRY_S);
 	}
 
-	/* drain on lc[0]; one RX worker per queue on lc[1..nb_queues] */
+	/* drain on lc[0]; one RX worker per queue on lc[1..nb_queues];
+	 * queue_index monitor on lc[nb_queues+1] */
 	int dpid = g_port_id;
+	int qi_ok = 0;
 
 	rte_eal_remote_launch(drain_worker, &dpid, lc[0]);
 	for (uint32_t q = 0; q < g_cfg.nb_queues; q++)
 		rte_eal_remote_launch(rx_worker, (void *)(uintptr_t)q, lc[1 + q]);
 
+	/* Sample this provider's own rx rings (local shm, no remote read)
+	 * and publish pressure state for the "qi" command. The monitor is
+	 * auxiliary: on any failure log it and keep receiving. */
+	{
+		char qi_args[64];
+
+		snprintf(qi_args, sizeof(qi_args), "lcore=%u",
+			 lc[g_cfg.nb_queues + 1]);
+		if (rte_qi_init(qi_args) != 0) {
+			fprintf(stderr, "queue_index init failed (errno=%d), "
+				"monitoring disabled\n", rte_errno);
+		} else if (rte_qi_ub_ring_register(g_ub, NULL) != 0 ||
+			   rte_qi_start() != 0) {
+			fprintf(stderr, "queue_index register/start failed "
+				"(errno=%d)\n", rte_errno);
+			rte_qi_fini();
+		} else {
+			qi_ok = 1;
+			printf("queue_index monitor on lcore %u (%u rx rings)\n",
+			       lc[g_cfg.nb_queues + 1], g_cfg.nb_queues);
+		}
+	}
+
 	printf("commands: start / stop / consume on|off / consume rate <mpps> / "
-	       "stats / qstats / clear / quit / help\n\n");
+	       "stats / qstats / qi / clear / quit / help\n\n");
 
 	/* interactive command line on the control lcore; without a TTY,
 	 * fall back to receiving immediately until Ctrl+C */
@@ -321,6 +349,11 @@ main(int argc, char **argv)
 	ub_sink_get_stats(&pkts, &bytes);
 	printf("\nfinal: rx packets=%" PRIu64 " bytes=%" PRIu64
 	       " dropped=%" PRIu64 "\n", pkts, bytes, pkts);
+
+	if (qi_ok) {
+		rte_qi_stop();
+		rte_qi_fini();
+	}
 
 	ub_sink_cleanup();
 	rte_eal_cleanup();

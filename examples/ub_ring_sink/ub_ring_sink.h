@@ -17,12 +17,13 @@
  * Role: provider — the counterpart of ub_pktgen (user). The ethdev port is
  * RX-only: no TX queues.
  *
- * Run: ./dpdk-ub_ring_sink --no-huge -l 1-6 --nq=4 [--providers=master]
+ * Run: ./dpdk-ub_ring_sink --no-huge -l 1-7 --nq=4 [--providers=master]
  *      [--users=worker1] [--region=region1] [--prefix=ubring]
  *      [--socket=0] [--numa=0] [--shared=0] [--share-level=super]
  *      [--burst=32] [--wait=0]
  *      lcore layout: first lcore = control (command line), then 1 drain
- *      lcore, then --nq RX workers (one queue each).
+ *      lcore, then --nq RX workers (one queue each), then 1 queue_index
+ *      monitor lcore.
  *      wait = max seconds to wait for the user endpoint at startup
  *      (0 = wait forever, the default).
  *      providers must list this host's hostname exactly once (this process
@@ -31,7 +32,7 @@
  *      share-level   = node|super (default super), same meaning as ub_ring
  *
  * Commands: start / stop / consume on|off / consume rate <mpps> / stats /
- *           qstats / clear / quit / help
+ *           qstats / qi / clear / quit / help
  */
 
 #ifndef _UB_RING_SINK_H_

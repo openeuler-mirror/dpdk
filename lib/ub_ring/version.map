@@ -22,6 +22,7 @@ DPDK_25 {
 	rte_ub_ring_provider_init;
 	rte_ub_ring_queue_to_provider;
 	rte_ub_ring_recv_burst;
+	rte_ub_ring_get_rx_ring;
 	rte_ub_ring_user_init;
 	rte_ub_ring_enable_mpmc;
 	rte_ub_ring_is_mpmc_enabled;

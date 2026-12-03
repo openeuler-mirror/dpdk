@@ -29,6 +29,7 @@ libraries = [
         'timer',   # eventdev depends on this
         'ub_dsm',  # depends on ring + ubsmem (shm/layout/handshake)
         'ub_ring', # depends on ub_dsm, ring, mempool, mbuf + ubsmem
+        'queue_index', # ring pressure monitor; depends on ring, kvargs, ub_ring
         'acl',
         'bbdev',
         'bitratestats',

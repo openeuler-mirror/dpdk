@@ -493,6 +493,23 @@ uint16_t rte_ub_ring_send_burst(struct rte_ub_ring_handle *h,
 uint16_t rte_ub_ring_recv_burst(struct rte_ub_ring_handle *h,
 				uint32_t queue_id, void **elems, uint16_t nb);
 
+/**
+ * Get this endpoint's OWN shm rx ring [qid] (the provider receive side).
+ *
+ * Returns the ring living in this endpoint's own shared memory — the ring
+ * a provider dequeues from in rte_ub_ring_recv_burst(). This is NOT the
+ * user's remote tx view (which maps a peer provider's rx ring). Exposed for
+ * monitoring tools (e.g. queue_index) that need the raw ring pointer; the
+ * ring is a standard SP/SC rte_ring, so its prod/cons counters can be
+ * sampled lock-free.
+ *
+ * @param h    handle from init
+ * @param qid  this endpoint's own rx sub-queue index (0..rx_ring_count-1)
+ * @return ring pointer, or NULL on bad arguments / qid out of range
+ */
+struct rte_ring *rte_ub_ring_get_rx_ring(struct rte_ub_ring_handle *h,
+					 uint32_t qid);
+
 /* ================================================================
  *  MPMC support (user side — shadow rings for multi-threaded access)
  * ================================================================ */
