@@ -550,8 +550,8 @@ static int hns5_eth_dev_stop(struct rte_eth_dev *dev)
     /* hw is going down: the lsc irq would otherwise report on stale state */
     hns5_intr_lsc_teardown(dev);
 
-    /* Stop secondaries first; a dead peer must not block the hw teardown. */
-    ret = hns5_mp_req_stop_rxtx(dev);
+    /* Notify secondaries (fire-and-forget): an exiting peer must not block teardown. */
+    ret = hns5_mp_notify_rxtx(dev, HNS5_MP_REQ_STOP_RXTX);
     if (ret != 0)
         hns5_warn(dev, "failed to stop secondary data path, continue stop, ret:%d\n", ret);
 
@@ -973,8 +973,8 @@ static int hns5_eth_dev_start(struct rte_eth_dev *dev)
     if (ret != 0)
         hns5_warn(dev, "failed to setup lsc, link status will not be notified, ret:%d\n", ret);
 
-    /* Arm secondaries; a lost broadcast only leaves them without burst callbacks. */
-    ret = hns5_mp_req_start_rxtx(dev);
+    /* Arm secondaries (fire-and-forget): a lost notify just skips the arm. */
+    ret = hns5_mp_notify_rxtx(dev, HNS5_MP_REQ_START_RXTX);
     if (ret != 0)
         hns5_warn(dev, "failed to start secondary data path, ret:%d\n", ret);
 

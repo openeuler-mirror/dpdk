@@ -4,7 +4,6 @@
 
 #include <errno.h>
 #include <string.h>
-#include <stdlib.h>
 
 #include <rte_eal.h>
 #include <rte_string_fns.h>
@@ -13,10 +12,6 @@
 #include "hns5_eth_rxtx.h"
 #include "hns5_mp.h"
 #include "hns5_log.h"
-
-#define HNS5_MP_REQ_TIMEOUT_SEC 5
-/* A secondary may exit mid-request: time the stop out instead of blocking. */
-#define HNS5_MP_STOP_TIMEOUT_MS 500
 
 /* per-process state, refcounted over the eth devices of this process */
 static struct {
@@ -70,37 +65,44 @@ void hns5_mp_disarm_datapath(struct rte_eth_dev *dev)
     dev->tx_pkt_burst = hns5_mp_dummy_tx_burst;
 }
 
-static int
-hns5_mp_secondary_handle(const struct rte_mp_msg *mp_msg, const void *peer)
+/*
+ * START/STOP are fire-and-forget: never wait for a peer's reply, and treat a
+ * missing peer or an IPC-less build as success.
+ */
+int
+hns5_mp_notify_rxtx(struct rte_eth_dev *dev, enum hns5_mp_req_type type)
 {
-    struct rte_mp_msg mp_res = { 0 };
-    struct hns5_mp_param *res = (struct hns5_mp_param *)mp_res.param;
+    struct rte_mp_msg mp_req;
+
+    hns5_mp_init_msg(dev, &mp_req, type);
+    if (rte_mp_sendmsg(&mp_req) != 0) {
+        /* primary is allowed to not support IPC */
+        if (rte_errno == ENOTSUP)
+            return 0;
+        return (rte_errno != 0) ? -rte_errno : -EIO;
+    }
+    return 0;
+}
+
+static int
+hns5_mp_secondary_handle(const struct rte_mp_msg *mp_msg,
+    const void *peer __rte_unused)
+{
     const struct hns5_mp_param *param =
         (const struct hns5_mp_param *)mp_msg->param;
     struct rte_eth_dev *dev;
-    int ret;
 
     /* Public channel: trust the parameter block only when it was really sent. */
     if (mp_msg->len_param < (int)sizeof(*param)) {
         hns5_log_error("invalid mp request, len_param %d\n", mp_msg->len_param);
-        strlcpy(mp_res.name, HNS5_MP_NAME, sizeof(mp_res.name));
-        mp_res.len_param = sizeof(*res);
-        res->result = EINVAL;
-        return rte_mp_reply(&mp_res, peer);
+        return 0;
     }
 
     if (!rte_eth_dev_is_valid_port(param->port_id)) {
-        /* Port already closed here: reply success so the primary does not time out. */
-        if (param->type == HNS5_MP_REQ_LSC_EVENT)
-            return 0;   /* fire and forget, nothing to reply */
-        hns5_log_info("port %u already closed, reply mp request type %d\n",
+        /* Port already closed here: notification is best-effort, nothing to do. */
+        hns5_log_info("port %u already closed, ignore mp request type %d\n",
             param->port_id, param->type);
-        strlcpy(mp_res.name, HNS5_MP_NAME, sizeof(mp_res.name));
-        mp_res.len_param = sizeof(*res);
-        res->type = param->type;
-        res->port_id = param->port_id;
-        res->result = 0;
-        return rte_mp_reply(&mp_res, peer);
+        return 0;
     }
     dev = &rte_eth_devices[param->port_id];
     switch (param->type) {
@@ -117,94 +119,13 @@ hns5_mp_secondary_handle(const struct rte_mp_msg *mp_msg, const void *peer)
         hns5_log_info("port %u link status changed to %s\n",
             dev->data->port_id,
             (param->link_status == RTE_ETH_LINK_UP) ? "up" : "down");
-        return 0;
+        break;
     default:
-        /* Reply an error so the primary does not wait for the full timeout */
         hns5_log_error("port %u invalid mp request type %d\n",
             dev->data->port_id, param->type);
-        hns5_mp_init_msg(dev, &mp_res, param->type);
-        res->result = EINVAL;
-        return rte_mp_reply(&mp_res, peer);
+        break;
     }
-    hns5_mp_init_msg(dev, &mp_res, param->type);
-    res->result = 0;
-    ret = rte_mp_reply(&mp_res, peer);
-    return ret;
-}
-
-static void
-hns5_mp_set_timeout(struct timespec *ts, uint32_t timeout_ms)
-{
-    ts->tv_sec = timeout_ms / 1000;
-    ts->tv_nsec = (long)(timeout_ms % 1000) * 1000 * 1000;
-}
-
-/* Broadcast to all secondaries; missing replies are judged by the caller. */
-static int
-hns5_mp_broadcast(struct rte_eth_dev *dev, enum hns5_mp_req_type type,
-    uint32_t timeout_ms)
-{
-    struct rte_mp_msg mp_req;
-    struct rte_mp_msg *mp_res;
-    struct rte_mp_reply mp_rep;
-    struct hns5_mp_param *res;
-    struct timespec ts;
-    int ret;
-    int i;
-
-    hns5_mp_init_msg(dev, &mp_req, type);
-    hns5_mp_set_timeout(&ts, timeout_ms);
-    ret = rte_mp_request_sync(&mp_req, &mp_rep, &ts);
-    if (ret != 0) {
-        hns5_err(dev, "failed to request start/stop rxtx (type %d)\n", type);
-        return (rte_errno != 0) ? -rte_errno : -EIO;
-    }
-    if (mp_rep.nb_sent != mp_rep.nb_received) {
-        hns5_err(dev, "not all secondaries responded (type %d)\n", type);
-        free(mp_rep.msgs);
-        return -ETIMEDOUT;
-    }
-    for (i = 0; i < mp_rep.nb_received; i++) {
-        mp_res = &mp_rep.msgs[i];
-        res = (struct hns5_mp_param *)mp_res->param;
-        if (res->result) {
-            hns5_err(dev, "start/stop rxtx failed on secondary #%d\n", i);
-            free(mp_rep.msgs);
-            return -EIO;
-        }
-    }
-    free(mp_rep.msgs);
     return 0;
-}
-
-static int
-hns5_mp_req_on_rxtx(struct rte_eth_dev *dev, enum hns5_mp_req_type type)
-{
-    uint32_t timeout_ms;
-    int ret;
-
-    if (hns5_is_secondary())
-        return 0;
-
-    timeout_ms = (type == HNS5_MP_REQ_STOP_RXTX) ?
-        HNS5_MP_STOP_TIMEOUT_MS : HNS5_MP_REQ_TIMEOUT_SEC * 1000;
-    ret = hns5_mp_broadcast(dev, type, timeout_ms);
-
-    if (ret == -ETIMEDOUT && type == HNS5_MP_REQ_STOP_RXTX) {
-        hns5_info(dev, "secondary did not answer stop, assume exiting\n");
-        return 0;
-    }
-    return ret;
-}
-
-int hns5_mp_req_start_rxtx(struct rte_eth_dev *dev)
-{
-    return hns5_mp_req_on_rxtx(dev, HNS5_MP_REQ_START_RXTX);
-}
-
-int hns5_mp_req_stop_rxtx(struct rte_eth_dev *dev)
-{
-    return hns5_mp_req_on_rxtx(dev, HNS5_MP_REQ_STOP_RXTX);
 }
 
 int hns5_mp_notify_lsc_event(struct rte_eth_dev *dev, uint32_t link_status)
@@ -246,6 +167,8 @@ int hns5_mp_init_secondary(struct rte_eth_dev *dev)
 {
     int ret;
 
+    RTE_SET_USED(dev);
+
     if (hns5_mp_local.init_done) {
         hns5_mp_local.eth_dev_cnt++;
         return 0;
@@ -255,14 +178,14 @@ int hns5_mp_init_secondary(struct rte_eth_dev *dev)
         return ret;
     hns5_mp_local.init_done = true;
     hns5_mp_local.eth_dev_cnt++;
-    RTE_SET_USED(dev);
     return 0;
 }
 
 void hns5_mp_uninit(struct rte_eth_dev *dev)
 {
     RTE_SET_USED(dev);
-    /* Secondary keeps the action until exit so late stop requests still get a reply. */
+
+    /* Secondary keeps the action until exit; START/STOP are fire-and-forget. */
     if (hns5_is_secondary())
         return;
     if (!hns5_mp_local.init_done)

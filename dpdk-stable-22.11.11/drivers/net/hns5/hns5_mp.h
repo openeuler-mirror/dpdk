@@ -21,7 +21,6 @@ enum hns5_mp_req_type {
 struct hns5_mp_param {
     enum hns5_mp_req_type type;
     uint16_t port_id;
-    int result;
     uint32_t link_status;     /* HNS5_MP_REQ_LSC_EVENT: RTE_ETH_LINK_UP/DOWN */
 };
 
@@ -29,9 +28,8 @@ int hns5_mp_init_primary(struct rte_eth_dev *dev);
 int hns5_mp_init_secondary(struct rte_eth_dev *dev);
 void hns5_mp_uninit(struct rte_eth_dev *dev);
 
-/* primary only: broadcast start/stop of the data path to secondaries */
-int hns5_mp_req_start_rxtx(struct rte_eth_dev *dev);
-int hns5_mp_req_stop_rxtx(struct rte_eth_dev *dev);
+/* Primary only: fire-and-forget notification to secondaries. */
+int hns5_mp_notify_rxtx(struct rte_eth_dev *dev, enum hns5_mp_req_type type);
 
 /* Primary only: fire-and-forget LSC broadcast to secondaries. */
 int hns5_mp_notify_lsc_event(struct rte_eth_dev *dev, uint32_t link_status);
