@@ -1,0 +1,744 @@
+From 01adfa80167d220ca5c73deaa1e34a7e30b84add Mon Sep 17 00:00:00 2001
+From: sxdtsj <liding37@huawei.com>
+Date: Tue, 1 Dec 2026 17:02:07 +0800
+Subject: [PATCH 6/7] net/af_xdp: add TX funnel with single-producer check
+
+Add the tx_funnel device argument (0/1) to converge each forwarding
+core's TX onto a single target socket within its contiguous queue
+block, reducing contention on the kernel hardware TX queue lock when
+many sockets share few hardware queues. Requires multi-hw-queue mode
+and socks_per_queue > 1; invalid topologies warn and degrade to
+same-queue TX, never fail probe. funnel_cores overrides the derived
+forwarding core count (rte_lcore_count() - 1).
+
+A greedy solver picks targets: legacy mode (K%M==0) keeps one target
+per hardware-queue group (N targets); generalized mode (K%M!=0) picks
+one target per core (C targets) with one COMP-recycle owner per group.
+dev_start builds the funnel mapping and marks owners; the fill_owner
+becomes the funnel target so FILL refill runs on the emitting core.
+The target's TX ring is doubled to carry M-way TX.
+
+The AF_XDP TX ring is single-producer. If --nb-cores mismatches
+rte_lcore_count() - 1, a target can be written by several cores;
+tx_owner_check logs one ERR per target and counts violations in
+tx_stats.owner_errs, reported in oerrors and per-queue q_errors.
+Funneled TX recycles COMP on the emitting core; stats are attributed
+to the caller queue. dev_configure requires full queue_count when the
+funnel is enabled.
+
+Signed-off-by: sxdtsj <liding37@huawei.com>
+---
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 496 ++++++++++++++++++++++++++--
+ 1 file changed, 474 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
+index 6661de9a47..fb70fd24b2 100644
+--- a/drivers/net/af_xdp/rte_eth_af_xdp.c
++++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
+@@ -177,6 +177,7 @@ struct tx_stats {
+ 	uint64_t tx_pkts;
+ 	uint64_t tx_bytes;
+ 	uint64_t tx_dropped;
++	RTE_ATOMIC(uint64_t) owner_errs; /* tx_owner_check: cross-core TX ring writes */
+ };
+ 
+ struct pkt_tx_queue {
+@@ -186,7 +187,20 @@ struct pkt_tx_queue {
+ 	struct tx_stats stats;
+ 
+ 	struct pkt_rx_queue *pair;
+-	int xsk_queue_idx;
++	/* TX funnel target (tx_funnel=1): non-NULL redirects this queue's TX;
++	 * NULL = direct (default and the target itself).
++	 */
++	struct pkt_tx_queue *funnel_txq;
++	/* COMP-recycle owner of the target's UMEM group (only the owner may
++	 * recycle COMP in the TX path).
++	 */
++	bool cq_owner;
++	/* tx_owner_check guard: funnel_target set per target in dev_start;
++	 * owner_lcore = first emitting core (-1 = none yet).
++	 */
++	bool funnel_target;
++	bool owner_err_logged;
++	RTE_ATOMIC(int) owner_lcore;
+ };
+ 
+ struct pmd_internals {
+@@ -198,8 +212,14 @@ struct pmd_internals {
+ 	uint32_t mode_flag;
+ 	bool shared_umem;
+ 	bool multi_hw_queue;   /* rx_hw_queues > 1 */
+-	int rx_hw_queues;      /* RX hw queue count N */
+-	int per_queue_socks;   /* sockets per hw queue M */
++	int rx_hw_queues;      /* RX hw queue count */
++	int per_queue_socks;   /* sockets per hw queue */
++	bool tx_funnel;        /* TX funnel (default 0 = same-queue TX) */
++	int nb_cores;          /* forward core count */
++	int funnel_k;          /* per-core queue count */
++	int funnel_target_cnt;  /* target table length */
++	bool funnel_generalized; /* generalized: one COMP owner per group */
++	int *funnel_targets;    /* tx_funnel=1: target socket index per core */
+ 	char prog_path[PATH_MAX];
+ 	bool custom_prog_configured;
+ 	bool force_copy;
+@@ -246,6 +266,91 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
+ 	return umem->cq_p ? umem->cq_p : local_cq;
+ }
+ 
++/* Greedy TX funnel target selection (called once in init_internals): pick one
++ * target socket per entry from its contiguous queue block. Legacy mode
++ * (queues-per-core divisible by sockets-per-queue) keeps one target per
++ * hw-queue group (one per hw queue); generalized mode (not divisible) picks
++ * one target per forwarding core.
++ */
++static int
++af_xdp_funnel_solve(const struct pmd_internals *internals, int target_cnt,
++		    int stride, int *target)
++{
++	const int hwq_cnt = internals->rx_hw_queues;
++	bool used_group[RTE_MAX_QUEUES_PER_PORT] = {false};
++	uint16_t load[RTE_MAX_QUEUES_PER_PORT] = {0};  /* group -> target count */
++	int tgt_idx, blk_off;
++
++	if (target_cnt > (int)RTE_MAX_QUEUES_PER_PORT ||
++	    hwq_cnt > (int)RTE_MAX_QUEUES_PER_PORT)
++		return -1;
++
++	for (tgt_idx = 0; tgt_idx < target_cnt; tgt_idx++) {
++		int best_sock = -1, best_grp = -1;
++
++		for (blk_off = 0; blk_off < stride; blk_off++) {
++			int sock_idx = tgt_idx * stride + blk_off;
++			int grp_idx = sock_idx % hwq_cnt;
++
++			if (!internals->funnel_generalized) {
++				/* legacy: distinct group per target */
++				if (!used_group[grp_idx]) {
++					best_sock = sock_idx;
++					best_grp = grp_idx;
++					break;
++				}
++			} else if (best_sock < 0 || load[grp_idx] < load[best_grp]) {
++				/* generalized: least-loaded group */
++				best_sock = sock_idx;
++				best_grp = grp_idx;
++			}
++		}
++		if (best_sock < 0)
++			return -1;  /* legacy: no free group in block */
++		target[tgt_idx] = best_sock;
++		used_group[best_grp] = true;
++		load[best_grp]++;
++	}
++	return 0;
++}
++
++/* Return true if socket sock_idx is a TX funnel target. */
++static bool
++af_xdp_funnel_is_target(const struct pmd_internals *internals, int sock_idx)
++{
++	int idx;
++
++	if (!internals->tx_funnel)
++		return false;
++	for (idx = 0; idx < internals->funnel_target_cnt; idx++)
++		if (internals->funnel_targets[idx] == sock_idx)
++			return true;
++	return false;
++}
++
++/* Return true if socket sock_idx is the COMP-recycle owner of its UMEM group:
++ * legacy = the target itself; generalized = lowest target index in group.
++ */
++static bool
++af_xdp_funnel_is_owner(const struct pmd_internals *internals, int sock_idx)
++{
++	const int hwq_cnt = internals->rx_hw_queues;
++	int grp_idx, idx;
++
++	if (!internals->tx_funnel)
++		return false;
++	if (!internals->funnel_generalized)
++		return af_xdp_funnel_is_target(internals, sock_idx);
++
++	grp_idx = sock_idx % hwq_cnt;
++	for (idx = 0; idx < internals->funnel_target_cnt; idx++) {
++		if (internals->funnel_targets[idx] % hwq_cnt == grp_idx)
++			return internals->funnel_targets[idx] == sock_idx;
++	}
++	/* Fallback: a group without any target still needs an owner to refill FILL. */
++	return sock_idx == grp_idx;
++}
++
+ #define ETH_AF_XDP_IFACE_ARG			"iface"
+ #define ETH_AF_XDP_START_QUEUE_ARG		"start_queue"
+ #define ETH_AF_XDP_QUEUE_COUNT_ARG		"queue_count"
+@@ -259,6 +364,11 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
+ #define ETH_AF_XDP_MODE_ARG				"mode"
+ #define ETH_AF_XDP_RX_HW_QUEUES_ARG		"rx_hw_queues"
+ #define ETH_AF_XDP_SOCKS_PER_QUEUE_ARG		"socks_per_queue"
++#define ETH_AF_XDP_TX_FUNNEL_ARG		"tx_funnel"
++/* Optional: explicitly set the forward core count for tx_funnel (0 = auto
++ * rte_lcore_count()-1), for when --nb-cores mismatches it.
++ */
++#define ETH_AF_XDP_FUNNEL_CORES_ARG		"funnel_cores"
+ 
+ /* Define different modes for af_xdp prog to attach */
+ #define ETH_AF_XDP_DRV_MODE_ARG			"drv"
+@@ -293,6 +403,8 @@ static const char * const valid_arguments[] = {
+ 	ETH_AF_XDP_MODE_ARG,
+ 	ETH_AF_XDP_RX_HW_QUEUES_ARG,
+ 	ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
++	ETH_AF_XDP_TX_FUNNEL_ARG,
++	ETH_AF_XDP_FUNNEL_CORES_ARG,
+ 	NULL
+ };
+ 
+@@ -739,15 +851,72 @@ static uint16_t
+ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ {
+ 	struct pkt_tx_queue *txq = queue;
+-	struct xsk_umem_info *umem = txq->umem;
++	struct pkt_tx_queue *orig_txq = txq; /* stats attributed to the caller queue */
++	struct xsk_umem_info *umem;
+ 	struct rte_mbuf *mbuf, *local_mbuf = NULL;
+ 	unsigned long tx_bytes = 0;
+ 	int i;
+ 	uint16_t count = 0;
+ 	struct xdp_desc *desc;
+ 	/* COMP: recycled by kick_tx (non-shared) or fill_owner in RX (shared). */
++	struct xsk_ring_cons *cq;
+ 	void *pkt;
+ 
++	/* TX funnel: redirect this queue's TX to its target socket (tx_funnel=1),
++	 * so TX descs land in the target's UMEM; foreign mbufs take the copy
++	 * branch below. funnel_txq is NULL when tx_funnel=0.
++	 */
++	if (unlikely(txq->funnel_txq != NULL))
++		txq = txq->funnel_txq;
++
++	/* tx_owner_check: the AF_XDP TX ring is single-producer. If --nb-cores
++	 * mismatches rte_lcore_count()-1, the target can be written by multiple
++	 * cores; turn that into an explicit ERR (once per target).
++	 */
++	if (unlikely(txq->funnel_target)) {
++		const int lc = (int)rte_lcore_id();
++
++		/* lc < 0 means non-EAL thread; skip the single-producer check. */
++		if (unlikely(lc >= 0)) {
++			int prev = rte_atomic_load_explicit(&txq->owner_lcore,
++					rte_memory_order_relaxed);
++
++			if (unlikely(prev != lc)) {
++				if (prev < 0) {
++					/* Claim ownership; CAS so only one core wins. */
++					rte_atomic_compare_exchange_strong_explicit(
++						&txq->owner_lcore, &prev, lc,
++						rte_memory_order_relaxed,
++						rte_memory_order_relaxed);
++				} else {
++					rte_atomic_fetch_add_explicit(&txq->stats.owner_errs,
++						1, rte_memory_order_relaxed);
++					if (!txq->owner_err_logged) {
++						txq->owner_err_logged = true;
++						AF_XDP_LOG_LINE(ERR,
++							"tx_owner_check: target socket %d TX ring written by multiple cores"
++							" (first core %d, current core %d): queue-block/core mapping mismatch; "
++							"--nb-cores must equal rte_lcore_count()-1, "
++							"otherwise multi-producer on TX ring drops/corrupts packets",
++							txq->pair->xsk_queue_idx,
++							prev, lc);
++					}
++				}
++			}
++		}
++	}
++
++	umem = txq->umem;
++	cq = umem_comp_ring(umem, &txq->pair->cq);
++
++	/* Funneled TX: recycle COMP here (same core runs RX and TX), avoiding
++	 * COMP backlog that stalls TX; only for redirected queues, since the
++	 * baseline path would add a second COMP consumer.
++	 */
++	if (unlikely(orig_txq->funnel_txq != NULL && umem->shared_rings &&
++		     txq->cq_owner))
++		pull_umem_cq(umem, (int)umem->comp_size, cq);
++
+ 	for (i = 0; i < nb_pkts; i++) {
+ 		mbuf = bufs[i];
+ 
+@@ -803,9 +972,12 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	xsk_ring_prod__submit(&txq->tx, count);
+ 	kick_tx(txq);
+ 
+-	txq->stats.tx_pkts += count;
+-	txq->stats.tx_bytes += tx_bytes;
+-	txq->stats.tx_dropped += nb_pkts - count;
++	/* Attribute stats to the caller queue (orig_txq), not the funnel target,
++	 * to keep the per-queue view meaningful.
++	 */
++	orig_txq->stats.tx_pkts += count;
++	orig_txq->stats.tx_bytes += tx_bytes;
++	orig_txq->stats.tx_dropped += nb_pkts - count;
+ 
+ 	return count;
+ }
+@@ -904,14 +1076,109 @@ eth_af_xdp_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ static int
+ eth_dev_start(struct rte_eth_dev *dev)
+ {
++	struct pmd_internals *internals = dev->data->dev_private;
+ 	uint16_t i;
+ 
+-	dev->data->dev_link.link_status = RTE_ETH_LINK_UP;
++	/* Build the TX funnel mapping: software TX i redirects to target
++	 * j = funnel_targets[i / stride] (stride = M legacy, K generalized).
++	 * Filled here in dev_start, idempotent.
++	 */
++	if (internals->tx_funnel) {
++		const int socks_per_q = internals->per_queue_socks;
++		const int stride = internals->funnel_generalized ?
++			internals->funnel_k : socks_per_q;
++		char targets[128];
++		int off = 0, grp, tgt_idx;
++
++		/* Ensure every UMEM group has a configured owner socket (second
++		 * guard after dev_configure), else FILL would starve silently.
++		 */
++		for (grp = 0; grp < internals->rx_hw_queues; grp++) {
++			bool found = false;
++
++			for (i = 0; i < internals->queue_cnt; i++) {
++				if (internals->rx_queues[i].fill_owner &&
++				    internals->rx_queues[i].umem != NULL &&
++				    (int)(i % internals->rx_hw_queues) == grp) {
++					found = true;
++					break;
++				}
++			}
++			if (!found) {
++				AF_XDP_LOG_LINE(ERR,
++					"UMEM group %d has no owner socket: "
++					"FILL/COMP would never be serviced "
++					"(check --rxq/--txq == queue_count)",
++					grp);
++				return -EINVAL;
++			}
++		}
++
++		for (i = 0; i < internals->queue_cnt; i++) {
++			int tgt_sock = internals->funnel_targets[i / stride];
++
++			/* Target may be unconfigured (--txq < queue_count); fall back
++			 * to direct send to avoid NULL deref.
++			 */
++			if (tgt_sock != i && internals->tx_queues[tgt_sock].umem == NULL) {
++				AF_XDP_LOG_LINE(WARNING,
++					"TX funnel: target tx queue %d not configured, "
++					"tx queue %u falls back to direct send",
++					tgt_sock, i);
++				/* Clear any stale redirect (dev_start is re-entrant) so this
++				 * queue truly falls back to direct send, not a freed target.
++				 */
++				internals->tx_queues[i].funnel_txq = NULL;
++				continue;
++			}
++			internals->tx_queues[i].funnel_txq =
++				(tgt_sock == i) ? NULL : &internals->tx_queues[tgt_sock];
++		}
++		/* Mark COMP-recycle owners: legacy = every target; generalized =
++		 * only the lowest target index per group.
++		 */
++		for (tgt_idx = 0; tgt_idx < internals->funnel_target_cnt; tgt_idx++) {
++			int tgt_sock = internals->funnel_targets[tgt_idx];
++
++			if (internals->tx_queues[tgt_sock].umem == NULL)
++				continue;
++			internals->tx_queues[tgt_sock].cq_owner =
++				af_xdp_funnel_is_owner(internals, tgt_sock);
++			/* Reset first-core record (dev_start is re-entrant). */
++			internals->tx_queues[tgt_sock].funnel_target = true;
++			rte_atomic_store_explicit(&internals->tx_queues[tgt_sock].owner_lcore,
++				-1, rte_memory_order_relaxed);
++			internals->tx_queues[tgt_sock].owner_err_logged = false;
++		}
++		for (tgt_idx = 0; tgt_idx < internals->funnel_target_cnt &&
++			    off < (int)(sizeof(targets) - 1); tgt_idx++) {
++			unsigned int tgt = internals->funnel_targets[tgt_idx];
++
++			off += snprintf(targets + off, sizeof(targets) - off,
++					"%s%u:hwq%u", off ? " " : "", tgt,
++					(unsigned int)internals->rx_queues[tgt].xsk_queue_idx);
++		}
++		AF_XDP_LOG_LINE(INFO,
++			"TX funnel: %d SW TX queues -> target sockets [%s] "
++			"(mode=%s, stride=%d, cores=%d, queues_per_core=%d, hw_queues=%d, socks_per_queue=%d, "
++			"tx_owner_check=on); requires contiguous per-core queue blocks "
++			"(--nb-cores must equal rte_lcore_count() - 1)",
++			internals->queue_cnt, targets,
++			internals->funnel_generalized ? "generalized" : "legacy",
++			stride, internals->nb_cores, internals->funnel_k,
++			internals->rx_hw_queues, socks_per_q);
++	}
++
+ 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
+ 		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+ 		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+ 	}
+ 
++	/* Link comes up only after the funnel guard passes, so a failed start
++	 * does not leave link_status UP.
++	 */
++	dev->data->dev_link.link_status = RTE_ETH_LINK_UP;
++
+ 	return 0;
+ }
+ 
+@@ -964,9 +1231,26 @@ eth_dev_configure(struct rte_eth_dev *dev)
+ {
+ 	struct pmd_internals *internal = dev->data->dev_private;
+ 
+-	/* rx/tx must be paired */
++	/* Same-queue TX/RX: TX and RX queue counts must match. */
+ 	if (dev->data->nb_rx_queues != dev->data->nb_tx_queues)
+ 		return -EINVAL;
++	if (dev->data->nb_rx_queues > (uint16_t)internal->queue_cnt)
++		return -EINVAL;
++
++	/* TX funnel maps target-per-core from per-core queue blocks; under-
++	 * provisioned queues would misalign the blocks (target written by 2 cores,
++	 * or a group left without owner). Require full queue_count.
++	 */
++	if (internal->tx_funnel &&
++	    (dev->data->nb_rx_queues != (uint16_t)internal->queue_cnt ||
++	     dev->data->nb_tx_queues != (uint16_t)internal->queue_cnt)) {
++		AF_XDP_LOG_LINE(ERR,
++			"tx_funnel=1 requires --rxq/--txq == queue_count(%d), "
++			"got rxq=%u txq=%u: under-provisioned queues mismatch target-to-core mapping",
++			internal->queue_cnt, dev->data->nb_rx_queues,
++			dev->data->nb_tx_queues);
++		return -EINVAL;
++	}
+ 
+ 	if (internal->shared_umem) {
+ 		struct internal_list *list = NULL;
+@@ -1078,12 +1362,14 @@ eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats,
+ 			qstats->q_ibytes[i] = rxq->stats.rx_bytes;
+ 			qstats->q_opackets[i] = txq->stats.tx_pkts;
+ 			qstats->q_obytes[i] = txq->stats.tx_bytes;
+-			qstats->q_errors[i] = 0; /* Not used */
++			qstats->q_errors[i] = rte_atomic_load_explicit(&txq->stats.owner_errs,
++				rte_memory_order_relaxed);
+ 		}
+ 
+ 		ipackets += rxq->stats.rx_pkts;
+ 		ibytes += rxq->stats.rx_bytes;
+-		oerrors += txq->stats.tx_dropped;
++		oerrors += txq->stats.tx_dropped +
++			rte_atomic_load_explicit(&txq->stats.owner_errs, rte_memory_order_relaxed);
+ 		fd = process_private->rxq_xsk_fds[i];
+ 		ret = fd >= 0 ? getsockopt(fd, SOL_XDP, XDP_STATISTICS,
+ 					   &xdp_stats, &optlen) : -1;
+@@ -1258,6 +1544,11 @@ eth_dev_close(struct rte_eth_dev *dev)
+ 	 */
+ 	rte_free(internals->tx_queues);
+ 	rte_free(internals->rx_queues);
++	rte_free(internals->funnel_targets);
++	internals->tx_queues = NULL;
++	internals->rx_queues = NULL;
++	internals->funnel_targets = NULL;
++	internals->queue_cnt = 0;
+ 
+ 	/*
+ 	 * MAC is not allocated dynamically, setting it to NULL would prevent
+@@ -1998,10 +2289,15 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 		 * FILL/COMP rings; later members reuse the owner's.
+ 		 */
+ 		/* Runtime owner (refills FILL, recycles COMP in af_xdp_rx_zc):
+-		 * the UMEM creator. Ring mount + initial FILL is done by the
+-		 * creator.
++		 * tx_funnel=0 -> the UMEM creator; tx_funnel=1 -> the funnel target
++		 * (same core as TX emission, avoids cross-core cacheline bouncing).
++		 * Ring mount + initial FILL is still done by the creator.
+ 		 */
+-		rxq->fill_owner = reserve_before;
++		if (internals->tx_funnel)
++			rxq->fill_owner = af_xdp_funnel_is_owner(internals,
++					(int)(rxq - internals->rx_queues));
++		else
++			rxq->fill_owner = reserve_before;
+ 		if (reserve_before) {
+ 			rxq->umem->fill = rxq->fq;
+ 			rxq->umem->comp = rxq->cq;
+@@ -2041,7 +2337,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 	}
+ 
+ 	cfg.rx_size = ring_size;
+-	cfg.tx_size = ring_size;
++	/* tx_funnel=1 doubles only the target's TX ring (it carries M-way TX) to
++	 * cut reserve-failure retries; non-target sockets keep the normal size.
++	 */
++	cfg.tx_size = (internals->tx_funnel &&
++		       af_xdp_funnel_is_target(internals,
++				(int)(rxq - internals->rx_queues))) ?
++			ring_size * 2 : ring_size;
+ 	cfg.libbpf_flags = 0;
+ 	cfg.xdp_flags = internals->mode_flag;
+ 	cfg.bind_flags = 0;
+@@ -2054,6 +2356,12 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 	cfg.bind_flags |= XDP_USE_NEED_WAKEUP;
+ #endif
+ 
++	/* XDP_USE_SG is intentionally not bound: the data path handles one
++	 * descriptor per packet (no XDP_PKT_CONTD). Multi-buffer frames are
++	 * dropped by the kernel on redirect to these sockets instead of being
++	 * delivered as several descriptors.
++	 */
++
+ 	/* Disable libbpf from loading XDP program */
+ 	if (internals->use_cni || internals->use_pinned_map)
+ 		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
+@@ -2219,8 +2527,8 @@ eth_rx_queue_setup(struct rte_eth_dev *dev,
+ 
+ 	rxq = &internals->rx_queues[rx_queue_id];
+ 
+-	AF_XDP_LOG_LINE(INFO, "Set up rx queue, rx queue id: %d, xsk queue id: %d",
+-		   rx_queue_id, rxq->xsk_queue_idx);
++	AF_XDP_LOG_LINE(INFO, "Set up rx queue, rx queue id: %d, xsk queue id: %d, xsk map key: %d",
++		   rx_queue_id, rxq->xsk_queue_idx, rxq->xsk_map_key);
+ 
+ #ifndef XDP_UMEM_UNALIGNED_CHUNK_FLAG
+ 	uint32_t buf_size, data_size;
+@@ -2278,6 +2586,11 @@ eth_tx_queue_setup(struct rte_eth_dev *dev,
+ 	/* Same-queue TX/RX: TX reuses the paired RX socket/umem. */
+ 	txq->umem = internals->rx_queues[tx_queue_id].umem;
+ 
++	/* -1 = no core has emitted on this queue yet (array is zero-init'd). */
++	rte_atomic_store_explicit(&txq->owner_lcore, -1, rte_memory_order_relaxed);
++	txq->funnel_target = false;
++	txq->owner_err_logged = false;
++
+ 	dev->data->tx_queues[tx_queue_id] = txq;
+ 	return 0;
+ }
+@@ -2532,7 +2845,8 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 		 int *queue_cnt, int *shared_umem, char *prog_path,
+ 		 int *busy_budget, int *force_copy, int *use_cni,
+ 		 int *use_pinned_map, char *dp_path, uint32_t *xdp_mode,
+-		 int *rx_hw_queues, int *socks_per_queue)
++		 int *rx_hw_queues, int *socks_per_queue,
++		 int *tx_funnel, int *funnel_cores)
+ {
+ 	int ret;
+ 
+@@ -2609,6 +2923,20 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 		goto free_kvlist;
+ 	}
+ 
++	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_TX_FUNNEL_ARG,
++				 &parse_integer_arg, tx_funnel);
++	if (ret < 0 || *tx_funnel < 0 || *tx_funnel > 1) {
++		ret = -EINVAL;
++		goto free_kvlist;
++	}
++
++	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_FUNNEL_CORES_ARG,
++				 &parse_integer_arg, funnel_cores);
++	if (ret < 0 || *funnel_cores < 0) {
++		ret = -EINVAL;
++		goto free_kvlist;
++	}
++
+ free_kvlist:
+ 	rte_kvargs_free(kvlist);
+ 	return ret;
+@@ -2650,7 +2978,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 	       const char *prog_path, int busy_budget, int force_copy,
+ 	       int use_cni, int use_pinned_map, const char *dp_path,
+ 	       uint32_t xdp_mode, int rx_hw_queues,
+-	       int socks_per_queue)
++		       int socks_per_queue, int tx_funnel, int funnel_cores)
+ {
+ 	const char *name = rte_vdev_device_name(dev);
+ 	const unsigned int numa_node = dev->device.numa_node;
+@@ -2809,6 +3137,121 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 			internals->per_queue_socks, ETH_AF_XDP_MAX_HASH_BUCKETS,
+ 			ETH_AF_XDP_MAX_HASH_BUCKETS);
+ 
++	/* TX funnel (tx_funnel=1): each core's TX converges to one target socket
++	 * in its poll block, cutting per-hw-TXQ-lock contention (copy mode
++	 * __dev_direct_xmit txq->_xmit_lock). Legacy mode (queues-per-core
++	 * divisible by sockets-per-queue) = one target per hw queue; generalized
++	 * mode (not divisible) = one target per core, one COMP owner per group.
++	 * Illegal cases warn-and-degrade, never fail probe.
++	 */
++	internals->tx_funnel = false;
++	internals->funnel_generalized = false;
++	internals->funnel_target_cnt = 0;
++	internals->funnel_k = 0;
++	/* Forward core count is derived from EAL lcore count:
++	 * rte_lcore_count() - 1 (the main core doesn't forward; --nb-cores isn't
++	 * visible to the PMD).
++	 */
++	internals->nb_cores = (int)rte_lcore_count() - 1;
++	if (funnel_cores > 0) {
++		/* Optional override when --nb-cores != rte_lcore_count()-1. */
++		internals->nb_cores = funnel_cores;
++		AF_XDP_LOG_LINE(INFO,
++			"tx_funnel: forward core count explicitly set to %d via devarg"
++			" (auto-derived: %d)",
++			funnel_cores, (int)rte_lcore_count() - 1);
++	}
++	if (internals->nb_cores <= 0)
++		internals->nb_cores = 1;
++	if (tx_funnel) {
++		const int cores = internals->nb_cores;
++		int queues_per_core = 0;
++
++		if (!internals->multi_hw_queue) {
++			AF_XDP_LOG_LINE(ERR,
++				"tx_funnel=1 requires multi-hw-queue mode (rx_hw_queues>1), current hw_queues=1, disabled");
++		} else if (internals->per_queue_socks <= 1) {
++			AF_XDP_LOG_LINE(ERR,
++				"tx_funnel=1 requires socks_per_queue>1 (socks_per_queue=1 has no TX contention), disabled");
++		} else if (cores <= 0 || cores > queue_cnt) {
++			AF_XDP_LOG_LINE(WARNING,
++				"tx_funnel=1: forward core count (%d) invalid (must be 1..queue_count=%d); "
++				"TX funnel disabled",
++				cores, queue_cnt);
++		} else if (queue_cnt % cores != 0) {
++			/* Per-core queue count must be integral; a misaligned target
++			 * would be written by multiple cores.
++			 */
++			AF_XDP_LOG_LINE(WARNING,
++				"tx_funnel=1: queue_count(%d) not divisible by forward core count (%d); "
++				"TX funnel disabled (fall back to same-queue TX fan-out)",
++				queue_cnt, cores);
++		} else {
++			queues_per_core = queue_cnt / cores;
++			if (queues_per_core % internals->per_queue_socks != 0) {
++				/* generalized: one target per core */
++				internals->funnel_generalized = true;
++				internals->funnel_target_cnt = cores;
++				if (queues_per_core < internals->rx_hw_queues)
++					AF_XDP_LOG_LINE(WARNING,
++						"tx_funnel=1: %d queues per core < hw queues %d; "
++						"RX cannot cover all hw queues per core, "
++						"some cores may miss traffic on certain queues",
++						queues_per_core, internals->rx_hw_queues);
++			} else {
++				/* legacy: one target per hw queue, block = socks-per-queue */
++				internals->funnel_target_cnt = internals->rx_hw_queues;
++			}
++			internals->funnel_k = queues_per_core;
++		}
++
++		if (internals->funnel_target_cnt > 0) {
++			const int stride = internals->funnel_generalized ?
++				internals->funnel_k : internals->per_queue_socks;
++
++			internals->funnel_targets = rte_malloc_socket(NULL,
++					sizeof(int) * internals->funnel_target_cnt,
++					0, numa_node);
++			if (internals->funnel_targets == NULL) {
++				AF_XDP_LOG_LINE(ERR,
++					"tx_funnel=1 failed to allocate target table, disabled");
++				internals->funnel_target_cnt = 0;
++			} else if (af_xdp_funnel_solve(internals,
++						internals->funnel_target_cnt,
++						stride, internals->funnel_targets) != 0) {
++				AF_XDP_LOG_LINE(ERR,
++					"tx_funnel=1 greedy target solve has no solution"
++					" (hw_queues=%d, socks_per_queue=%d, cores=%d, queues_per_core=%d), disabled",
++					internals->rx_hw_queues,
++					internals->per_queue_socks,
++					cores, queues_per_core);
++				rte_free(internals->funnel_targets);
++				internals->funnel_targets = NULL;
++				internals->funnel_generalized = false;
++				internals->funnel_target_cnt = 0;
++			} else {
++				char targets[128];
++				int off = 0, idx;
++
++				internals->tx_funnel = true;
++				for (idx = 0; idx < internals->funnel_target_cnt &&
++					    off < (int)(sizeof(targets) - 1); idx++)
++					off += snprintf(targets + off,
++							sizeof(targets) - off,
++							"%s%u", off ? " " : "",
++							(unsigned int)internals->funnel_targets[idx]);
++				AF_XDP_LOG_LINE(INFO,
++					"TX funnel solved (%s): target sockets [%s] "
++					"(cores=%d, queues_per_core=%d, hw_queues=%d, socks_per_queue=%d)",
++					internals->funnel_generalized ?
++						"generalized" : "legacy",
++					targets, cores, queues_per_core,
++					internals->rx_hw_queues,
++					internals->per_queue_socks);
++			}
++		}
++	}
++
+ 	internals->shared_umem = shared_umem;
+ 	internals->force_copy = force_copy;
+ 	internals->use_cni = use_cni;
+@@ -2876,6 +3319,7 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 		AF_XDP_LOG_LINE(ERR, "Failed to allocate memory for tx queues.");
+ 		goto err_free_rx;
+ 	}
++
+ 	for (i = 0; i < queue_cnt; i++) {
+ 		internals->tx_queues[i].pair = &internals->rx_queues[i];
+ 		internals->rx_queues[i].pair = &internals->tx_queues[i];
+@@ -2981,6 +3425,10 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ err_free_rx:
+ 	rte_free(internals->rx_queues);
+ err_free_internals:
++	/* funnel_targets is a separate allocation; free it on every error path
++	 * (all gotos reach here; NULL-safe when not yet allocated).
++	 */
++	rte_free(internals->funnel_targets);
+ 	rte_free(internals);
+ 	return NULL;
+ }
+@@ -3093,6 +3541,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 	char dp_path[PATH_MAX] = {'\0'};
+ 	int rx_hw_queues = 1;
+ 	int socks_per_queue = 0;
++	int tx_funnel = 0;
++	int funnel_cores = 0;
+ 	struct rte_eth_dev *eth_dev = NULL;
+ 	const char *name = rte_vdev_device_name(dev);
+ 
+@@ -3137,7 +3587,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 			     &xsk_queue_cnt, &shared_umem, prog_path,
+ 			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
+ 			     dp_path, &xdp_mode, &rx_hw_queues,
+-			     &socks_per_queue) < 0) {
++			     &socks_per_queue, &tx_funnel, &funnel_cores) < 0) {
+ 		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
+ 		return -EINVAL;
+ 	}
+@@ -3211,7 +3661,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 				 xsk_queue_cnt, shared_umem, prog_path,
+ 				 busy_budget, force_copy, use_cni, use_pinned_map,
+ 				 dp_path, xdp_mode, rx_hw_queues,
+-				 socks_per_queue);
++				 socks_per_queue, tx_funnel, funnel_cores);
+ 	if (eth_dev == NULL) {
+ 		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
+ 		return -1;
+@@ -3277,4 +3727,6 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+ 			      "dp_path=<string> "
+ 			      "mode=<string> "
+ 			      "rx_hw_queues=<int> "
+-			      "socks_per_queue=<int> ");
++		      "socks_per_queue=<int> "
++		      "tx_funnel=<int> "
++		      "funnel_cores=<int> ");
+-- 
+2.56.0.windows.4
+
