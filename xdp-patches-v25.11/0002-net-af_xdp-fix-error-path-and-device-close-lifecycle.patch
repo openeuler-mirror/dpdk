@@ -1,0 +1,236 @@
+From e082553330dfbdcd28b69b09fbad9dfd7e28ccc0 Mon Sep 17 00:00:00 2001
+From: sxdtsj <liding37@huawei.com>
+Date: Tue, 1 Dec 2026 16:40:35 +0800
+Subject: [PATCH 2/7] net/af_xdp: fix error-path and device-close lifecycle
+
+Several error paths left dangling state or returned success:
+
+- xsk_configure: on failure, clear rxq->xsk/umem and txq->umem so
+  eth_dev_close (which keys off rxq->umem == NULL) skips the failed
+  queue instead of double-freeing; out_xsk falls through out_umem, so
+  the refcnt is decremented exactly once on both paths. Set ret on the
+  xsks_map insert, CNI fd receive and pinned-map retrieval failures,
+  which previously returned 0 after goto out_xsk.
+- load_custom_xdp_prog: close the bpf object when xsks_map is missing
+  or attaching the program fails, instead of leaking it.
+- eth_dev_close: skip unconfigured queues with continue (break stopped
+  at the first NULL and leaked the rest); free the rx/tx queue arrays
+  as a whole outside the loop (they are one rte_zmalloc'd block, so
+  freeing individual elements was invalid); detach the XDP program
+  before deleting sockets/umem so a leftover program cannot redirect
+  into freed objects.
+- af_xdp_tx_zc: drop mbufs with a NULL/stale pool, reject packets
+  larger than UINT16_MAX or the local buffer tailroom, and always use
+  goto out (tx_burst prefix semantics: a continue would double-free or
+  misalign the caller-owned tail).
+- probe: force busy_budget=0 for use_cni/use_pinned_map, where busy
+  poll is not enabled and recvfrom is disabled, so the poll() branch is
+  taken instead of a never-waking busy loop.
+
+Also enrich the socket-creation failure log with errno and config.
+
+Signed-off-by: sxdtsj <liding37@huawei.com>
+---
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 77 ++++++++++++++++++++++++-----
+ 1 file changed, 65 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
+index 4b08231ac6..dac75373c2 100644
+--- a/drivers/net/af_xdp/rte_eth_af_xdp.c
++++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
+@@ -638,22 +638,43 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	for (i = 0; i < nb_pkts; i++) {
+ 		mbuf = bufs[i];
+ 
++		/* Drop mbufs with a NULL/stale pool (defensive); must goto out, not
++		 * continue, since tx_burst uses prefix semantics (caller frees the
++		 * tail after the returned count).
++		 */
++		if (unlikely(mbuf == NULL || mbuf->pool == NULL))
++			goto out;
++
+ 		if (mbuf->pool == umem->mb_pool) {
++			/* Same UMEM: zero-copy direct send. */
+ 			desc = reserve_and_fill(txq, mbuf, umem, NULL);
+ 			if (!desc) {
+ 				kick_tx(txq, cq);
+ 				desc = reserve_and_fill(txq, mbuf, umem, NULL);
++				/* Unsent mbuf stays owned by the caller; never free it here. */
+ 				if (!desc)
+ 					goto out;
+ 			}
+-
+ 			tx_bytes += desc->len;
+ 			count++;
+ 		} else {
++			/* Foreign mbuf: copy into a local umem buffer before sending. */
++			if (unlikely(mbuf->pkt_len > UINT16_MAX))
++				goto out;
++
+ 			local_mbuf = rte_pktmbuf_alloc(umem->mb_pool);
+ 			if (!local_mbuf)
++				/* Pool exhausted: must goto out, not free(mbuf)+continue
++				 * (prefix contract; a skip would double-free the tail).
++				 */
+ 				goto out;
+ 
++			if (unlikely(mbuf->pkt_len > rte_pktmbuf_tailroom(local_mbuf))) {
++				/* Same as above: continue would misalign the tail. */
++				rte_pktmbuf_free(local_mbuf);
++				goto out;
++			}
++
+ 			desc = reserve_and_fill(txq, local_mbuf, umem, &pkt);
+ 			if (!desc) {
+ 				rte_pktmbuf_free(local_mbuf);
+@@ -1090,30 +1111,36 @@ eth_dev_close(struct rte_eth_dev *dev)
+ 	AF_XDP_LOG_LINE(INFO, "Closing AF_XDP ethdev on numa socket %u",
+ 		rte_socket_id());
+ 
++	/* Detach XDP before deleting sockets/umem: a leftover program would
++	 * redirect into freed objects (oops) if lcores are still running.
++	 */
++	if (remove_xdp_program(internals) != 0)
++		AF_XDP_LOG_LINE(ERR, "Error while removing XDP program.");
++
+ 	for (i = 0; i < internals->queue_cnt; i++) {
+ 		rxq = &internals->rx_queues[i];
+ 		if (rxq->umem == NULL)
+-			break;
++			continue;
++
+ 		xsk_socket__delete(rxq->xsk);
+ 
+ 		if (rte_atomic_fetch_sub_explicit(&rxq->umem->refcnt, 1,
+ 				rte_memory_order_acquire) - 1 == 0)
+ 			xdp_umem_destroy(rxq->umem);
+-
+-		/* free pkt_tx_queue */
+-		rte_free(rxq->pair);
+-		rte_free(rxq);
+ 	}
+ 
++	/* rx_queues/tx_queues are one rte_zmalloc'd array; free them as a whole
++	 * outside the loop (freeing one element would be use-after-free).
++	 */
++	rte_free(internals->tx_queues);
++	rte_free(internals->rx_queues);
++
+ 	/*
+ 	 * MAC is not allocated dynamically, setting it to NULL would prevent
+ 	 * from releasing it in rte_eth_dev_release_port.
+ 	 */
+ 	dev->data->mac_addrs = NULL;
+ 
+-	if (remove_xdp_program(internals) != 0)
+-		AF_XDP_LOG_LINE(ERR, "Error while removing XDP program.");
+-
+ 	if (internals->shared_umem) {
+ 		struct internal_list *list;
+ 
+@@ -1419,6 +1446,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+ 	*map = bpf_object__find_map_by_name(obj, "xsks_map");
+ 	if (!*map) {
+ 		AF_XDP_LOG_LINE(ERR, "Failed to find xsks_map in %s", prog_path);
++		bpf_object__close(obj);
+ 		return -1;
+ 	}
+ 
+@@ -1428,6 +1456,7 @@ load_custom_xdp_prog(const char *prog_path, int if_index, struct bpf_map **map,
+ 	if (ret) {
+ 		AF_XDP_LOG_LINE(ERR, "Failed to set prog fd %d on interface",
+ 				prog_fd);
++		bpf_object__close(obj);
+ 		return -1;
+ 	}
+ 
+@@ -1805,17 +1834,25 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 		cfg.libbpf_flags |= XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD;
+ 	}
+ 
+-	if (internals->shared_umem)
++	if (internals->shared_umem) {
++		/* Same-queue TX/RX: RX socket reuses the paired TX queue's TX ring. */
+ 		ret = create_shared_socket(&rxq->xsk, internals->if_name,
+ 				rxq->xsk_queue_idx, rxq->umem->umem, &rxq->rx,
+ 				&txq->tx, &rxq->fq, &rxq->cq, &cfg);
+-	else
++	} else {
+ 		ret = xsk_socket__create(&rxq->xsk, internals->if_name,
+ 				rxq->xsk_queue_idx, rxq->umem->umem, &rxq->rx,
+ 				&txq->tx, &cfg);
++	}
+ 
+ 	if (ret) {
+-		AF_XDP_LOG_LINE(ERR, "Failed to create xsk socket.");
++		AF_XDP_LOG_LINE(ERR,
++			"Failed to create xsk socket. ret=%d errno=%d (%s) "
++			"queue_idx=%d rx_size=%u tx_size=%u bind_flags=0x%x "
++			"shared_umem=%d force_copy=%d",
++			ret, errno, strerror(errno), rxq->xsk_queue_idx,
++			cfg.rx_size, cfg.tx_size, cfg.bind_flags,
++			internals->shared_umem, internals->force_copy);
+ 		goto out_umem;
+ 	}
+ 
+@@ -1837,6 +1874,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 					  &rxq->xsk_queue_idx, &fd, 0);
+ 		if (err) {
+ 			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
++			ret = -EINVAL;
+ 			goto out_xsk;
+ 		}
+ 	}
+@@ -1849,6 +1887,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 			map_fd = uds_get_xskmap_fd(internals->if_name, internals->dp_path);
+ 			if (map_fd < 0) {
+ 				AF_XDP_LOG_LINE(ERR, "Failed to receive xskmap fd from AF_XDP Device Plugin");
++				ret = -EINVAL;
+ 				goto out_xsk;
+ 			}
+ 		} else {
+@@ -1856,6 +1895,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 			err = get_pinned_map(internals->dp_path, &map_fd);
+ 			if (err < 0 || map_fd < 0) {
+ 				AF_XDP_LOG_LINE(ERR, "Failed to retrieve pinned map fd");
++				ret = -EINVAL;
+ 				goto out_xsk;
+ 			}
+ 		}
+@@ -1863,6 +1903,7 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 		err = update_xskmap(rxq->xsk, map_fd, rxq->xsk_queue_idx);
+ 		if (err) {
+ 			AF_XDP_LOG_LINE(ERR, "Failed to insert xsk in map.");
++			ret = -EINVAL;
+ 			goto out_xsk;
+ 		}
+ 
+@@ -1881,6 +1922,13 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ out_umem:
+ 	if (rte_atomic_fetch_sub_explicit(&rxq->umem->refcnt, 1, rte_memory_order_acquire) - 1 == 0)
+ 		xdp_umem_destroy(rxq->umem);
++	/* Clear pointers so eth_dev_close (which keys off rxq->umem == NULL)
++	 * skips this failed queue instead of double-freeing. out_xsk falls
++	 * through here, so refcnt is decremented exactly once on both paths.
++	 */
++	rxq->xsk = NULL;
++	rxq->umem = NULL;
++	txq->umem = NULL;
+ 
+ 	return ret;
+ }
+@@ -2644,6 +2692,11 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 
+ 	busy_budget = busy_budget == -1 ? ETH_AF_XDP_DFLT_BUSY_BUDGET :
+ 					busy_budget;
++	/* CNI/pinned-map modes don't enable busy poll, so force busy_budget=0 to
++	 * take the poll() branch (recvfrom is disabled there and would never wake).
++	 */
++	if (use_cni || use_pinned_map)
++		busy_budget = 0;
+ 
+ 	eth_dev = init_internals(dev, if_name, xsk_start_queue_idx,
+ 				 xsk_queue_cnt, shared_umem, prog_path,
+-- 
+2.56.0.windows.4
+
