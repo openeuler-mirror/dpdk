@@ -1243,6 +1243,16 @@ static uint64_t hinic3_rx_csum(uint16_t csum_err, struct hinic3_rxq *rxq)
 	if (unlikely(csum_err & HINIC3_RX_CSUM_HW_CHECK_NONE))
 		return HINIC3_PKT_RX_IP_CKSUM_UNKNOWN;
 
+	/*
+	 * Compact CQE reports an L3/L4 checksum error but cannot tell which
+	 * layer is wrong: it is still a checksum error, count it and report
+	 * the result as unknown.
+	 */
+	if (unlikely(csum_err == HINIC3_RX_CSUM_L3_L4_ERR)) {
+		rxq->rxq_stats.csum_errors++;
+		return HINIC3_PKT_RX_IP_CKSUM_UNKNOWN;
+	}
+
 	flags = 0;
 
 	/* IP checksum error */
@@ -1543,7 +1553,7 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 		checksum_err = 0;
 		switch (compact_cqe.checksum_err) {
 			case HINIC3_RX_COMPACT_L3_L4_CSUM_ERROR:
-				checksum_err = HINIC3_RX_CSUM_IP_CSUM_ERR;
+				checksum_err = HINIC3_RX_CSUM_L3_L4_ERR;
 				break;
 			case HINIC3_RX_COMPACT_CSUM_OTHER_ERROR:
 				checksum_err = HINIC3_RX_CSUM_IPSU_OTHER_ERR;
@@ -1907,7 +1917,7 @@ u16 hinic3_recv_pkts_sep_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, 
 		checksum_err = 0;
 		switch (compact_cqe.checksum_err) {
 		case HINIC3_RX_COMPACT_L3_L4_CSUM_ERROR:
-			checksum_err = HINIC3_RX_CSUM_IP_CSUM_ERR;
+			checksum_err = HINIC3_RX_CSUM_L3_L4_ERR;
 			break;
 		case HINIC3_RX_COMPACT_CSUM_OTHER_ERROR:
 			checksum_err = HINIC3_RX_CSUM_IPSU_OTHER_ERR;
