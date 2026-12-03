@@ -1,0 +1,345 @@
+From 519f3517e3b070331e4cff94bc7d31c948b153fa Mon Sep 17 00:00:00 2001
+From: sxdtsj <liding37@huawei.com>
+Date: Tue, 1 Dec 2026 16:54:50 +0800
+Subject: [PATCH 5/7] net/af_xdp: add multi-hw-queue interleaved steering
+
+Add the rx_hw_queues device argument (N) to spread queue_count sockets
+across N hardware queues starting at start_queue, M = queue_count / N
+sockets per queue (or explicit socks_per_queue). Socket i binds hardware
+queue S + i%N and registers xsk_map_key = i, matching the XDP inner-hash
+key (q - S) + (hash % M) * N, so traffic on each hardware queue is
+distributed across its M sockets by the custom program.
+
+Each hardware-queue group builds a dedicated mempool and UMEM (sharing
+one pool across groups would corrupt it); the group's first socket
+creates the UMEM and the rest reuse it by xsk_queue_idx. Force
+shared_umem, validate queue_count divisibility and the NIC queue range,
+and log the interleaved map.
+
+Signed-off-by: sxdtsj <liding37@huawei.com>
+---
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 186 +++++++++++++++++++++++-----
+ 1 file changed, 158 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
+index 1574105aa4..6661de9a47 100644
+--- a/drivers/net/af_xdp/rte_eth_af_xdp.c
++++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
+@@ -257,6 +257,7 @@ umem_comp_ring(struct xsk_umem_info *umem, struct xsk_ring_cons *local_cq)
+ #define ETH_AF_XDP_USE_PINNED_MAP_ARG	"use_pinned_map"
+ #define ETH_AF_XDP_DP_PATH_ARG			"dp_path"
+ #define ETH_AF_XDP_MODE_ARG				"mode"
++#define ETH_AF_XDP_RX_HW_QUEUES_ARG		"rx_hw_queues"
+ #define ETH_AF_XDP_SOCKS_PER_QUEUE_ARG		"socks_per_queue"
+ 
+ /* Define different modes for af_xdp prog to attach */
+@@ -290,6 +291,7 @@ static const char * const valid_arguments[] = {
+ 	ETH_AF_XDP_USE_PINNED_MAP_ARG,
+ 	ETH_AF_XDP_DP_PATH_ARG,
+ 	ETH_AF_XDP_MODE_ARG,
++	ETH_AF_XDP_RX_HW_QUEUES_ARG,
+ 	ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
+ 	NULL
+ };
+@@ -1410,6 +1412,35 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 	}
+ 
+ 	if (umem == NULL) {
++		/* multi-hw: each group builds a dedicated pool; the group's first
++		 * socket creates the UMEM, later sockets reuse it via xsk_queue_idx.
++		 * (Reusing one shared pool across groups would corrupt the pool.)
++		 */
++		if (internals->multi_hw_queue) {
++			char pool_name[RTE_MEMPOOL_NAMESIZE];
++
++			snprintf(pool_name, sizeof(pool_name), "afxdp_rx_mp_%d_%d",
++				 internals->if_index, rxq->xsk_queue_idx);
++			/* cache_size = RTE_CACHE_LINE_SIZE (128 on ARM64, 64 on x86).
++			 * Keep the per-lcore cache modest: with the funnel most packets
++			 * are freed cross-group, so a large cache strands buffers on
++			 * foreign cores and starves the owner's bulk allocations. The
++			 * FILL refill policy (break on alloc failure) is what keeps the
++			 * shared pool from being drained; cache_size is a secondary knob.
++			 */
++			mb_pool = rte_pktmbuf_pool_create(pool_name,
++					ETH_AF_XDP_NUM_BUFFERS,
++					RTE_CACHE_LINE_SIZE, 0,
++					RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
++			if (mb_pool == NULL) {
++				AF_XDP_LOG_LINE(ERR,
++					"Failed to create RX mempool %s: %s (rte_errno=%d)",
++					pool_name, rte_strerror(rte_errno), rte_errno);
++				return NULL;
++			}
++			rxq->mb_pool = mb_pool;
++		}
++
+ 		usr_config.frame_size =
+ 			rte_mempool_calc_obj_size(mb_pool->elt_size,
+ 						  mb_pool->flags, NULL);
+@@ -1422,6 +1453,13 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 					  rte_socket_id());
+ 		if (umem == NULL) {
+ 			AF_XDP_LOG_LINE(ERR, "Failed to allocate umem info");
++			/* Roll back the driver-built per-group pool created above
++			 * (multi-hw mode); user-supplied pools are not owned here.
++			 */
++			if (internals->multi_hw_queue) {
++				rte_mempool_free(mb_pool);
++				rxq->mb_pool = NULL;
++			}
+ 			return NULL;
+ 		}
+ 
+@@ -1475,7 +1513,10 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 				usr_config.fill_size, usr_config.comp_size);
+ 
+ 		if (internals->shared_umem) {
+-			if (internals->per_queue_socks > 1) {
++			if (internals->multi_hw_queue) {
++				/* multi-hw: per_queue_socks sockets share one UMEM. */
++				umem->max_xsks = internals->per_queue_socks;
++			} else if (internals->per_queue_socks > 1) {
+ 				/* single-queue multi-socket: queue_cnt sockets share one UMEM. */
+ 				umem->max_xsks = internals->queue_cnt;
+ 			} else {
+@@ -2491,7 +2532,7 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 		 int *queue_cnt, int *shared_umem, char *prog_path,
+ 		 int *busy_budget, int *force_copy, int *use_cni,
+ 		 int *use_pinned_map, char *dp_path, uint32_t *xdp_mode,
+-		 int *socks_per_queue)
++		 int *rx_hw_queues, int *socks_per_queue)
+ {
+ 	int ret;
+ 
+@@ -2554,6 +2595,13 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 	if (ret < 0)
+ 		goto free_kvlist;
+ 
++	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_RX_HW_QUEUES_ARG,
++				 &parse_integer_arg, rx_hw_queues);
++	if (ret < 0 || *rx_hw_queues <= 0) {
++		ret = -EINVAL;
++		goto free_kvlist;
++	}
++
+ 	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
+ 				 &parse_integer_arg, socks_per_queue);
+ 	if (ret < 0 || *socks_per_queue < 0) {
+@@ -2601,7 +2649,8 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 	       int start_queue_idx, int queue_cnt, int shared_umem,
+ 	       const char *prog_path, int busy_budget, int force_copy,
+ 	       int use_cni, int use_pinned_map, const char *dp_path,
+-	       uint32_t xdp_mode, int socks_per_queue)
++	       uint32_t xdp_mode, int rx_hw_queues,
++	       int socks_per_queue)
+ {
+ 	const char *name = rte_vdev_device_name(dev);
+ 	const unsigned int numa_node = dev->device.numa_node;
+@@ -2634,33 +2683,59 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 		goto err_free_internals;
+ 	}
+ #endif
+-	internals->rx_hw_queues = 1;
+-	internals->multi_hw_queue = false;
++	internals->rx_hw_queues = rx_hw_queues;
++	internals->multi_hw_queue = rx_hw_queues > 1;
+ 
+-	/* Single-queue multi-socket (explicit socks_per_queue>0) shares one UMEM,
+-	 * so force shared_umem. Bare queue_count stays upstream 1:1 (independent
+-	 * UMEM per socket).
++	/* Multi-hw groups and single-queue multi-socket (explicit socks_per_queue>0)
++	 * both share one UMEM per group, so force shared_umem. Bare queue_count
++	 * stays upstream 1:1 (independent UMEM per socket).
+ 	 */
+-	if (socks_per_queue > 0 && queue_cnt > 1) {
++	if (internals->multi_hw_queue ||
++	    (socks_per_queue > 0 && queue_cnt > 1)) {
+ #ifndef ETH_AF_XDP_SHARED_UMEM
+-		AF_XDP_LOG_LINE(ERR, "Shared UMEM required for multi-socket "
+-				"single-queue mode. Check kernel and libbpf version");
++		AF_XDP_LOG_LINE(ERR, "Shared UMEM required for multi-hw-queue or "
++				"multi-socket single-queue mode. "
++				"Check kernel and libbpf version");
+ 		goto err_free_internals;
+ #else
+ 		shared_umem = 1;
+ #endif
+ 	}
+ 
+-	/* rx_hw_queues==1: explicit socks_per_queue = single-queue multi-socket
+-	 * (M == queue_cnt); otherwise upstream 1:1 (M=1).
++	/* Compute M: multi-hw = socks_per_queue (or queue_cnt/rx_hw_queues);
++	 * single-queue = queue_cnt.
+ 	 */
+-	if (socks_per_queue > 0 && socks_per_queue != queue_cnt) {
+-		AF_XDP_LOG_LINE(ERR,
+-			"with rx_hw_queues=1, socks_per_queue(%d) must equal queue_count(%d)",
+-			socks_per_queue, queue_cnt);
+-		goto err_free_internals;
++	if (internals->multi_hw_queue) {
++		if (socks_per_queue > 0) {
++			if (queue_cnt / socks_per_queue != rx_hw_queues ||
++			    queue_cnt % socks_per_queue != 0) {
++				AF_XDP_LOG_LINE(ERR,
++					"queue_count(%d) != rx_hw_queues(%d) * socks_per_queue(%d)",
++					queue_cnt, rx_hw_queues, socks_per_queue);
++				goto err_free_internals;
++			}
++			internals->per_queue_socks = socks_per_queue;
++		} else {
++			if (queue_cnt % rx_hw_queues != 0) {
++				AF_XDP_LOG_LINE(ERR,
++					"queue_count(%d) must be divisible by rx_hw_queues(%d)",
++					queue_cnt, rx_hw_queues);
++				goto err_free_internals;
++			}
++			internals->per_queue_socks = queue_cnt / rx_hw_queues;
++		}
++	} else {
++		/* rx_hw_queues==1: explicit socks_per_queue = single-queue multi-socket
++		 * (M == queue_cnt); otherwise upstream 1:1 (M=1).
++		 */
++		if (socks_per_queue > 0 && socks_per_queue != queue_cnt) {
++			AF_XDP_LOG_LINE(ERR,
++				"with rx_hw_queues=1, socks_per_queue(%d) must equal queue_count(%d)",
++				socks_per_queue, queue_cnt);
++			goto err_free_internals;
++		}
++		internals->per_queue_socks = (socks_per_queue > 0) ? socks_per_queue : 1;
+ 	}
+-	internals->per_queue_socks = (socks_per_queue > 0) ? socks_per_queue : 1;
+ 
+ 	/* use_cni/use_pinned_map registers by queue_id, collapsing keys when many
+ 	 * sockets share one hw queue; reject those topologies.
+@@ -2707,6 +2782,22 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 		goto err_free_internals;
+ 	}
+ 
++	/* Multi-hw-queue interleaving registers xsk_map_key = SW index i, which
++	 * only the custom program's key (hw_queue - start_queue) + sub * N
++	 * matches. The default libbpf program redirects by absolute hw queue
++	 * index, so without a custom program traffic is silently misdirected
++	 * (all sockets when start_queue > 0). Require xdp_prog for multi-hw.
++	 */
++	if (internals->multi_hw_queue &&
++	    strnlen(internals->prog_path, PATH_MAX) == 0) {
++		AF_XDP_LOG_LINE(ERR,
++			"rx_hw_queues=%d (multi-hw-queue interleaving) requires "
++			"xdp_prog=<xdp_gre_steer.o>: the default libbpf program redirects "
++			"by absolute hw queue index and cannot match the interleaved XSK map keys",
++			internals->rx_hw_queues);
++		goto err_free_internals;
++	}
++
+ 	/* Custom XDP hash is 8-bit (256 buckets); warn if M exceeds it. Only
+ 	 * applies when a custom program is loaded.
+ 	 */
+@@ -2754,6 +2845,22 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 		goto err_free_internals;
+ 	}
+ 
++	/* multi-hw: RX occupies N hw queues [start_queue, ...); TX reuses them
++	 * (same-queue TX/RX).
++	 */
++	if (internals->multi_hw_queue) {
++		if (start_queue_idx + internals->rx_hw_queues >
++		    internals->configured_queue_cnt) {
++			AF_XDP_LOG_LINE(ERR,
++				"rx_hw_queues mode: RX needs hw queues [%d, %d], but the NIC "
++				"has %d queues enabled. Increase NIC queues or reduce start_queue/rx_hw_queues.",
++				start_queue_idx,
++				start_queue_idx + internals->rx_hw_queues - 1,
++				internals->configured_queue_cnt);
++			goto err_free_internals;
++		}
++	}
++
+ 	internals->rx_queues = rte_zmalloc_socket(NULL,
+ 					sizeof(struct pkt_rx_queue) * queue_cnt,
+ 					0, numa_node);
+@@ -2780,14 +2887,26 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 			 */
+ 			internals->rx_queues[i].xsk_queue_idx = start_queue_idx;
+ 			internals->rx_queues[i].xsk_map_key = i;
++		} else if (internals->multi_hw_queue) {
++			/* multi-hw interleaved: socket i binds hw queue
++			 * start_queue + i % rx_hw_queues; xsk_map_key = i matches the
++			 * XDP key (hw_queue - start_queue) + sub * rx_hw_queues.
++			 * Same-queue TX via the paired RX socket.
++			 */
++			internals->rx_queues[i].xsk_queue_idx =
++					start_queue_idx + (i % internals->rx_hw_queues);
++			internals->rx_queues[i].xsk_map_key = i;
+ 		} else {
+-			/* Upstream 1:1 (M==1, N==1). Default libbpf program and
+-			 * cni/pinned external maps register by absolute hw queue_id
+-			 * (S+i). A custom program computes key = (q-S)+(hash%M)*N,
+-			 * which is i when M=N=1, so register by relative index i to
+-			 * keep the XDP key isomorphic. probe rejects xdp_prog together
+-			 * with use_cni/use_pinned_map, so prog_path alone identifies
+-			 * the custom case; the extra guards document the intent.
++			/* Upstream 1:1 (one socket per hw queue). Default libbpf
++			 * program and cni/pinned external maps register by absolute
++			 * hw queue_id (start_queue + i). A custom program computes
++			 * key = (hw_queue - start_queue) +
++			 * (hash % socks_per_queue) * rx_hw_queues, which is i when
++			 * socks_per_queue = rx_hw_queues = 1, so register by relative
++			 * index i to keep the XDP key isomorphic. probe rejects
++			 * xdp_prog together with use_cni/use_pinned_map, so prog_path
++			 * alone identifies the custom case; the extra guards document
++			 * the intent.
+ 			 */
+ 			internals->rx_queues[i].xsk_queue_idx = start_queue_idx + i;
+ 			if (strnlen(internals->prog_path, PATH_MAX) &&
+@@ -2805,6 +2924,13 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 			"(start_queue, shared UMEM). This queue must match the hw queue where GRE packets actually land; "
+ 			"otherwise XDP redirect is dropped by the kernel queue_id check, so no packets are received.",
+ 			queue_cnt, start_queue_idx);
++	else if (internals->multi_hw_queue)
++		AF_XDP_LOG_LINE(INFO,
++			"Multi-hw RX interleaved map: %d SW sockets across %d hw queues "
++			"[%d, %d], %d socks/hw queue (xsk_map_key = SW idx).",
++			queue_cnt, internals->rx_hw_queues, start_queue_idx,
++			start_queue_idx + internals->rx_hw_queues - 1,
++			internals->per_queue_socks);
+ 	else
+ 		AF_XDP_LOG_LINE(INFO, "Multi-queue mode: sockets bound to queues %d-%d",
+ 				start_queue_idx, start_queue_idx + queue_cnt - 1);
+@@ -2965,6 +3091,7 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 	int use_pinned_map = 0;
+ 	uint32_t xdp_mode = 0;
+ 	char dp_path[PATH_MAX] = {'\0'};
++	int rx_hw_queues = 1;
+ 	int socks_per_queue = 0;
+ 	struct rte_eth_dev *eth_dev = NULL;
+ 	const char *name = rte_vdev_device_name(dev);
+@@ -3009,7 +3136,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 	if (parse_parameters(kvlist, if_name, &xsk_start_queue_idx,
+ 			     &xsk_queue_cnt, &shared_umem, prog_path,
+ 			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
+-			     dp_path, &xdp_mode, &socks_per_queue) < 0) {
++			     dp_path, &xdp_mode, &rx_hw_queues,
++			     &socks_per_queue) < 0) {
+ 		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
+ 		return -EINVAL;
+ 	}
+@@ -3082,7 +3210,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 	eth_dev = init_internals(dev, if_name, xsk_start_queue_idx,
+ 				 xsk_queue_cnt, shared_umem, prog_path,
+ 				 busy_budget, force_copy, use_cni, use_pinned_map,
+-				 dp_path, xdp_mode, socks_per_queue);
++				 dp_path, xdp_mode, rx_hw_queues,
++				 socks_per_queue);
+ 	if (eth_dev == NULL) {
+ 		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
+ 		return -1;
+@@ -3147,4 +3276,5 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+ 			      "use_pinned_map=<int> "
+ 			      "dp_path=<string> "
+ 			      "mode=<string> "
++			      "rx_hw_queues=<int> "
+ 			      "socks_per_queue=<int> ");
+-- 
+2.56.0.windows.4
+
