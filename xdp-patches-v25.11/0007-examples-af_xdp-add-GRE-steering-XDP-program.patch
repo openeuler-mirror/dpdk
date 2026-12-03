@@ -1,0 +1,523 @@
+From ac3ce4b7c81e2a2c65a6f004a951bbc815da75bb Mon Sep 17 00:00:00 2001
+From: sxdtsj <liding37@huawei.com>
+Date: Tue, 1 Dec 2026 17:02:44 +0800
+Subject: [PATCH 7/7] examples/af_xdp: add GRE steering XDP program
+
+Add xdp_gre_steer, the companion XDP program for the AF_XDP PMD
+multi-socket modes. It parses the outer Eth + IPv4/IPv6 + GRE header and
+the inner payload, hashes the inner quad and redirects to xsks_map with
+the interleaved key (rx_queue - S) + (hash % M) * N, matching the PMD
+software queue layout. Non-GRE, malformed or out-of-range-queue packets
+pass to the kernel stack.
+
+Supported tunnel formats (24 combinations):
+  - L3 GRE: outer IPv4/IPv6 + GRE(0x0800/0x86DD) + inner IPv4/IPv6 + TCP/UDP
+  - L2 GRE: outer IPv4/IPv6 + GRE(0x6558) + inner Eth [+ single 802.1Q VLAN]
+            + inner IPv4/IPv6 + TCP/UDP
+Outer IPv4 is option-less (ihl==5); IPv6 carries no extension headers;
+IPv4 fragments (outer and inner) and GRE ACK/Recur/source-route packets
+pass to the stack. Inner IPv4 options (ihl 5..15) remain supported.
+
+The inner hash defaults to Toeplitz with the standard RSS key
+(HASH_METHOD=1): it has avalanche and stays uniform even when inner
+fields are correlated. A compile-time XOR fold (HASH_METHOD=0) is kept
+as an alternative, but XOR cancels equal/synchronized fields (e.g.
+sport==dport) and skews under such traffic. Address byte order is
+normalized (bpf_ntohl) so Toeplitz matches the standard RSS hash on both
+endiannesses.
+
+The program reads the runtime topology from config_map, written by the
+PMD at load time; the {M,S,N} wire order is pinned by _Static_assert on
+both sides.
+
+SEC("xdp.frags") allows attachment on NICs whose RX rings produce
+multi-buffer frames even at standard MTU (e.g. striding RQ); header
+parsing reads only the linear head and is frags-safe. The PMD never
+binds XDP_USE_SG, so multi-buffer frames are dropped by the kernel on
+redirect to its sockets.
+
+Build with the provided Makefile (clang -target bpf). This is a kernel
+BPF program, not a DPDK application, so it is not wired into meson.
+
+Signed-off-by: sxdtsj <liding37@huawei.com>
+---
+ examples/af_xdp/Makefile        |  30 +++
+ examples/af_xdp/xdp_gre_steer.c | 429 ++++++++++++++++++++++++++++++++
+ 2 files changed, 459 insertions(+)
+ create mode 100644 examples/af_xdp/Makefile
+ create mode 100644 examples/af_xdp/xdp_gre_steer.c
+
+diff --git a/examples/af_xdp/Makefile b/examples/af_xdp/Makefile
+new file mode 100644
+index 0000000000..fbc3bb93b9
+--- /dev/null
++++ b/examples/af_xdp/Makefile
+@@ -0,0 +1,30 @@
++# SPDX-License-Identifier: BSD-3-Clause
++# Build the GRE steering XDP program (xdp_gre_steer.o).
++# Requires clang with BPF target support and libbpf development headers.
++# Adjust the include paths for the target distribution if needed.
++
++CC = clang
++ARCH ?= $(shell uname -m)
++ifeq ($(ARCH),aarch64)
++TARGET_ARCH := arm64
++else ifeq ($(ARCH),x86_64)
++TARGET_ARCH := x86
++else
++TARGET_ARCH := $(ARCH)
++endif
++
++CFLAGS = -O2 -target bpf -g -Wall -Werror \
++	-I/usr/include -I/usr/include/linux -I/usr/include/bpf \
++	-D__TARGET_ARCH_$(TARGET_ARCH)
++
++TARGET = xdp_gre_steer.o
++SRC = xdp_gre_steer.c
++
++.PHONY: all clean
++all: $(TARGET)
++
++$(TARGET): $(SRC)
++	$(CC) $(CFLAGS) -c $(SRC) -o $(TARGET)
++
++clean:
++	rm -f $(TARGET)
+diff --git a/examples/af_xdp/xdp_gre_steer.c b/examples/af_xdp/xdp_gre_steer.c
+new file mode 100644
+index 0000000000..65c7d3322c
+--- /dev/null
++++ b/examples/af_xdp/xdp_gre_steer.c
+@@ -0,0 +1,429 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* xdp_gre_steer.c - XDP GRE inner-quad hash + redirect (IPv4/IPv6, L3/L2 GRE) */
++#include <linux/bpf.h>
++#include <bpf/bpf_helpers.h>
++#include <bpf/bpf_endian.h>
++#include <linux/if_ether.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
++#include <linux/in.h>
++#include <stddef.h>
++
++/* ========== Compile-time constants ========== */
++#define XSKMAP_SIZE  64
++/* Placeholder capacity overwritten to queue_cnt (hw queues * sockets per
++ * queue) before load. Assert positive power-of-two (0 would pass the
++ * power-of-two check but create a zero-capacity map).
++ */
++_Static_assert(XSKMAP_SIZE > 0 &&
++	       (XSKMAP_SIZE & (XSKMAP_SIZE - 1)) == 0,
++	       "XSKMAP_SIZE must be a positive power of two");
++
++/* Hash method compile-time switch: 1 = Toeplitz with the standard RSS key
++ * (default), 0 = XOR fold. Toeplitz is the default because it has avalanche
++ * and stays uniform even when inner fields are correlated; the XOR fold
++ * cancels equal/synchronized fields (e.g. sport==dport) and skews under such
++ * traffic. Switch by editing this value.
++ */
++#define HASH_METHOD  1
++
++/* GRE protocol constants */
++#define GRE_VERSION_MASK  0x0007
++#define GRE_CSUM          0x8000
++#define GRE_KEY           0x2000
++#define GRE_SEQ           0x1000
++#define GRE_ROUTING       0x4000
++#define GRE_SSR           0x0800
++#define GRE_ACK           0x0080
++#define GRE_RECUR         0x0700
++
++/* IPv4 "more fragments" (0x2000) + fragment offset (0x1FFF) mask. Defined
++ * locally: <linux/ip.h> does not reliably expose IP_MF/IP_OFFSET to BPF
++ * builds (they live in glibc <netinet/ip.h>).
++ */
++#define IPV4_FRAG_MASK    0x3FFF
++
++#if HASH_METHOD == 1
++/* Precomputed RSS key (big-endian u32 x10) for the Toeplitz hash */
++static const __u32 rss_key32[10] = {
++	0x6d5a56da, 0x255b0ec2, 0x4167253d, 0x43a38fb0,
++	0xd0ca2bcb, 0xae7b30b4, 0x77cb2da3, 0x8030f20c,
++	0x6a42b73b, 0xbeac01fa
++};
++#endif
++
++/* ========== BPF Maps ========== */
++/* config_map value layout (key always 0). PMD writes __u32[3] =
++ * {socks-per-queue, start-queue, hw-queue-count} after load (see compat.h
++ * load_program); keep this struct in sync with that write order.
++ */
++struct bpf_config {
++	__u32 per_queue_socks; /* sockets per hw queue */
++	__u32 start_queue;     /* RX start hw queue */
++	__u32 rx_hw_queues;    /* RX hw queue count */
++};
++
++_Static_assert(sizeof(struct bpf_config) == 3 * 4,
++	       "PMD side writes three __u32 values");
++/* Pin the wire order {socks-per-queue, start-queue, hw-queue-count}:
++ * compat.h load_program writes cfg_val[3] in this exact order. Reordering
++ * fields without updating the writer would break the contract silently;
++ * these asserts make it a compile error.
++ */
++_Static_assert(offsetof(struct bpf_config, per_queue_socks) == 0,
++	       "wire order: socks-per-queue at offset 0");
++_Static_assert(offsetof(struct bpf_config, start_queue) == 4,
++	       "wire order: start-queue at offset 4");
++_Static_assert(offsetof(struct bpf_config, rx_hw_queues) == 8,
++	       "wire order: hw-queue-count at offset 8");
++
++struct {
++	__uint(type, BPF_MAP_TYPE_XSKMAP);
++	__uint(max_entries, XSKMAP_SIZE);
++	__uint(key_size, sizeof(int));
++	__uint(value_size, sizeof(int));
++} xsks_map SEC(".maps");
++
++/* Runtime config: PMD writes key=0 after load (see compat.h load_program).
++ * bpf_map__set_initial_value does NOT work for this explicit ARRAY map.
++ */
++struct {
++	__uint(type, BPF_MAP_TYPE_ARRAY);
++	__uint(max_entries, 1);
++	__type(key, __u32);
++	__type(value, struct bpf_config);
++} config_map SEC(".maps");
++
++#if HASH_METHOD == 1
++/* ========== Toeplitz hash (HASH_METHOD == 1) ========== */
++/* Bit ops instead of division/modulo. The fixed-count loops below are
++ * fully unrolled by the compiler at -O2.
++ */
++static __always_inline __u32
++toeplitz_get_key32_fast(const __u32 *key_words, int bit_idx)
++{
++	int idx = bit_idx >> 5;          /* bit_idx / 32 */
++	int shift = bit_idx & 31;        /* bit_idx % 32 */
++	__u32 lo = key_words[idx];
++	__u32 hi = key_words[idx + 1];          /* fixed 12-byte input, idx+1 is safe */
++
++	/* shift==0 makes hi>>32 UB on a 32-bit type; guard explicitly */
++	return (lo << shift) | ((shift == 0) ? 0 : (hi >> (32 - shift)));
++}
++
++/* Accumulate one byte into the Toeplitz hash */
++static __always_inline void
++toeplitz_add_byte(__u32 *hash, const __u32 *key_words, __u8 byte, int start_bit)
++{
++	for (int j = 0; j < 8; j++) {
++		if (byte & (1 << (7 - j)))
++			*hash ^= toeplitz_get_key32_fast(key_words, start_bit + j);
++	}
++}
++
++/* Accumulate one u32 field (network byte order) */
++static __always_inline void
++toeplitz_add_u32(__u32 *hash, const __u32 *key_words, __be32 val, int *bit_pos)
++{
++	__u32 host_val = bpf_ntohl(val);
++
++	for (int i = 0; i < 4; i++) {
++		__u8 byte = (host_val >> (24 - i * 8)) & 0xFF;
++
++		toeplitz_add_byte(hash, key_words, byte, *bit_pos);
++		*bit_pos += 8;
++	}
++}
++
++/* Accumulate one u16 field */
++static __always_inline void
++toeplitz_add_u16(__u32 *hash, const __u32 *key_words, __be16 val, int *bit_pos)
++{
++	for (int i = 0; i < 2; i++) {
++		__u8 byte = (val >> (8 - i * 8)) & 0xFF;
++
++		toeplitz_add_byte(hash, key_words, byte, *bit_pos);
++		*bit_pos += 8;
++	}
++}
++#endif /* HASH_METHOD == 1 */
++
++/* ========== Inner-quad hash helpers ========== */
++/* Split one 32-bit L4 load (network order) into host-order ports. */
++static __always_inline void
++split_ports(__u32 ports, __be16 *src_port, __be16 *dst_port)
++{
++	*dst_port = bpf_ntohs((__be16)(ports >> 16));
++	*src_port = bpf_ntohs((__be16)(ports & 0xFFFF));
++}
++
++/* IPv4 inner quad hash. Returns 0 on success (*out = hash), -1 if too
++ * short / not IPv4 / not TCP-UDP. The XOR fold is byte-for-byte identical
++ * to the original single-format program, so steering of existing
++ * IPv4-over-GRE traffic is unchanged. Inner IPv4 options (ihl 5..15) stay
++ * supported as before.
++ */
++static __always_inline int
++inner_v4_hash(void *inner_l3, void *data_end, __u32 *out)
++{
++	struct iphdr *inner_ip = inner_l3;
++
++	if ((void *)(inner_ip + 1) > data_end)
++		return -1;
++	if (inner_ip->version != 4)
++		return -1;
++	/* Fragments (MF or non-zero offset) carry no L4 header in non-first
++	 * fragments; hand them to the stack rather than hash payload bytes.
++	 */
++	if (inner_ip->frag_off & bpf_htons(IPV4_FRAG_MASK))
++		return -1;
++	if (inner_ip->protocol != IPPROTO_TCP && inner_ip->protocol != IPPROTO_UDP)
++		return -1;
++	int hlen = inner_ip->ihl * 4;
++
++	if (hlen < 20 || hlen > 60)
++		return -1;
++	__u32 *ports_ptr = (__u32 *)((__u8 *)inner_l3 + hlen);
++
++	if ((__u8 *)(ports_ptr + 1) > (__u8 *)data_end)
++		return -1;
++	__be16 src_port, dst_port;
++
++	split_ports(*ports_ptr, &src_port, &dst_port);
++#if HASH_METHOD == 0
++	__u32 hash = inner_ip->saddr ^ inner_ip->daddr ^ ((src_port << 16) | dst_port);
++
++	hash ^= hash >> 16;
++	hash ^= hash >> 8;
++	*out = hash & 0xFF;
++#else
++	__u32 hash = 0;
++	int bit_pos = 0;
++
++	toeplitz_add_u32(&hash, rss_key32, inner_ip->saddr, &bit_pos);
++	toeplitz_add_u32(&hash, rss_key32, inner_ip->daddr, &bit_pos);
++	toeplitz_add_u16(&hash, rss_key32, src_port, &bit_pos);
++	toeplitz_add_u16(&hash, rss_key32, dst_port, &bit_pos);
++	*out = hash;
++#endif
++	return 0;
++}
++
++/* IPv6 inner quad hash (no extension headers: nexthdr must be TCP/UDP).
++ * XOR-fold the 128-bit source/destination addresses plus the ports, in the
++ * same style as the IPv4 fold. Returns 0 on success, -1 otherwise.
++ */
++static __always_inline int
++inner_v6_hash(void *inner_l3, void *data_end, __u32 *out)
++{
++	struct ipv6hdr *inner_ip6 = inner_l3;
++
++	if ((void *)(inner_ip6 + 1) > data_end)
++		return -1;
++	if (inner_ip6->version != 6)
++		return -1;
++	if (inner_ip6->nexthdr != IPPROTO_TCP && inner_ip6->nexthdr != IPPROTO_UDP)
++		return -1;
++	__u32 *ports_ptr = (__u32 *)(inner_ip6 + 1);
++
++	if ((__u8 *)(ports_ptr + 1) > (__u8 *)data_end)
++		return -1;
++	__be16 src_port, dst_port;
++
++	split_ports(*ports_ptr, &src_port, &dst_port);
++#if HASH_METHOD == 0
++	__u32 hash = (src_port << 16) | dst_port;
++
++	for (int i = 0; i < 4; i++) {
++		hash ^= inner_ip6->saddr.in6_u.u6_addr32[i];
++		hash ^= inner_ip6->daddr.in6_u.u6_addr32[i];
++	}
++	hash ^= hash >> 16;
++	hash ^= hash >> 8;
++	*out = hash & 0xFF;
++#else
++	__u32 hash = 0;
++	int bit_pos = 0;
++
++	for (int i = 0; i < 4; i++) {
++		toeplitz_add_u32(&hash, rss_key32, inner_ip6->saddr.in6_u.u6_addr32[i], &bit_pos);
++		toeplitz_add_u32(&hash, rss_key32, inner_ip6->daddr.in6_u.u6_addr32[i], &bit_pos);
++	}
++	toeplitz_add_u16(&hash, rss_key32, src_port, &bit_pos);
++	toeplitz_add_u16(&hash, rss_key32, dst_port, &bit_pos);
++	*out = hash;
++#endif
++	return 0;
++}
++
++/* ========== XDP entry ========== */
++/* "xdp.frags" sets BPF_F_XDP_HAS_FRAGS at load so the program can attach on
++ * NICs whose RX rings produce multi-buffer frames even at standard MTU
++ * (e.g. striding RQ). Parsing is header-only — outer Eth + IPv4/IPv6 + GRE,
++ * then inner IPv4/IPv6 (L3 GRE) or Eth [+ single VLAN] + IPv4/IPv6 (L2 GRE),
++ * plus TCP/UDP ports — and reads just the linear head, which is frags-safe.
++ * The PMD never binds XDP_USE_SG, so the kernel drops
++ * multi-buffer frames on redirect to its sockets instead of delivering them
++ * as several descriptors; standard-MTU traffic is unaffected.
++ */
++SEC("xdp.frags")
++int gre_redirect_prog(struct xdp_md *ctx)
++{
++	void *data = (void *)(long)ctx->data;
++	void *data_end = (void *)(long)ctx->data_end;
++	struct ethhdr *outer_eth = data;
++	void *gre_ptr;
++	__u32 inner_hash = 0;
++
++	if ((void *)(outer_eth + 1) > data_end)
++		return XDP_PASS;
++
++	/* Outer L3: IPv4 (option-less, ihl==5) or IPv6 (no extension headers).
++	 * Other ethertypes (incl. outer VLAN) pass to the stack.
++	 */
++	if (outer_eth->h_proto == bpf_htons(ETH_P_IP)) {
++		struct iphdr *outer_ip = (struct iphdr *)(outer_eth + 1);
++
++		if ((void *)(outer_ip + 1) > data_end)
++			return XDP_PASS;
++		if (outer_ip->version != 4 || outer_ip->ihl != 5)
++			return XDP_PASS;
++		if (outer_ip->protocol != IPPROTO_GRE)
++			return XDP_PASS;
++		/* Outer fragments: non-first fragments carry no GRE header; hand
++		 * the datagram to the stack for reassembly.
++		 */
++		if (outer_ip->frag_off & bpf_htons(IPV4_FRAG_MASK))
++			return XDP_PASS;
++		gre_ptr = (void *)(outer_ip + 1);
++	} else if (outer_eth->h_proto == bpf_htons(ETH_P_IPV6)) {
++		struct ipv6hdr *outer_ip6 = (struct ipv6hdr *)(outer_eth + 1);
++
++		if ((void *)(outer_ip6 + 1) > data_end)
++			return XDP_PASS;
++		if (outer_ip6->version != 6 || outer_ip6->nexthdr != IPPROTO_GRE)
++			return XDP_PASS;
++		gre_ptr = (void *)(outer_ip6 + 1);
++	} else {
++		return XDP_PASS;
++	}
++
++	/* GRE header: version 0, no source-route; optional checksum/key/sequence
++	 * fields.
++	 */
++	if (gre_ptr + 4 > data_end)
++		return XDP_PASS;
++	struct {
++		__be16 flags;
++		__be16 protocol;
++	} *gre_hdr = gre_ptr;
++
++	if (gre_hdr->flags & bpf_htons(GRE_VERSION_MASK))
++		return XDP_PASS;
++	/* Routing/strict-source-route bits add a Source Route Entry list that
++	 * gre_hlen does not account for; reject rather than misparse the inner
++	 * header.
++	 */
++	if (gre_hdr->flags & bpf_htons(GRE_ROUTING | GRE_SSR))
++		return XDP_PASS;
++	/* ACK (RFC2890) and Recur fields are not accounted for by gre_hlen;
++	 * reject rather than misparse the inner header.
++	 */
++	if (gre_hdr->flags & bpf_htons(GRE_ACK | GRE_RECUR))
++		return XDP_PASS;
++	int gre_hlen = 4;
++
++	if (gre_hdr->flags & bpf_htons(GRE_CSUM))
++		gre_hlen += 4;
++	if (gre_hdr->flags & bpf_htons(GRE_KEY))
++		gre_hlen += 4;
++	if (gre_hdr->flags & bpf_htons(GRE_SEQ))
++		gre_hlen += 4;
++	if ((__u8 *)gre_hdr + gre_hlen > (__u8 *)data_end)
++		return XDP_PASS;
++	void *inner_start = (__u8 *)gre_hdr + gre_hlen;
++	__be16 gre_proto = gre_hdr->protocol;
++
++	/* Inner payload by GRE protocol: L3 IPv4 (0x0800) / IPv6 (0x86DD), or
++	 * L2 Ethernet (0x6558) with an optional single 802.1Q tag. The IPv4
++	 * L3 fast path is unchanged; the other formats are cold branches.
++	 */
++	if (gre_proto == bpf_htons(ETH_P_IP)) {
++		if (inner_v4_hash(inner_start, data_end, &inner_hash) < 0)
++			return XDP_PASS;
++	} else if (gre_proto == bpf_htons(ETH_P_IPV6)) {
++		if (inner_v6_hash(inner_start, data_end, &inner_hash) < 0)
++			return XDP_PASS;
++	} else if (gre_proto == bpf_htons(ETH_P_TEB)) {
++		struct ethhdr *inner_eth = inner_start;
++		__be16 ethertype;
++		void *inner_l3;
++
++		if ((void *)(inner_eth + 1) > data_end)
++			return XDP_PASS;
++		ethertype = inner_eth->h_proto;
++		if (ethertype == bpf_htons(ETH_P_8021Q)) {
++			/* Single 802.1Q tag: inner ethertype at +16, IP at +18. */
++			if ((__u8 *)inner_start + 18 > (__u8 *)data_end)
++				return XDP_PASS;
++			ethertype = *(__be16 *)((__u8 *)inner_start + 16);
++			inner_l3 = (__u8 *)inner_start + 18;
++		} else {
++			inner_l3 = (void *)(inner_eth + 1);
++		}
++		if (ethertype == bpf_htons(ETH_P_IP)) {
++			if (inner_v4_hash(inner_l3, data_end, &inner_hash) < 0)
++				return XDP_PASS;
++		} else if (ethertype == bpf_htons(ETH_P_IPV6)) {
++			if (inner_v6_hash(inner_l3, data_end, &inner_hash) < 0)
++				return XDP_PASS;
++		} else {
++			return XDP_PASS;
++		}
++	} else {
++		return XDP_PASS;
++	}
++
++	/* Read runtime-injected config (socks-per-queue / start-queue /
++	 * hw-queue-count).
++	 */
++	__u32 cfg_key = 0;
++	struct bpf_config *cfg = bpf_map_lookup_elem(&config_map, &cfg_key);
++
++	if (!cfg)
++		return XDP_PASS;
++	__u32 per_queue_socks = cfg->per_queue_socks;
++	__u32 start_queue = cfg->start_queue;
++	__u32 rx_hw_queues = cfg->rx_hw_queues;
++
++	if (per_queue_socks == 0 || rx_hw_queues == 0)
++		return XDP_PASS;
++
++	__u32 hw_queue = ctx->rx_queue_index;
++
++	if (hw_queue < start_queue)
++		return XDP_PASS;
++	__u32 group = hw_queue - start_queue;
++	/* Out-of-range queue: computing a key would either miss the XSKMAP or
++	 * trigger kernel xsk_rcv -EINVAL (socket's queue != rx queue). Hand such
++	 * queues back to the stack.
++	 */
++	if (group >= rx_hw_queues)
++		return XDP_PASS;
++	__u32 sub = inner_hash % per_queue_socks;
++	/* Interleaved key = group + soft hash * rx_hw_queues
++	 * (== PMD software socket index).
++	 */
++	__u32 key = group + sub * rx_hw_queues;
++
++	/* Redirect; fall back to the stack on failure */
++	int ret = bpf_redirect_map(&xsks_map, key, 0);
++
++	if (ret == XDP_REDIRECT)
++		return ret;
++	return XDP_PASS;
++}
++
++char _license[] SEC("license") = "GPL";
+-- 
+2.56.0.windows.4
+
