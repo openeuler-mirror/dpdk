@@ -1553,6 +1553,14 @@ uint16_t rte_ub_ring_recv_burst(struct rte_ub_ring_handle *h, uint32_t q,
 	return r;
 }
 
+struct rte_ring *
+rte_ub_ring_get_rx_ring(struct rte_ub_ring_handle *h, uint32_t qid)
+{
+	if (!h)
+		return NULL;
+	return self_rx_ring(h, qid);
+}
+
 int rte_ub_ring_enable_mpmc(struct rte_ub_ring_handle *h)
 {
 	if (!h || h->mpmc_enabled)

@@ -10,6 +10,7 @@
 #include <inttypes.h>
 
 #include <rte_cycles.h>
+#include <rte_queue_index.h>
 
 #include <cmdline_rdline.h>
 #include <cmdline_parse.h>
@@ -250,6 +251,74 @@ cmdline_parse_inst_t cmd_qstats = {
 };
 
 /**********************************************************/
+/* qi — queue_index rx ring pressure state */
+
+struct cmd_qi_result {
+	cmdline_fixed_string_t qi;
+};
+
+static const char *
+qi_state_name(enum rte_qi_state s)
+{
+	switch (s) {
+	case RTE_QI_OK:       return "OK";
+	case RTE_QI_WARN:     return "WARN";
+	case RTE_QI_CRITICAL: return "CRIT";
+	default:              return "UNKNOWN";
+	}
+}
+
+static void
+cmd_qi_parsed(__rte_unused void *parsed_result, struct cmdline *cl,
+	      __rte_unused void *data)
+{
+	struct rte_qi_monitor_status ms;
+	struct rte_qi_ring_state st;
+	uint32_t idx;
+
+	if (rte_qi_monitor_status(&ms) != 0) {
+		cmdline_printf(cl, "queue_index not initialized\n");
+		return;
+	}
+
+	cmdline_printf(cl,
+		"queue_index: lcore=%u running=%u rings=%u ticks=%" PRIu64
+		" sample_errors=%" PRIu64 "\n",
+		ms.lcore, ms.running, ms.registered, ms.ticks,
+		ms.sample_errors);
+	cmdline_printf(cl,
+		"  ring         state    occupancy    net_pps        eta   alarms\n");
+
+	for (idx = 0; idx < RTE_QI_MAX_RINGS; idx++) {
+		char eta[32];
+
+		if (rte_qi_state_get_by_idx(idx, &st) != 0)
+			continue;
+		if (st.eta_us == RTE_QI_ETA_INFINITE)
+			snprintf(eta, sizeof(eta), "inf");
+		else
+			snprintf(eta, sizeof(eta), "%" PRIu64 "us", st.eta_us);
+		cmdline_printf(cl,
+			"  %-12s %-7s %6u/%-6u %10" PRIu64 " %10s %8" PRIu64 "\n",
+			st.name, qi_state_name(st.state), st.count_hi,
+			st.capacity, st.net_pps, eta, st.alarm_count);
+	}
+}
+
+cmdline_parse_token_string_t cmd_qi_tok =
+	TOKEN_STRING_INITIALIZER(struct cmd_qi_result, qi, "qi");
+
+cmdline_parse_inst_t cmd_qi = {
+	.f = cmd_qi_parsed,
+	.data = NULL,
+	.help_str = "show queue_index rx ring pressure state",
+	.tokens = {
+		(void *)&cmd_qi_tok,
+		NULL,
+	},
+};
+
+/**********************************************************/
 /* clear — reset RX counters */
 
 struct cmd_clear_result {
@@ -329,6 +398,7 @@ cmd_help_parsed(__rte_unused void *parsed_result, struct cmdline *cl,
 		"  consume rate <mpps> set per-queue consumption rate (float Mpps)\n"
 		"  stats      show aggregate RX counters and rate\n"
 		"  qstats     show per-queue RX counters, busy%% and ub drops\n"
+		"  qi         show queue_index rx ring pressure state\n"
 		"  clear      reset RX counters\n"
 		"  quit       exit the application\n"
 		"  help       show this help\n");
@@ -357,6 +427,7 @@ cmdline_parse_ctx_t main_ctx[] = {
 	(cmdline_parse_inst_t *)&cmd_consume_rate,
 	(cmdline_parse_inst_t *)&cmd_stats,
 	(cmdline_parse_inst_t *)&cmd_qstats,
+	(cmdline_parse_inst_t *)&cmd_qi,
 	(cmdline_parse_inst_t *)&cmd_clear,
 	(cmdline_parse_inst_t *)&cmd_quit,
 	(cmdline_parse_inst_t *)&cmd_help,
