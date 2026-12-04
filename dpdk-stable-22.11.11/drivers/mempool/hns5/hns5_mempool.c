@@ -60,6 +60,8 @@ static bool hns5_bmu_sole_owner(void);
 #define BMU_QOS_NUM (9)
 #define BMU_MAX_BLOCK_NUM 512
 #define HNS5_BMU_ALIGN_SIZE 256
+/* BMU hardware logical-pool buffer_size maximum (16-bit field, 0x10000). */
+#define HNS5_BMU_MAX_BUFFER_SIZE 65536u
 
 struct hns5_bmu_addr_trans_info *g_hns5_bmu_addr_trans_tbl = NULL;
 
@@ -431,6 +433,30 @@ static int hns5_bmu_vf_init(int32_t vf_devid)
     return 0;
 }
 
+/*
+ * Logical pool numbers are handed out on demand. Pool 0 belongs to crypto/hns5,
+ * which reserves it through the BSP directly and fills it with SEC descriptor
+ * segments, so application pools start at 1. A name of the form bmu_pool<N>
+ * pins the number; anything else (pool_cdev_0_qp_0 and friends) gets the next
+ * free one, which lets an application use this driver without coordinating
+ * names. Both paths claim the number in the same table, so a pinned number and
+ * a handed-out one can never land on the same hardware logical pool.
+ */
+#ifndef HNS5_BMU_MAX_POOLS
+#define HNS5_BMU_MAX_POOLS 16u
+#endif
+static uint8_t g_hns5_bmu_pool_taken[HNS5_BMU_MAX_POOLS] = {0};
+
+/* Claim a number, failing if another pool already holds it. */
+static bool hns5_bmu_pool_claim(uint32_t id)
+{
+    uint8_t expected = 0;
+
+    return __atomic_compare_exchange_n(&g_hns5_bmu_pool_taken[id], &expected, 1,
+                                       false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE);
+}
+
 static int get_mempool_id(struct rte_mempool *mp, uint32_t *pool_id)
 {
     uint32_t id;
@@ -442,10 +468,35 @@ static int get_mempool_id(struct rte_mempool *mp, uint32_t *pool_id)
     }
 
     ret = sscanf(mp->name, "bmu_pool%u", &id);
-    if (ret != 1) {
-        RTE_LOG(ERR, PMD, "[hns5_bmu] get_mempool_id sscanf fail\n");
-        return -EINVAL;
+    if (ret == 1) {
+        if (id == 0 || id >= HNS5_BMU_MAX_POOLS) {
+            RTE_LOG(ERR, PMD, "[hns5_bmu] pool id %u in name '%s' out of "
+                    "range 1..%u\n", id, mp->name,
+                    HNS5_BMU_MAX_POOLS - 1);
+            return -EINVAL;
+        }
+        if (!hns5_bmu_pool_claim(id)) {
+            RTE_LOG(ERR, PMD, "[hns5_bmu] pool id %u requested by '%s' is "
+                    "already in use\n", id, mp->name);
+            return -EBUSY;
+        }
+        *pool_id = id;
+        return 0;
     }
+
+    /* auto-assign: first free number, pool 0 excluded */
+    for (id = 1; id < HNS5_BMU_MAX_POOLS; id++) {
+        if (hns5_bmu_pool_claim(id))
+            break;
+    }
+    if (id >= HNS5_BMU_MAX_POOLS) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] no free pool number for \'%s\'\n",
+                mp->name);
+        return -ENOSPC;
+    }
+
+    RTE_LOG(INFO, PMD, "[hns5_bmu] pool \'%s\' assigned logical id %u\n",
+            mp->name, id);
     *pool_id = id;
 
     return 0;
@@ -484,6 +535,17 @@ static int hns5_align_mp_size(struct rte_mempool *mp)
     int ret;
 
     bmu_buf_size = hns5_mp_get_buffer_total_size(mp);
+    /* The BMU hardware logical-pool buffer_size field caps at 64 KiB
+     * (bmudrv_set_hard_mng_vlp_buffer_size rejects > 0x10000). Reject an
+     * oversized buffer here, before any block is injected, so pool creation
+     * fails cleanly instead of crashing later in the populate/error path. */
+    if (bmu_buf_size > HNS5_BMU_MAX_BUFFER_SIZE) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] buffer_size %u exceeds the BMU hardware "
+                "maximum %u; reduce buffer-sz/segment-sz (overhead ~%u B)\n",
+                bmu_buf_size, HNS5_BMU_MAX_BUFFER_SIZE,
+                bmu_buf_size - (uint32_t)MP_TOTAL_ELT_SIZE(mp));
+        return -EINVAL;
+    }
     // Align pool buffer count to whole blocks
     ret = hns5_get_mempool_block_size(&block_size);
     if (ret != 0) {
@@ -590,6 +652,17 @@ static void hns5_bmu_free_pool(struct rte_mempool* mp)
     }
     rte_free(mp->pool_config);
     mp->pool_config = NULL;
+
+    /*
+     * Return the number so a process that rebuilds pools repeatedly does not
+     * run out of them. Both allocation paths claim it in the same table, so
+     * both release it here regardless of how the number was chosen.
+     */
+    if (mp->pool_id < HNS5_BMU_MAX_POOLS) {
+        __atomic_store_n(&g_hns5_bmu_pool_taken[mp->pool_id], 0, __ATOMIC_RELEASE);
+        RTE_LOG(INFO, PMD, "[hns5_bmu] pool '%.*s' released logical id %u\n",
+                (int)sizeof(mp->name), mp->name, (unsigned int)mp->pool_id);
+    }
 
     return;
 }
