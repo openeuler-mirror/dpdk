@@ -1122,7 +1122,7 @@ static int hinic3_get_rx_user_queue(struct hinic3_nic_dev *nic_dev, struct hinic
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	in_size = sizeof(queueinfo);
 	out_size = sizeof(queueinfo);
-	
+
 	fill_ioctl_msg(&msg_to_kernel, module, GET_USER_QUEUE_ID, in_size, out_size,
 		&queueinfo, &queueinfo);
 	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
@@ -1150,7 +1150,7 @@ static int hinic3_release_user_queue(struct hinic3_nic_dev *nic_dev, int queue_i
 	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
 	if (err < 0)
 		PMD_DRV_LOG(ERR, "Release user queue error: %d.", err);
-	else 
+	else
 		hinic3_clear_qid_mmap(queue_id);
 
 	return err;
@@ -1782,7 +1782,7 @@ static int hinic3_tx_queue_setup(struct rte_eth_dev *dev, uint16_t qid,
 	txq->tx_free_thresh = tx_free_thresh;
 	txq->owner = 1;
 	txq->is_sp620_nic = IS_SP620_NIC(nic_dev);
-	txq->non_tso_max_pkt_len = 
+	txq->non_tso_max_pkt_len =
 		!IS_SP230_NIC(nic_dev) ? MAX_SINGLE_SGE_SIZE : HINIC3_MAX_JUMBO_FRAME_SIZE;
 	txq->tx_free_loop = nic_dev->config.tx_free_loop;
 	if (nic_dev->dcb->dcb_on)
@@ -2936,7 +2936,14 @@ static int hinic3_sw_rss_init(struct hinic3_nic_dev *nic_dev)
     /* MP/SC mode: multiple RX cores (multi-producer) enqueue and each ring is
      * dequeued by a single core; a larger ring is needed to absorb bursts,
      * typically q_depth 1024 */
-    ring_size = (uint32_t)nic_dev->rxqs[0]->q_depth * 4;
+	for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
+		if (nic_dev->rxqs[q_id] != NULL)
+			break;
+	}
+	if (q_id == nic_dev->num_rqs)
+		return 0;
+
+	ring_size = (uint32_t)nic_dev->rxqs[q_id]->q_depth * 4;
 
     /* Precompute the fast target_q modulo mask: use & instead of an expensive
      * udiv when num_rqs is a power of 2 */
@@ -2982,7 +2989,8 @@ static int hinic3_sw_rss_init(struct hinic3_nic_dev *nic_dev)
             goto free_rings;
         }
 
-        nic_dev->rxqs[q_id]->sw_rss_ring = nic_dev->sw_rss_rings[q_id];
+		if (nic_dev->rxqs[q_id] != NULL)
+			nic_dev->rxqs[q_id]->sw_rss_ring = nic_dev->sw_rss_rings[q_id];
     }
 
     /* 3. Allocate the per-target-queue batch cache for each RX core (rxq) */
@@ -3347,7 +3355,7 @@ static int hinic3_dev_start(struct rte_eth_dev *eth_dev)
 				    nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN);
 			goto scatter_mtu_conflict;
 		}
-	}	
+	}
 
 	/* enable dev interrupt */
 	hinic3_enable_interrupt(eth_dev);

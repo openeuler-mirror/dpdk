@@ -291,6 +291,11 @@ static int init_sq_ctxts(struct hinic3_nic_dev *nic_dev)
 
 	q_id = 0;
 	while (q_id < nic_dev->num_sqs) {
+		if (nic_dev->txqs[q_id] == NULL) {
+			q_id++;
+			continue;
+		}
+
 		max_ctxts = (nic_dev->num_sqs - q_id) > HINIC3_Q_CTXT_MAX ?
 					HINIC3_Q_CTXT_MAX : (nic_dev->num_sqs - q_id);
 		if (IS_SP230_NIC(nic_dev))
@@ -340,6 +345,11 @@ static int init_rq_ctxts(struct hinic3_nic_dev *nic_dev)
 
 	q_id = 0;
 	while (q_id < nic_dev->num_rqs) {
+		if (nic_dev->rxqs[q_id] == NULL) {
+			q_id++;
+			continue;
+		}
+
 		max_ctxts = (nic_dev->num_rqs - q_id) > HINIC3_Q_CTXT_MAX ?
 			    HINIC3_Q_CTXT_MAX : (nic_dev->num_rqs - q_id);
 		if (IS_SP230_NIC(nic_dev))
