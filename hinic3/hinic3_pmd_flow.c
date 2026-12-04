@@ -68,6 +68,7 @@ rte_bit_relaxed_clear32(unsigned int nr, volatile uint32_t *addr)
 #include "hinic3_pmd_bifur.h"
 
 #define HINIC3_QUEUE_MAX          64
+#define HINIC3_QUEUE_BITMAP_MAX   32
 #define HINIC3_QUEUE_ALLOW_NUM    32
 
 #define HINIC3_UINT8_MAX          0xff
@@ -1264,6 +1265,7 @@ hinic3_check_rss_queues(struct rte_eth_dev		 *dev,
 	for (i = 0; i < act_r->queue_num; i++) {
 		if ((pci_dev->id.device_id == HINIC3_DEV_ID_SP920 && act_r->queue[i] >= HINIC3_QUEUE_MAX) ||
 			(hinic3_bifur_is_shared_dev(nic_dev->hwdev->pci_dev) && act_r->queue[i] >= HINIC3_QUEUE_ALLOW_NUM) ||
+			(act_r->queue_num > 1 && act_r->queue[i] >= HINIC3_QUEUE_BITMAP_MAX) ||
 			(act_r->queue[i] >= dev->data->nb_rx_queues)) {
 			rte_flow_error_set(error, EINVAL,
 					   HINIC3_FLOW_ERROR_TYPE_ACTION,
@@ -1648,7 +1650,7 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 		if (IS_BIFUR_MODE(nic_dev->hwdev) ||
 		   (IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) ||
 		   (IS_QPOOL_MODE(nic_dev->hwdev) && IS_SP230_NIC(nic_dev))) {
-			for (i = 0; i < HINIC3_QUEUE_MAX; i++) {
+			for (i = 0; i < HINIC3_QUEUE_BITMAP_MAX; i++) {
 		 		rte_bit_relaxed_clear32(i, &filter->fdir_filter.rq_index);
 		 	}
 
@@ -1689,14 +1691,14 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 
 			if (!act_r || act_r->queue_num == 0) {
  	 			rte_flow_error_set(error, EINVAL,
-						   HINIC3_FLOW_ERROR_TYPE_ACTION, act, 
+						   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 						   "Invalid rss queue num is zero");
 				return -rte_errno;
 			}
 
 			for (i = 0; i < act_r->queue_num; i++) {
 				if (act_r->queue[i] >= dev->data->nb_rx_queues) {
-					rte_flow_error_set(error, EINVAL, 
+					rte_flow_error_set(error, EINVAL,
 							   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 							   "Invalid action queue id.");
 					return -rte_errno;
@@ -3041,8 +3043,8 @@ static void hinic3_flow_release_rss_group(struct hinic3_nic_dev *nic_dev,
 
 	ret = hinic3_rss_get_indir_tbl(nic_dev->hwdev, indirtbl, HINIC3_RSS_INDIR_SIZE);
 	if (ret == 0) {
-		rss_indir_group_size = HINIC3_IS_VF(nic_dev->hwdev) ? 
-				       HINIC3_RSS_INDIR_GROUP_SIZE_VF : 
+		rss_indir_group_size = HINIC3_IS_VF(nic_dev->hwdev) ?
+				       HINIC3_RSS_INDIR_GROUP_SIZE_VF :
 			               HINIC3_RSS_INDIR_GROUP_SIZE_PF;
 		start_idx = template_entry->rss_group_id * rss_indir_group_size;
 		for (i = 0; i < rss_indir_group_size; i++)
