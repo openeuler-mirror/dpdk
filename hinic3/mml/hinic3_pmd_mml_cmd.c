@@ -288,7 +288,7 @@ copy_reslut_to_buffer(void *buf_out, char *reslut, int len)
 	return ret + 1;
 }
 
-void
+int
 command_parse(cmd_adapter_t *adapter, int argc, char **argv, void *buf_out, uint32_t *out_len)
 {
 	int i;
@@ -297,7 +297,7 @@ command_parse(cmd_adapter_t *adapter, int argc, char **argv, void *buf_out, uint
 
 	if (is_help_version(adapter, argc, arg) == UDA_TRUE) {
 		*out_len = (u32)copy_reslut_to_buffer(buf_out, adapter->show_str, MAX_SHOW_STR_LEN);
-		return;
+		return UDA_SUCCESS;
 	}
 
 	for (i = 0; i < adapter->major_cmds; i++) {
@@ -331,7 +331,7 @@ command_parse(cmd_adapter_t *adapter, int argc, char **argv, void *buf_out, uint
 		hinic3_pmd_mml_log(adapter->show_str, &adapter->show_len,
 				   "Unknown major command, assign 'evsadm exec dump-hinic-status -h' for help.\n");
 		*out_len = (u32)copy_reslut_to_buffer(buf_out, adapter->show_str, MAX_SHOW_STR_LEN);
-		return;
+		return -UDA_ECMD;
 	}
 
 PARSE_OUT:
@@ -344,7 +344,7 @@ PARSE_OUT:
 	}
 	*out_len = (u32)copy_reslut_to_buffer(buf_out, major_cmd->show_str, MAX_SHOW_STR_LEN);
 
-	return;
+	return major_cmd->err_no;
 }
 
 void

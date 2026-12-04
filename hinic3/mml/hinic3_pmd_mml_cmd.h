@@ -68,7 +68,7 @@ void major_command_option(major_cmd_t *major_cmd, const char *little,
 			  command_record_t record);
 void major_command_register(cmd_adapter_t *adapter,
 			    major_cmd_t *major_cmd);
-void command_parse(cmd_adapter_t *adapter, int argc, char **argv, void *buf_out, uint32_t *out_len);
+int command_parse(cmd_adapter_t *adapter, int argc, char **argv, void *buf_out, uint32_t *out_len);
 
 void tool_target_init(int *bus_num, char *dev_name, int len);
 int cmd_show_q_init(cmd_adapter_t *adapter);

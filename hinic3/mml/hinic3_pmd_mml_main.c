@@ -116,7 +116,7 @@ hinic3_pmd_mml_lib(const char *buf_in, uint32_t in_size, char *buf_out, uint32_t
 	}
 
 	(void)memset(buf_out, 0, max_buf_out_len);
-	command_parse(adapter, argc, argv, buf_out, out_len);
+	err = command_parse(adapter, argc, argv, buf_out, out_len);
 
 parse_cmd_fail:
 	cmd_deinit(adapter);
