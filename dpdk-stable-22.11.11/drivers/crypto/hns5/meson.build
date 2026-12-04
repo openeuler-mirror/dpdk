@@ -7,11 +7,12 @@ if not is_linux
     subdir_done()
 endif
 
-deps += ['bus_vdev']
+deps += ['bus_vdev', 'mempool_hns5']
 
 includes += include_directories('../../../lib/eal/include')
 includes += include_directories('../../net/hns5/dependency/hidrv')
 includes += include_directories('../../net/hns5/dependency/native')
+includes += include_directories('../../mempool/hns5')
 
 sources = files(
         'hns5_crypto_log.c',
@@ -23,6 +24,7 @@ sources = files(
         'hns5_sec_complete.c',
         'hns5_crypto_session.c',
         'hns5_crypto_enqdeq.c',
+        'hns5_sec_hw_submit.c',
 )
 
 includes += include_directories('.')
