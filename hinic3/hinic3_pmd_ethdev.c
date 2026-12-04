@@ -5601,15 +5601,22 @@ static int hinic3_func_init(struct rte_eth_dev *eth_dev)
 
 		nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
 		if (nic_dev == NULL) {
-			PMD_DRV_LOG(ERR, "nic_dev hwdev is NULL, dev_name: %s", name);
+			PMD_DRV_LOG(ERR, "nic_dev is NULL, dev_name: %s", name);
 			return -ENOMEM;
 		}
 
-		if (HINIC3_FUNC_TYPE(nic_dev->hwdev) == TYPE_VF) {
-			eth_dev->dev_ops = &hinic3_pmd_vf_ops;
-		} else {
-			eth_dev->dev_ops = &hinic3_pmd_ops;
+		if (nic_dev->hwdev == NULL || nic_dev->hwdev->hwif == NULL) {
+			PMD_DRV_LOG(ERR,
+				    "hwdev/hwif not ready in secondary process, "
+				    "the primary process may not be ready, "
+				    "attach failed, dev_name: %s", name);
+			return -EAGAIN;
 		}
+
+		if (HINIC3_FUNC_TYPE(nic_dev->hwdev) == TYPE_VF)
+			eth_dev->dev_ops = &hinic3_pmd_vf_ops;
+		else
+			eth_dev->dev_ops = &hinic3_pmd_ops;
 		return 0;
 	}
 
@@ -6028,8 +6035,16 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 
 		nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
 		if (nic_dev == NULL) {
-			PMD_DRV_LOG(ERR, "nic_dev hwdev is NULL, dev_name: %s", name);
+			PMD_DRV_LOG(ERR, "nic_dev is NULL, dev_name: %s", name);
 			return -ENOMEM;
+		}
+
+		if (nic_dev->hwdev == NULL || nic_dev->hwdev->hwif == NULL) {
+			PMD_DRV_LOG(ERR,
+				    "hwdev/hwif not ready in secondary process, "
+				    "the primary process may not be ready, "
+				    "attach failed, dev_name: %s", name);
+			return -EAGAIN;
 		}
 
 		if (HINIC3_FUNC_TYPE(nic_dev->hwdev) == TYPE_VF)
