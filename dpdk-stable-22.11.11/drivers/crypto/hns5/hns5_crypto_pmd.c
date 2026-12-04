@@ -6,6 +6,9 @@
  * keeps its own in-flight ring.
  */
 
+#include <rte_mbuf.h>
+#include <rte_mbuf_pool_ops.h>
+
 #include "hns5_crypto_pmd_private.h"
 #include <string.h>
 
@@ -37,6 +40,13 @@ hns5_dev_info_get(struct rte_cryptodev *dev,
 	info->capabilities = hns5_caps_get();
 	info->max_nb_queue_pairs = priv->max_qps;
 	info->sym.max_nb_sessions = 0;
+	/*
+	 * The descriptor sits in the BMU head in front of rte_mbuf, not in the
+	 * headroom, and submit_inbuf derives every offset from the actual
+	 * payload address, so no extra headroom is needed. Match the value
+	 * net/hns5's ppe_skip assumes.
+	 */
+	info->min_mbuf_headroom_req = RTE_PKTMBUF_HEADROOM;
 }
 
 static int
@@ -616,30 +626,16 @@ static void hns5_crypto_parse_poe(struct hns5_dev_private *priv, const char *arg
 	r = hns5_arg_num(kvlist, HNS5_DEVARG_POE_FLOW, 0u, 1u, &val);
 	if (r == 1)
 		priv->sec.poe_flow_en = (val != 0) ? 1U : 0U;
-	if (hns5_arg_num(kvlist, HNS5_DEVARG_ZERO_COPY, 0u, 1u, &val) == 1 &&
-	    val != 0) {
-		/*
-		 * POE-mode completion delivers the processed packet back into the
-		 * buffer whose address is in the BD, so that buffer has to belong to
-		 * the BMU pool the VF uses. Pointing the BD at an application mbuf
-		 * makes hidrv_send_sec() reject the descriptor (observed as
-		 * "SEC submit failed" -> BMU poisoned). Keep the switch disabled
-		 * until a QM-mode path (completion carries our own descriptor) exists.
-		 */
-		HNS5_LOG(ERR, "zero_copy=1 is not supported in POE mode: completion "
-			 "delivers into the BD buffer, which must be a BMU pool "
-			 "buffer; keeping the copy path");
-		priv->sec.zero_copy = 0;
-	}
 	/*
-	 * The engine writes the result straight into the application mbuf, which
-	 * removes the 1 KiB cold copy at dequeue. The "on" default is applied by
-	 * the caller, so zero_copy_out=0 is the only way to restore the copy
-	 * path. Requests that cannot be processed in place (out-of-place,
-	 * multi segment, misaligned) fall back automatically.
+	 * Single zero-copy switch: the engine reads the input from the
+	 * application's mbuf and writes the result back into the same buffer,
+	 * so neither direction is ever copied. It is on unless explicitly
+	 * turned off, and operations that cannot be done in place (out of
+	 * place, multiple segments) fall back to copying.
 	 */
-	if (hns5_arg_num(kvlist, HNS5_DEVARG_ZERO_COPY_OUT, 0u, 1u, &val) == 1)
-		priv->sec.zero_copy_out = (val != 0) ? 1U : 0U;
+	if (hns5_arg_num(kvlist, HNS5_DEVARG_ZERO_COPY, 0u, 1u, &val) == 1)
+		priv->sec.zero_copy = (val != 0) ? 1U : 0U;
+
 	/*
 	 * Hidden experimental switch. Registering the application pool with the
 	 * BMU did NOT make the engine accept mbuf input (rc=-33) and it disturbed
@@ -675,21 +671,6 @@ static void hns5_crypto_parse_poe(struct hns5_dev_private *priv, const char *arg
 		priv->sec.smooth = (val != 0) ? 1U : 0U;
 	if (hns5_arg_num(kvlist, HNS5_DEVARG_ZC_APP_POOL, 0u, 1u, &val) == 1)
 		priv->sec.zc_app_pool = (val != 0) ? 1U : 0U;
-	if (hns5_arg_num(kvlist, HNS5_DEVARG_ZERO_COPY_IN, 0u, 1u, &val) == 1 &&
-	    val != 0) {
-		/*
-		 * Opt-in: register the application's mbuf pool with the BMU on the
-		 * first op and point the descriptor input at the mbuf. The BSP
-		 * currently refuses that (rc=-33) even with pp/lp registered, so
-		 * the enqueue path falls back to copying after the first refusal;
-		 * the switch stays available for BSP experiments and for QM.
-		 */
-		priv->sec.zero_copy_in = 1;
-		priv->sec.zc_app_pool = 1;
-		HNS5_LOG(NOTICE, "zero_copy_in=1: registering the application mbuf "
-			 "pool with the BMU on the first op (falls back to copying "
-			 "if the BSP refuses it)");
-	}
 	if (hns5_arg_num(kvlist, HNS5_DEVARG_DEBUG_MEMCPY, 0u, 1u, &val) == 1)
 		priv->sec.debug_memcpy = (val != 0) ? 1U : 0U;
 	if (hns5_arg_num(kvlist, HNS5_DEVARG_SEC_SKIP_LEN, 0u, HNS5_SEC_SKIP_LEN_MAX, &val) == 1)
@@ -704,10 +685,8 @@ static void hns5_crypto_parse_poe(struct hns5_dev_private *priv, const char *arg
 
 	rte_kvargs_free(kvlist);
 report:
-	HNS5_LOG(NOTICE, "zero_copy=%u", priv->sec.zero_copy);
-	HNS5_LOG(NOTICE, "zero_copy_out=%u zero_copy_in=%u zc_app_pool=%u",
-		 priv->sec.zero_copy_out, priv->sec.zero_copy_in,
-		 priv->sec.zc_app_pool);
+	HNS5_LOG(NOTICE, "single zero-copy switch: zero_copy=%u",
+		 priv->sec.zero_copy);
 	HNS5_LOG(NOTICE, "smooth=%u reap_fair=%u debug_memcpy=%u",
 		 priv->sec.smooth, priv->sec.reap_fair,
 		 priv->sec.debug_memcpy);
@@ -925,7 +904,16 @@ hns5_crypto_probe(struct rte_vdev_device *vdev)
 	 * defaults and making an argument-carrying run measurably faster.
 	 */
 	priv->sec.poe_flow_en = 1U;
-	priv->sec.zero_copy_out = 1U;
+	priv->sec.zero_copy = 1U;
+	/*
+	 * Zero copy needs the mbufs to live in a pool whose objects carry the
+	 * descriptors. Register hns5_bmu as the PLATFORM default, not the user
+	 * override: an application that explicitly chose a mempool implementation
+	 * (rte_mbuf_set_user_mempool_ops) keeps it, while one that did not gets a
+	 * pool this path can run zero-copy on.
+	 */
+	if (priv->sec.zero_copy)
+		rte_mbuf_set_platform_mempool_ops("hns5_bmu");
 	hns5_crypto_parse_vcpu(priv, rte_vdev_device_args(vdev));
 	hns5_crypto_parse_reap(priv, rte_vdev_device_args(vdev));
 	hns5_crypto_parse_poe(priv, rte_vdev_device_args(vdev));
@@ -1063,11 +1051,11 @@ hns5_crypto_probe(struct rte_vdev_device *vdev)
 		 priv->sec.reap_batch, priv->sec.reap_polls,
 		 priv->sec.reap_spin, req_qps);
 	HNS5_LOG(NOTICE, "effective config: qps=%u reaper=%s cache=%u cap=%u "
-		 "zero_copy_out=%u smooth=%u reap_fair=%u stats=%u pool_mb=%lu buffer=%uB",
+		 "zero_copy=%u smooth=%u reap_fair=%u stats=%u pool_mb=%lu buffer=%uB",
 		 req_qps,
 		 (priv->sec.reaper_qp == HNS5_REAPER_NONE) ? "lazy" : "dedicated",
 		 priv->buf_cache, priv->inflight_cap,
-		 priv->sec.zero_copy_out, priv->sec.smooth, priv->sec.reap_fair,
+		 priv->sec.zero_copy, priv->sec.smooth, priv->sec.reap_fair,
 		 hns5_sec_stats_en,
 		 (unsigned long)((priv->sec.pool_bytes ?
 				  priv->sec.pool_bytes : HNS5_POOL_BYTES_DEFAULT) >> 20),

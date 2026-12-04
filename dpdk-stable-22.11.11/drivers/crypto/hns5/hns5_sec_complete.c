@@ -9,6 +9,8 @@
  */
 
 #include "hns5_crypto_pmd_private.h"
+#include "hns5_sec_hw_submit.h"
+#include "hns5_sec_hw_bd.h"
 
 #include <string.h>
 #include <rte_memcpy.h>
@@ -115,13 +117,21 @@ hns5_sec_reap_completion(struct hns5_sec_runtime *r,
 		if (r->reap_mode == 0 &&
 		    !UDRV_IS_ERR(rc, POE_GET_QUEUE_FAIL))
 			return -EIO;
-		if (++empty_polls >= HNS5_MAX_RECV_POLLS)
+		if (++empty_polls >= HNS5_MAX_RECV_POLLS) {
 			return -ETIMEDOUT;
+		}
 		queue ^= 1;
 	}
 
 	uint64_t pa = ((uint64_t)msg.packet_msg.addr_47_32 << 32) |
 		      msg.packet_msg.addr_31_0;
+	/*
+	 * A request served straight from an application buffer comes back with
+	 * that buffer's address; only the copy path answers on the SEC pool
+	 * segment.
+	 */
+	uint64_t expected_pa = seg->zero_copy ?
+			       seg->inbuf_pa : seg->pa;
 	if (msg.packet_msg.t_tagvalue != (NDRV_POE_ADD_PACKET & 15) ||
 	    msg.packet_msg.sourceport != HNS5_SEC_SOURCE_PORT ||
 	    msg.packet_msg.order_bindval != 0 ||
@@ -130,10 +140,14 @@ hns5_sec_reap_completion(struct hns5_sec_runtime *r,
 	     msg.packet_msg.vqi != (queue ? r->error_vqi : r->completion_vqi) :
 	     (msg.packet_msg.vqi != r->completion_vqi &&
 	      msg.packet_msg.vqi != r->error_vqi)) ||
-	    pa != seg->pa)
+	    pa != expected_pa) {
 		return -EIO;
+	}
 
 	rte_rmb();   /* 只读方向的顺序保证；置 completed 用 RELEASE 原子写 */
+	/* Zero-copy attribution is lock-free (owner entry lives in the mbuf's SA
+	 * region), so there is no table entry to retire here. */
+
 	return 0;
 }
 
@@ -143,13 +157,44 @@ int
 hns5_sec_extract_result(struct hns5_sec_segment *seg,
 			struct hns5_session *sess, struct rte_crypto_op *op)
 {
-	struct hidrv_mbuf *m = (struct hidrv_mbuf *)(void *)
-		(seg->raw + HNS5_SEC_MBUF_OFFSET);
+	struct hidrv_mbuf *m;
+	struct hidrv_mbuf zc_mbuf = { 0 };
+
+	/*
+	 * inbuf result: an in-buffer request was written into the application
+	 * buffer, so the status lives there rather than in the SEC pool segment
+	 * this driver would otherwise read.
+	 */
+	 if (seg->zero_copy && op != NULL && op->sym != NULL &&
+	    op->sym->m_src != NULL) {
+		/*
+		 * hns5_zc_result: the engine wrote the status straight into the
+		 * descriptor inside the application buffer, so it is read from
+		 * there. Going through the BSP refresh instead would make the
+		 * BSP derive the descriptor from the mbuf with its own fixed
+		 * layout, which is not the layout this pool uses.
+		 */
+		struct sec_bd *zc_bd = (struct sec_bd *)(void *)
+			((char *)op->sym->m_src - HNS5_BMU_MBUFF_FROM_SEC);
+
+		m = &zc_mbuf;
+		zc_mbuf.done = zc_bd->write_back_bd.done;
+		zc_mbuf.icv = zc_bd->write_back_bd.icv;
+		zc_mbuf.csc = zc_bd->write_back_bd.csc;
+		zc_mbuf.flag = zc_bd->write_back_bd.flag;
+		zc_mbuf.err_type = zc_bd->write_back_bd.error_type;
+		zc_mbuf.warning_type = zc_bd->write_back_bd.warning_type;
+		zc_mbuf.sec_result = zc_bd->write_back_bd.done ?
+				     zc_bd->write_back_bd.error_type : 0U;
+	} else {
+		m = (struct hidrv_mbuf *)(void *)
+		    (seg->raw + HNS5_SEC_MBUF_OFFSET);
+	}
 	uint64_t t_start = hns5_sec_stats_en ? hns5_tsc() : 0;
 	uint64_t t_mark;
-	bool is_cipher = (sess->op_type == 0);
-	bool is_auth = (sess->op_type == 1);
-	bool is_chain = (sess->op_type == 2 || sess->op_type == 3);
+	bool is_cipher = (sess->op_type == HNS5_SEC_OP_CIPHER);
+	bool is_auth = (sess->op_type == HNS5_SEC_OP_AUTH);
+	bool is_chain = (sess->op_type == HNS5_SEC_OP_CIPHER_AUTH || sess->op_type == HNS5_SEC_OP_AUTH_CIPHER);
 
 	{
 		static uint64_t refresh_failed;
@@ -164,7 +209,10 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 		 * "engine did not complete the op" caused by a failed refresh is
 		 * a different root cause than a dead engine.
 		 */
-		refresh_rc = hidrv_sec_poe_reflesh_mbuf_result(m);
+		if (seg->zero_copy)
+			refresh_rc = 0;
+		else
+			refresh_rc = hidrv_sec_poe_reflesh_mbuf_result(m);
 		if (refresh_rc != 0)
 			HNS5_LOG_LIMITED(WARNING, &refresh_failed, 3, 1000,
 					 "mbuf result refresh failed (%d); the "
@@ -221,6 +269,9 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 
 	if (is_auth || is_chain) {
 		uint16_t dlen = sess->digest_len;
+		/* The MAC lives in the SEC segment for both paths: the copy path
+		 * generates it there, and zero-copy keeps key material there too while
+		 * only the payload stays in the application mbuf. */
 		uint8_t *mac_in_ddr = seg->raw + HNS5_SEC_MAC_OFFSET;
 
 		if (sess->auth_op == RTE_CRYPTO_AUTH_OP_GENERATE) {
@@ -232,11 +283,12 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 			 * this location". dlen is the session's digest_len,
 			 * pinned to the advertised size at session creation, so
 			 * the copy is bounded by what the application promised.
+			 * The pointer itself is validated at enqueue, so a NULL
+			 * here would be a driver bug, not a caller one.
 			 */
 			uint8_t *dst = op->sym->auth.digest.data;
 
-			if (dst != NULL && dlen > 0 &&
-			    dlen <= HNS5_SEC_MAX_DIGEST_BYTES)
+			if (dlen > 0 && dlen <= HNS5_SEC_MAX_DIGEST_BYTES)
 				rte_memcpy(dst, mac_in_ddr, dlen);
 		} else {
 			/* Verify: compare engine-generated MAC with the
@@ -246,25 +298,25 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 			 * op->sym->auth.digest.data is readable is the
 			 * application's contract (DPDK: the operation's
 			 * private area must hold digest_len bytes), so bound
-			 * the compare by that as well.
+			 * the compare by that as well. The pointer is validated
+			 * at enqueue: skipping the compare on a NULL would
+			 * report a verify as passed without checking anything.
 			 */
 			uint8_t *expected = op->sym->auth.digest.data;
 
-			if (expected != NULL && dlen > 0) {
-				if (memcmp(mac_in_ddr, expected, dlen) != 0) {
-					/*
-					 * Counted, not printed. Neither MAC goes
-					 * into a log: the caller reports
-					 * RTE_CRYPTO_OP_STATUS_AUTH_FAILED, bumps
-					 * dequeue_err_count, and the per-channel
-					 * total is printed at close, so the failure
-					 * is visible without leaking key-derived
-					 * bytes.
-					 */
-					if (seg->rt != NULL)
-						seg->rt->auth_mismatch++;
-					return -EBADMSG;
-				}
+			if (dlen > 0 && memcmp(mac_in_ddr, expected, dlen) != 0) {
+				/*
+				 * Counted, not printed. Neither MAC goes
+				 * into a log: the caller reports
+				 * RTE_CRYPTO_OP_STATUS_AUTH_FAILED, bumps
+				 * dequeue_err_count, and the per-channel
+				 * total is printed at close, so the failure
+				 * is visible without leaking key-derived
+				 * bytes.
+				 */
+				if (seg->rt != NULL)
+					seg->rt->auth_mismatch++;
+				return -EBADMSG;
 			}
 		}
 	}
@@ -273,8 +325,7 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 		seg->rt->ext_digest_cycles += hns5_tsc() - t_mark;
 	t_mark = hns5_sec_stats_en ? hns5_tsc() : 0;
 
-	if ((is_cipher || is_chain) && !seg->zero_copy && !seg->zero_copy_out &&
-	    !seg->zero_copy_in) {
+	if ((is_cipher || is_chain) && !seg->zero_copy) {
 		static uint64_t not_in_range;
 		struct rte_mbuf *mdst = op->sym->m_dst ? op->sym->m_dst :
 				  op->sym->m_src;
@@ -293,7 +344,7 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 		 */
 		if (mdst == NULL)
 			return -EINVAL;
-		room = rte_pktmbuf_pkt_len(mdst);
+		room = hns5_pkt_len(mdst);
 		if (len > HNS5_SEC_SEGMENT_BYTES || off > room ||
 		    len > room - off) {
 			HNS5_LOG_LIMITED(ERR, &not_in_range, 3, 1000,
@@ -337,7 +388,16 @@ hns5_sec_extract_result(struct hns5_sec_segment *seg,
 		seg->rt->ext_calls++;
 	}
 
-	if (!(m->flag & (is_cipher ? 2u : 1u)))
-		return -EIO;
+	/* Cipher sets flag bit 1 (0x2), auth bit 0 (0x1); chain needs both. */
+	{
+		uint32_t need_flag = 0;
+
+		if (is_cipher || is_chain)
+			need_flag |= 2u;
+		if (is_auth || is_chain)
+			need_flag |= 1u;
+		if ((m->flag & need_flag) != need_flag)
+			return -EIO;
+	}
 	return 0;
 }

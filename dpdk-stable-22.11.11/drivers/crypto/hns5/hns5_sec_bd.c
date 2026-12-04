@@ -87,9 +87,9 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 			  sec_alg_s *alg)
 {
 	size_t msg_len = 0;
-	bool is_cipher = (sess->op_type == 0);
-	bool is_auth = (sess->op_type == 1);
-	bool is_chain = (sess->op_type == 2 || sess->op_type == 3);
+	bool is_cipher = (sess->op_type == HNS5_SEC_OP_CIPHER);
+	bool is_auth = (sess->op_type == HNS5_SEC_OP_AUTH);
+	bool is_chain = (sess->op_type == HNS5_SEC_OP_CIPHER_AUTH || sess->op_type == HNS5_SEC_OP_AUTH_CIPHER);
 	int rc;
 
 	RTE_SET_USED(r);
@@ -97,7 +97,7 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 	/* seg->raw and seg->pa are set by the caller (enqueue). */
 	seg->used = 0;
 
-	if (seg->zero_copy || seg->zero_copy_in) {
+	if (seg->zero_copy) {
 		/* Data is read from the mbuf: only the length is needed here
 		 * (the addresses were computed by the caller). */
 		msg_len = (is_cipher || is_chain) ?
@@ -131,22 +131,31 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 	}
 
 	/*
-	 * The compact 16 KiB buffer holds the descriptor, the input copy and the
-	 * keys: larger payloads would overwrite the key slots at the tail.
+	 * The copy path gathers the payload into the compact 16 KiB SEC buffer,
+	 * capped at HNS5_SEC_MAX_PAYLOAD (larger would overwrite the key slots).
+	 * Zero-copy leaves the data in the application mbuf, so it is not bound by
+	 * the SEC buffer. The 16-bit PPE data_length and the mbuf's uint16_t
+	 * data_len bind instead, hence 65535; cipher_len/auth_len are 24-bit and
+	 * are not the limit. Single segment only - the enqueue gate rejects chains.
 	 */
-	if (msg_len == 0 || msg_len > HNS5_SEC_MAX_PAYLOAD) {
-		if (seg->rt != NULL)
-			HNS5_LOG_LIMITED(ERR, &seg->rt->send_fail, 5, 1000,
-					 "payload %zu exceeds the %u byte buffer "
-					 "limit", msg_len,
-					 (unsigned int)HNS5_SEC_MAX_PAYLOAD);
-		return -EMSGSIZE;
+	{
+		size_t cap = seg->zero_copy ? HNS5_SEC_ZC_MAX_PAYLOAD :
+					      HNS5_SEC_MAX_PAYLOAD;
+
+		if (msg_len == 0 || msg_len > cap) {
+			if (seg->rt != NULL)
+				HNS5_LOG_LIMITED(ERR, &seg->rt->send_fail, 5, 1000,
+						 "payload %zu exceeds the %u byte "
+						 "limit", msg_len, (unsigned int)cap);
+			return -EMSGSIZE;
+		}
 	}
 
 	/* Build the mbuf header the SEC POE path expects. Single-segment
 	 * chain: this segment is both head and tail.
 	 * PPE BD size is 64 bytes; data_len must be 64-aligned or the PPE
-	 * cannot parse the packet and SEC never completes. */
+	 * cannot parse the packet and SEC never completes. Both branches below
+	 * round their length up to 64 for that reason. */
 	{
 		struct hidrv_mbuf *m = (struct hidrv_mbuf *)(void *)
 			(seg->raw + HNS5_SEC_MBUF_OFFSET);
@@ -161,14 +170,15 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 			 */
 			struct rte_mbuf *mb = op->sym->m_src;
 			uint32_t off = (uint16_t)(seg->data_pa - rte_mbuf_data_iova(mb));
+			uint32_t zc_len = ((uint32_t)msg_len + 63u) & ~63u;
 
 			m->buf_addr = rte_pktmbuf_mtod_offset(mb, void *, off);
 			m->buf_pa = seg->data_pa;
 			m->data_offset = 0;
 			m->ref_cnt = 1;
 			m->segs_num = 1;
-			m->pkt_len = (uint32_t)msg_len;
-			m->data_len = (uint16_t)msg_len;
+			m->pkt_len = zc_len;
+			m->data_len = (uint16_t)zc_len;
 			m->buf_len = (uint16_t)(rte_pktmbuf_data_len(mb) - off);
 			m->next = NULL;
 		} else {
@@ -247,16 +257,13 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 	memset(alg, 0, sizeof(*alg));
 	alg->scene = HIDRV_SEC_SCENE_IPSEC;
 	alg->addr_type = HIDRV_SEC_CHAIN_BUFF;
-	if (seg->zero_copy || seg->zero_copy_out || seg->zero_copy_in) {
-		/* Input: the mbuf when zero_copy_in/zero_copy, otherwise the
-		 * SEC buffer. The prefix skip only applies to the latter. */
-		bool in_mbuf = seg->zero_copy || seg->zero_copy_in;
-
-		alg->cipher_data_in_addr = in_mbuf ? seg->data_pa :
-					   seg->pa + HNS5_SEC_DATA_OFFSET;
-		alg->auth_data_in_addr = alg->cipher_data_in_addr;
-		alg->cipher_data_in_offset = in_mbuf ? 0 : HNS5_SEC_PREFIX_BYTES;
-		alg->auth_data_in_offset = alg->cipher_data_in_offset;
+	if (seg->zero_copy) {
+		/* Data stays in the application mbuf, so there is no SEC
+		 * prefix to skip. */
+		alg->cipher_data_in_addr = seg->data_pa;
+		alg->auth_data_in_addr = seg->data_pa;
+		alg->cipher_data_in_offset = 0;
+		alg->auth_data_in_offset = 0;
 	} else {
 		alg->cipher_data_in_addr = seg->pa + HNS5_SEC_DATA_OFFSET;
 		alg->auth_data_in_addr = seg->pa + HNS5_SEC_DATA_OFFSET;
@@ -272,7 +279,7 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 	alg->auth_iv_gen = HIDRV_SEC_AI_GEN_FROM_INNER;
 
 	if (is_cipher || is_chain) {
-		if (sess->op_type == 3)
+		if (sess->op_type == HNS5_SEC_OP_AUTH_CIPHER)
 			alg->ac_type = HIDRV_SEC_AUTH_CIPHER;
 		else if (is_chain)
 			alg->ac_type = HIDRV_SEC_CIPHER_AUTH;
@@ -285,7 +292,7 @@ hns5_sec_build_descriptor(struct hns5_sec_runtime *r,
 		alg->cipher_alg.bits.cipher_keylen = (sess->cipher_keylen - 16) / 8;
 		alg->cipher_gran_sz = (uint32_t)msg_len;
 		alg->cipher_data_out_addr = (seg->zero_copy ||
-					     seg->zero_copy_out) ?
+					     seg->zero_copy) ?
 					    seg->data_pa :
 					    seg->pa + HNS5_SEC_DATA_OFFSET;
 	}
