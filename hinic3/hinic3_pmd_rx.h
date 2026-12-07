@@ -207,6 +207,8 @@
 #define HINIC3_RX_CSUM_SCTP_CRC_ERR	BIT(6)
 #define HINIC3_RX_CSUM_HW_CHECK_NONE	BIT(7)
 #define HINIC3_RX_CSUM_IPSU_OTHER_ERR	BIT(8)
+/* compact CQE cannot tell L3 from L4, set by software only */
+#define HINIC3_RX_CSUM_L3_L4_ERR	BIT(9)
 
 enum hinic3_compact_cqe_csum_err_type {
 	HINIC3_RX_COMPACT_CSUM_NO_ERROR = 0,
