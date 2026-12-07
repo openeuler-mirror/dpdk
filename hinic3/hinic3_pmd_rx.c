@@ -1350,7 +1350,7 @@ int hinic3_start_all_rqs(struct rte_eth_dev *eth_dev)
 
 	for (i = 0; i < nic_dev->num_rqs; i++) {
 		rxq = eth_dev->data->rx_queues[i];
-		if (rxq == NULL ||rxq->is_hairpin)
+		if (rxq == NULL || rxq->is_hairpin)
 			continue;
 		rxq->is_scattered_rx = eth_dev->data->scattered_rx;
 		hinic3_add_rq_to_rx_queue_list(nic_dev, rxq->q_id);
@@ -1388,18 +1388,29 @@ int hinic3_start_all_rqs(struct rte_eth_dev *eth_dev)
 
 	return 0;
 out:
+	hinic3_stop_all_rqs(eth_dev);
+	return err;
+}
+
+void hinic3_stop_all_rqs(struct rte_eth_dev *eth_dev)
+{
+	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
+	struct hinic3_rxq *rxq = NULL;
+	u16 i;
+
 	for (i = 0; i < nic_dev->num_rqs; i++) {
 		rxq = eth_dev->data->rx_queues[i];
-		if (rxq == NULL)
+		if (rxq == NULL || rxq->is_hairpin)
 			continue;
+
 		hinic3_remove_rq_from_rx_queue_list(nic_dev, rxq->q_id);
 		hinic3_free_rxq_mbufs(rxq);
 		/* free_rxq_mbufs only reclaims active slots; return the padding here. */
-		hinic3_free_rxq_padding(rxq);
+		if (nic_dev->vec_allowed)
+			hinic3_free_rxq_padding(rxq);
 		hinic3_dev_rx_queue_intr_disable(eth_dev, rxq->q_id);
 		eth_dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
 	}
-	return err;
 }
 
 static bool
