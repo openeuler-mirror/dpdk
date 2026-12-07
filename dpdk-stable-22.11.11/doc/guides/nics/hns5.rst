@@ -62,3 +62,6 @@ Limitations
   against DPDK 22.11 plus the SDK headers is the host-side boundary.
 * The patch was authored for DPDK 20.11; the 22.11 port covers the ethdev /
   flow / mempool / mbuf API changes but has not been board-tested.
+* The TM queue buffer depth is fixed at 512 KiB. ``nb_tx_desc`` is accepted
+  for API compatibility and stored in the TX queue info, but it does not
+  change the TM buffer depth.

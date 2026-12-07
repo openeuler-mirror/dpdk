@@ -266,7 +266,6 @@ struct hns5_eth_priv {
     uint8_t crc_offload;        /* CRC offload enable: 0 off, 1 on */
     /* poe->ppe queue backpressure / per-queue watermark */
     uint8_t bp_grp;             /* claimed bp_ppe slot, HNS5_POE_BP_SLOT_INVALID if none */
-    uint32_t bp_ppe_th;         /* group share budget (packets) used to split per-queue quota */
 };
 
 static __rte_always_inline struct hns5_eth_priv *hns5_eth_priv_get(struct rte_eth_dev *dev)

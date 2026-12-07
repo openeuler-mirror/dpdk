@@ -55,22 +55,32 @@ int hns5_poe_check_cpu_group(struct rte_eth_dev *dev, uint32_t group);
 
 int hns5_eth_poe_init(struct rte_eth_dev *dev);
 /**
- * @brief Init poe HW groups and their queues, and bind vcpu during RX queue setup
- * @attention Not concurrent-safe but reentrant; no duplicate init internally
-*/
-int hns5_eth_rx_queue_setup_poe(struct rte_eth_dev *dev, uint32_t group, uint16_t depth);
+ * @brief Init poe HW groups and their queues during the first RX queue setup
+ * @attention The group bp threshold is the aggregate of every queue's rxd;
+ *            each later queue setup only refreshes that aggregate.
+ *            Not concurrent-safe but reentrant; no duplicate init internally
+ */
+int hns5_eth_rx_queue_setup_poe(struct rte_eth_dev *dev,
+    struct hns5_eth_rx_queue *rxq);
+
+/**
+ * @brief Recompute the group bp threshold as the sum of all configured RX
+ *        queues' rxd, and apply it to the POE group
+ * @return 0 on success, negative on failure
+ */
+int hns5_poe_group_bp_th_update(struct rte_eth_dev *dev);
 
 /** @brief Enable/disable the POE queue input of one RX queue
  *  @param rxq RX queue; enable true-enable, false-disable
  *  @return 0 on success, negative on failure */
 int hns5_poe_rxq_enable(struct hns5_eth_rx_queue *rxq, bool enable);
 
-/** @brief Apply this queue's equal share of the POE group bp budget
+/** @brief Apply this queue's own rxd as its POE queue watermark
  *  @param dev ethdev; rxq RX queue */
 void hns5_poe_rxq_bp_quota_apply(struct rte_eth_dev *dev, struct hns5_eth_rx_queue *rxq);
 
 /** @brief Toggle forwarding on the fw_tnl of one RX queue
- *  @param dev ethdev; rxq RX queue; drop true-discard all, false-restore share
+ *  @param dev ethdev; rxq RX queue; drop true-discard all, false-restore rxd cap
  *  @note Used while a queue is stopped so flow-table hits are not left queued. */
 void hns5_poe_rxq_fw_tnl_drop_set(struct rte_eth_dev *dev,
     struct hns5_eth_rx_queue *rxq, bool drop);

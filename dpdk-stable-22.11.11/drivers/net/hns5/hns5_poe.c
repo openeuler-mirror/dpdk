@@ -182,24 +182,71 @@ int hns5_eth_poe_init(struct rte_eth_dev *dev)
     return 0;
 }
 
-int hns5_eth_rx_queue_setup_poe(struct rte_eth_dev *dev, uint32_t group, uint16_t depth)
+/* The group bp threshold is the aggregate of every configured queue's rxd:
+ * each queue may fill its own descriptor ring before the whole group starts
+ * backpressuring. Hairpin queues own no POE group and are skipped. */
+static uint32_t hns5_poe_rxq_budget_sum(struct rte_eth_dev *dev)
 {
-    int ret = 0;
+    uint32_t sum = 0;
+    uint32_t i;
+
+    for (i = 0; i < dev->data->nb_rx_queues; i++) {
+        struct hns5_eth_rx_queue *rxq = dev->data->rx_queues[i];
+
+        /* hairpin queues have no POE group; unconfigured slots are skipped */
+        if (rxq == NULL || rxq->is_hairpin || rxq->type == HNS5_ETH_RXQ_TYPE_INVALID)
+            continue;
+        /* a configured queue reserves at least one slot, same as its watermark */
+        sum += RTE_MAX(rxq->nb_rx_desc, 1U);
+    }
+
+    /* BSP rejects group bp threshold >= POE_GRP_BP_MAX_NUM(16M) */
+    return RTE_MIN(sum, HNS5_POE_BP_TH_MAX);
+}
+
+int hns5_poe_group_bp_th_update(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    uint32_t budget = hns5_poe_rxq_budget_sum(dev);
+    int ret;
+
+    /* no non-hairpin queue configured yet, nothing to program */
+    if (budget == 0)
+        return 0;
+
+    /* group cap = sum of every queue's rxd, no longer a fixed split */
+    ret = (int)ndrv_poe_vf_set_grp_bp_th(priv->poe_vfhandle,
+        priv->param.share_group, budget);
+    if (ret != 0) {
+        hns5_err(dev, "failed to set group:%u bp_ppe_th:%u, ret:%d\n",
+            priv->param.share_group, budget, ret);
+        return ret < 0 ? ret : -EIO;
+    }
+    hns5_dbg(dev, "group:%u bp_ppe_th updated to %u (sum of queue rxd)\n",
+        priv->param.share_group, budget);
+    return 0;
+}
+
+int hns5_eth_rx_queue_setup_poe(struct rte_eth_dev *dev,
+    struct hns5_eth_rx_queue *rxq)
+{
+    int ret;
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     struct hidrv_poe_grp_cfg config = { 0 };
     struct hidrv_poe_q_th_tp_sel_cfg templete_cfg = { 0 };
     static uint64_t inited = 0;
-
-    /* group budget is shared by all queues; remember it so rxq setup can split it */
-    priv->bp_ppe_th = depth;
+    uint32_t group = rxq->group;
 
     /* Prevent duplicate initialization */
     if (inited & (uint64_t)(1 << group)) {
         hns5_dbg(dev, "group:%u already init\n", group);
         return 0;
     }
+
+    /* First queue of this group: open it with the currently known sum.
+     * The final cap is aggregated once at dev_start, when all rxd are known. */
     config.order_en = 0;
-    config.bp_ppe_th = depth;
+    config.bp_ppe_th = hns5_poe_rxq_budget_sum(dev);
     config.int_th = 0;
     config.flow_en = 1;
     ret = hidrv_poe_open_group(priv->poe_vf_devid, group, &config);
@@ -247,10 +294,11 @@ int hns5_poe_rxq_enable(struct hns5_eth_rx_queue *rxq, bool enable)
     return 0;
 }
 
-/* POE -> PPE per-queue backpressure/watermark: a CPU group shares one
- * bp_ppe_th budget and each queue gets an equal share so a slow queue cannot
- * stall its siblings; over-watermark packets are MAM-dropped before BMU
- * allocation. The write-only template slots are tracked by share_group. */
+/* POE -> PPE per-queue backpressure/watermark: every queue is capped by its
+ * own rxd, and the group bp threshold is the sum of all queue caps, so a slow
+ * queue cannot stall its siblings; over-watermark packets are MAM-dropped
+ * before BMU allocation. The write-only template slots are tracked by
+ * share_group. */
 struct hns5_bp_slot {
     uint8_t used;
     uint32_t group;
@@ -337,25 +385,20 @@ static int hns5_poe_rxq_bp_quota_set(struct rte_eth_dev *dev,
     return 0;
 }
 
-/* Equal share of the group budget: high = bp_ppe_th / N, low = high / 2.
- * Packets are admitted atomically against the queue watermark, so the sum
- * never exceeds the group budget: each queue is capped individually rather
- * than relying on group backpressure. */
+/* Each queue is capped by its own rxd; the group bp threshold is the sum of
+ * those caps, so the sum of the queue watermarks never exceeds the group
+ * budget and no queue has to steal share from its siblings. */
 void hns5_poe_rxq_bp_quota_apply(struct rte_eth_dev *dev,
     struct hns5_eth_rx_queue *rxq)
 {
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
-    uint32_t nb = dev->data->nb_rx_queues;
-    uint32_t budget = priv->bp_ppe_th;
-    uint32_t high;
-    uint32_t low;
+    uint32_t high, low;
 
-    if (priv->bp_grp >= HNS5_POE_BP_GROUP_MAX_NUM || nb == 0 || budget == 0)
+    if (priv->bp_grp >= HNS5_POE_BP_GROUP_MAX_NUM)
         return;
 
-    high = budget / nb;
-    if (high == 0)
-        high = 1;
+    /* high = this queue's rxd (uint16, always below BSP 16M max); low = drain point */
+    high = RTE_MAX(rxq->nb_rx_desc, 1U);
     low = high / 2;
 
     if (hns5_poe_rxq_bp_quota_set(dev, rxq, high, low, 1) != 0) {
@@ -368,7 +411,7 @@ void hns5_poe_rxq_bp_quota_apply(struct rte_eth_dev *dev,
 /* Explicit drop/pass switch for one queue's fw_tnl. The flow table keeps
  * steering hits to a stopping queue, so we arm a zero watermark and keep the
  * MAM source drop on: POE treats it as always over share and MAM discards
- * before BMU allocation. Clearing it restores the normal budget share. */
+ * before BMU allocation. Clearing it restores the queue's own rxd cap. */
 void hns5_poe_rxq_fw_tnl_drop_set(struct rte_eth_dev *dev,
     struct hns5_eth_rx_queue *rxq, bool drop)
 {
@@ -378,12 +421,8 @@ void hns5_poe_rxq_fw_tnl_drop_set(struct rte_eth_dev *dev,
         return;
 
     if (!drop) {
-        if (priv->bp_ppe_th != 0 && dev->data->nb_rx_queues != 0) {
-            hns5_poe_rxq_bp_quota_apply(dev, rxq);
-        } else {
-            (void)hns5_poe_rxq_bp_quota_set(dev, rxq, HNS5_POE_BP_TH_MAX,
-                                            HNS5_POE_BP_TH_MAX, 0);
-        }
+        /* same formula as the group sum, so the caps still add up to it */
+        hns5_poe_rxq_bp_quota_apply(dev, rxq);
         return;
     }
 

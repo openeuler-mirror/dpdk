@@ -888,6 +888,17 @@ static int hns5_eth_dev_start(struct rte_eth_dev *dev)
         return 0;
     }
 
+    hns5_info(dev, "TM queue buffer depth is fixed at 512KB, "
+        "nb_tx_desc only records TX ring size\n");
+
+    /* Every queue's rxd is known now: group cap = sum(max(rxd, 1)), the same
+     * formula the queue watermarks use, so the caps always add up to it. */
+    ret = hns5_poe_group_bp_th_update(dev);
+    if (ret != 0) {
+        hns5_err(dev, "failed to update poe group bp threshold, ret:%d\n", ret);
+        return ret;
+    }
+
     /* dev_start restores every queue to STARTED and hns5_config_rss() then
      * rebuilds the default equal-share RETA over all of them (queue start/stop
      * does the same), overwriting a customized weighting; apps must re-download
@@ -1379,7 +1390,8 @@ static int hns5_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t rx_queue_id
     rxq->type = (priv->param.rxq_mode == HNS5_ETH_RXQ_MODE_GROUP) ?
         HNS5_ETH_RXQ_TYPE_GROUP : HNS5_ETH_RXQ_TYPE_QUEUE;
 
-    ret = hns5_eth_rx_queue_setup_poe(dev, rxq->group, nb_rx_desc);
+    /* open the POE group on its first queue; the group cap is set at dev_start */
+    ret = hns5_eth_rx_queue_setup_poe(dev, rxq);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_rx_queue_setup_poe, port:%d rxq:%u group:%u ret:%d\n",
             dev->data->port_id, rx_queue_id, rxq->group, ret);
@@ -1391,7 +1403,8 @@ static int hns5_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t rx_queue_id
             dev->data->port_id, rx_queue_id, rxq->pool_id, ret);
         goto err;
     }
-    /* per-queue share of the group bp budget; excess is dropped before buffer alloc */
+    /* per-queue cap is the queue's own rxd; over-watermark packets are dropped
+     * before buffer alloc */
     hns5_poe_rxq_bp_quota_apply(dev, rxq);
 
     return 0;
