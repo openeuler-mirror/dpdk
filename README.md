@@ -334,10 +334,8 @@ hns5 驱动注册为 **vdev 虚拟设备驱动**（`RTE_PMD_REGISTER_VDEV(net_hn
 | `macport` | 否 | 0~31 | `port` 值 | MAC 侧端口 ID（mport） |
 | `fw_tnl` | 否 | 0 或 1 | 1 | 硬件隧道分发表开关，`fw_tnl=0` 关闭 |
 | `base_tnl` | 否 | 0~256 | `port * 8` | 隧道分发表基址（每 cport 占 8 项） |
-| `hw_txq_id` | 否 | N | `port * 16` | 硬件 TM 发送队列起始编号 |
-| `hw_txq_num` | 否 | N | 8 | 硬件 TM 发送队列数量 |
 
-> **注意**：`port` 和 `macport` 均必须小于 32（驱动内部用于 `1U << id` 位图索引）。
+> **注意**：`port` 和 `macport` 均必须小于 32（驱动内部用于 `1U << id` 位图索引）。TX 队列数固定为 8（与 TM 每端口队列数一致），不支持通过 devarg 调整。
 
 #### 7.2 支持的端口模式（`mode` 参数取值）
 
@@ -361,7 +359,7 @@ FLEXMII_5G2P | FLEXMII_10G2P | FLEXMII_20G2P | FLEXMII_10G4P | FLEXMII_20G4P |
 - `--huge-dir /mnt/huge`：指定大页目录（见 6.3 节，需先配置并挂载 32M 大页）
 - `-d build/drivers`：指定 PMD 驱动库目录，EAL 从中加载 `librte_net_hns5.so`、`librte_mempool_hns5.so` 等驱动（缺失时的报错见 6.4 节）
 - `--vdev "net_hns5,..."`：创建 hns5 端口，必填 `port`/`share_group`/`mode` 三项
-- `--rxq=4 --txq=4`：收发队列数（最大收队列数受 `HNS5_POE_CPU_GRP_QUE_NUM` 限制）
+- `--rxq=4 --txq=4`：收发队列数（最大 8，收队列受 `HNS5_POE_CPU_GRP_QUE_NUM` 限制，发队列受 TM 每端口队列数限制）
 - `--forward-mode=io`：IO 转发模式（同口收发）
 
 进入交互模式后常用命令：

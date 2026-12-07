@@ -166,7 +166,7 @@ l2fwd-crypto 做 L2 转发 + 加密：收包 → SM4-CBC 加密 + SM3-HMAC → �
 ```bash
 ./build/examples/dpdk-l2fwd-crypto -l 0-1 \
     --vdev 'crypto_hns5' \
-    --vdev 'net_hns5_0,port=2,mode=10GBASE_R,hw_txq_id=32,share_group=2' \
+    --vdev 'net_hns5_0,port=2,mode=10GBASE_R,share_group=2' \
     --huge-dir /dev/hugepages-32M \
     -- \
     --cdev_type HW \

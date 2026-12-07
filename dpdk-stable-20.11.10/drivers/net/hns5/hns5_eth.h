@@ -86,8 +86,6 @@ struct hns5_eth_port_param
     enum hidrv_mag_port_speed port_speed;   // mac speed
     enum hidrv_mag_duplex_mode duplex_mode; // duplex mode
     uint32_t autoneg;                       // /**< RTE_ETH_LINK_[AUTONEG/FIXED] */
-    uint32_t hw_txq_start;                  // TX TM port start queue id, default=cport_id*16 (TM maps 16x port)
-    uint32_t hw_txq_num;                    // TX TM port queue count, default 16
     uint32_t max_frame_len;
     uint32_t min_frame_len;
     uint8_t fw_tnl_enable;                  // fw_tnl enable: default 1 (devargs optional), set fw_tnl=0 to disable

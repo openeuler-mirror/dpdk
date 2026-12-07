@@ -74,7 +74,6 @@
 #include "hns5_hairpin.h"
 
 #define HNS5_ETH_DEV_INFO_NAME_LEN     64
-#define HNS5_ETH_DEFAULT_HW_TXQ_NUM    8
 #define HNS5_ETH_POOL_MAX              64      // global max pool count
 #define HNS5_ETH_MAX_RX_MEMPOOLS       8       // max mempools per rxq
 #define HNS5_LSC_POLL_INTERVAL_US      250000  // lsc polling interval: 250ms, also the only source reporting link up
@@ -1237,7 +1236,8 @@ static int hns5_eth_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_in
     dev_info->max_rx_pktlen = PPE_SUPPORT_FRAME_MAX;
     /* RX queue limit set by POE CPU group queue count, see hns5_poe.h:HNS5_POE_CPU_GRP_QUE_NUM */
     dev_info->max_rx_queues = HNS5_POE_CPU_GRP_QUE_NUM;
-    dev_info->max_tx_queues = (uint16_t)HNS5_ETH_MAX_TXQ_NUM;
+    /* TX queue limit matches TM queues opened per port, see hns5_tm.c */
+    dev_info->max_tx_queues = QUEUE_NUM_PER_PORT;
     dev_info->min_rx_bufsize = 256;     // bmu buf granule 256 bytes
     dev_info->rx_offload_capa = DEV_RX_OFFLOAD_SCATTER | DEV_RX_OFFLOAD_RSS_HASH |
                                 DEV_RX_OFFLOAD_KEEP_CRC | DEV_RX_OFFLOAD_VLAN_STRIP |
@@ -1420,7 +1420,7 @@ static int hns5_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t tx_queue_id
     struct hns5_eth_tx_queue *txq = NULL;
     // queue spec check
     HNS5_SECONDARY_EPERM(dev, "tx_queue_setup");
-    if (tx_conf == NULL || tx_queue_id >= HNS5_ETH_MAX_TXQ_NUM) {
+    if (tx_conf == NULL || tx_queue_id >= QUEUE_NUM_PER_PORT) {
         hns5_err(dev, "%s\n", strerror(EINVAL));
         return -EINVAL;
     }
@@ -1431,7 +1431,8 @@ static int hns5_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t tx_queue_id
     txq->port_id = dev->data->port_id;
     txq->queue_id = tx_queue_id;
     txq->tm_port = priv->param.cport_id;
-    txq->tm_queue_id = priv->param.hw_txq_start + (tx_queue_id % priv->param.hw_txq_num);
+    /* TM init binds QUEUE_NUM_PER_PORT queues per loc, loc_id = cport_id * 2 */
+    txq->tm_queue_id = priv->param.cport_id * (QUEUE_NUM_PER_PORT * 2) + tx_queue_id;
     txq->poe_vfhandle = priv->poe_vfhandle;
     txq->priv = priv;
     txq->nb_tx_desc = nb_tx_desc;
@@ -1945,21 +1946,14 @@ static int hns5_eth_params_parse(struct rte_vdev_device *vdev, struct rte_eth_de
             priv->param.cport_id, priv->param.mport_id);
         goto free_kvargs;
     }
-    priv->param.hw_txq_num = HNS5_ETH_DEFAULT_HW_TXQ_NUM;
-    if (hns5_kvargs_read_u32(kvlist, "hw_txq_num", &priv->param.hw_txq_num, false) != 0)
-        goto free_kvargs;
-    priv->param.hw_txq_start = priv->param.cport_id * 16; /* TM queue maps 16x port, matches default hw_txq_num=16 */
-    if (hns5_kvargs_read_u32(kvlist, "hw_txq_id", &priv->param.hw_txq_start, false) != 0)
-        goto free_kvargs;
 
     rte_kvargs_free(kvlist);
 
-    hns5_info(dev, "cport:%u macport:%u mode:%u speed:%u share_group:%u rxq_mode:%s base_tnl:%u fw_tnl_enable:%u hw_txq_start:%u hw_txq_num:%u\n",
+    hns5_info(dev, "cport:%u macport:%u mode:%u speed:%u share_group:%u rxq_mode:%s base_tnl:%u fw_tnl_enable:%u\n",
         priv->param.cport_id, priv->param.mport_id, priv->param.port_mode, priv->param.port_speed,
         priv->param.share_group,
         priv->param.rxq_mode == HNS5_ETH_RXQ_MODE_GROUP ? "group" : "queue",
-        priv->param.base_tnl, priv->param.fw_tnl_enable,
-        priv->param.hw_txq_start, priv->param.hw_txq_num);
+        priv->param.base_tnl, priv->param.fw_tnl_enable);
     return 0;
 
 free_kvargs:
@@ -2308,8 +2302,6 @@ RTE_PMD_REGISTER_PARAM_STRING(net_hns5,
     "rxq_mode=<0(queue)|1(group)>"
     "fw_tnl=<0|1>"
     "base_tnl=<0-4095>"
-    "hw_txq_id=<N>"
-    "hw_txq_num=<N>"
     "mode=<100BASE_FX|1000BASE_X|SGMII|QSGMII|2G5BASE_X|10GBASE_R|FLEXMII_5G2P|FLEXMII_10G2P|FLEXMII_20G2P|\
     FLEXMII_10G4P|FLEXMII_20G4P|5GBASE_R|5GBASE_KR|XAUI|25GBASE_R|40GBASE_R|50GBASE_R|100GBASE_R>"
 );
