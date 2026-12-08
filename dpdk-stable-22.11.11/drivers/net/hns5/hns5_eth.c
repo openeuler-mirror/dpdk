@@ -72,7 +72,7 @@
 #include "hns5_mp.h"
 #include "hns5_hairpin.h"
 
-#define HNS5_ETH_POOL_MAX              64      // global max pool count
+#define HNS5_ETH_POOL_MAX              16      // hardware pool count (BMU/PPE)
 #define HNS5_ETH_MAX_RX_MEMPOOLS       8       // max mempools per rxq
 #define HNS5_LSC_POLL_INTERVAL_US      250000  // lsc polling interval: 250ms, also the only source reporting link up
 #define HNS5_LSC_CB_UNREG_MAX_RETRIES  5       // lsc callback unregister retry count
@@ -1257,10 +1257,19 @@ static int hns5_eth_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_in
     return 0;
 }
 
-/* Hardware RX buffer size derived from the mempool layout. */
+/*
+ * Hardware RX buffer size derived from the mempool layout.
+ * Returns 0 when the mempool cannot hold a payload after the headroom; the
+ * caller must treat that as an invalid RX pool.
+ */
 static uint32_t hns5_eth_rx_buf_size(struct rte_mempool *mp)
 {
-    return rte_pktmbuf_data_room_size(mp) - RTE_PKTMBUF_HEADROOM +
+    uint16_t data_room = rte_pktmbuf_data_room_size(mp);
+
+    /* data_room is 16-bit and may be smaller than the headroom. */
+    if (data_room < RTE_PKTMBUF_HEADROOM)
+        return 0;
+    return data_room - RTE_PKTMBUF_HEADROOM +
            rte_pktmbuf_ppe_skip(mp) + BMU_BD_LEN;
 }
 
@@ -1271,18 +1280,24 @@ static uint32_t hns5_eth_rx_buf_size(struct rte_mempool *mp)
 */
 static int hns5_eth_ppe_pool_init(struct rte_eth_dev *dev, struct rte_mempool *mp)
 {
-    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+    struct hns5_eth_priv *priv;
     int ret = 0;
     struct hidrv_ppe_pool_conf pool_cnf = { 0 };
 
+    /* Check before dereferencing dev (priv_get/hns5_err both touch dev->data). */
     if (dev == NULL || mp == NULL) {
-        hns5_err(dev, "%s\n", strerror(EINVAL));
+        hns5_log_error("%s\n", strerror(EINVAL));
         return -EINVAL;
     }
+    priv = hns5_eth_priv_get(dev);
     if ((priv->pool_inited & (1 << mp->pool_id)) != 0)
         return 0;
     pool_cnf.align_size = 0;
     pool_cnf.buffer_size = hns5_eth_rx_buf_size(mp);
+    if (pool_cnf.buffer_size == 0) {
+        hns5_err(dev, "invalid rx buffer size for mempool %s\n", mp->name);
+        return -EINVAL;
+    }
     pool_cnf.sop_skip = rte_pktmbuf_ppe_skip(mp);
     pool_cnf.not_sop_skip = rte_pktmbuf_ppe_skip(mp);
     ret = hidrv_ppe_vf_open_pool(priv->ppe_vf_devid, mp->pool_id, &pool_cnf);
