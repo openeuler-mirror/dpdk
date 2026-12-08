@@ -2536,19 +2536,22 @@ start_port(portid_t pid)
 			continue;
 		}
 
-		if (!is_proc_primary()) {
-			/* Secondary: queues were set up/started by the primary, mark local state. */
-			for (qi = 0; qi < nb_rxq; qi++)
-				port->rxq[qi].state =
-					port->rxq[qi].conf.rx_deferred_start ?
-					RTE_ETH_QUEUE_STATE_STOPPED :
-					RTE_ETH_QUEUE_STATE_STARTED;
-			for (qi = 0; qi < nb_txq; qi++)
-				port->txq[qi].state =
-					port->txq[qi].conf.tx_deferred_start ?
-					RTE_ETH_QUEUE_STATE_STOPPED :
-					RTE_ETH_QUEUE_STATE_STARTED;
-		}
+		/*
+		 * rte_eth_dev_start() reset the queue states: rebuild them
+		 * from the queue configuration. On a secondary the primary
+		 * set the queues up; on the primary they were restarted,
+		 * except the deferred-start ones.
+		 */
+		for (qi = 0; qi < nb_rxq; qi++)
+			port->rxq[qi].state =
+				port->rxq[qi].conf.rx_deferred_start ?
+				RTE_ETH_QUEUE_STATE_STOPPED :
+				RTE_ETH_QUEUE_STATE_STARTED;
+		for (qi = 0; qi < nb_txq; qi++)
+			port->txq[qi].state =
+				port->txq[qi].conf.tx_deferred_start ?
+				RTE_ETH_QUEUE_STATE_STOPPED :
+				RTE_ETH_QUEUE_STATE_STARTED;
 
 		if (is_proc_primary() && port->need_reconfig > 0) {
 			port->need_reconfig = 0;
