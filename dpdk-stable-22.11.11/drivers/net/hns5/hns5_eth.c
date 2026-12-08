@@ -595,11 +595,11 @@ static int hns5_eth_dev_close(struct rte_eth_dev *dev)
     }
 
     for (int i = 0; i < HNS5_ETH_POOL_MAX; i++) {
-        if ((priv->pool_inited & (1 << i)) != 0) {
+        if ((priv->pool_inited & (1U << i)) != 0) {
             ret = hidrv_ppe_vf_close_pool(priv->ppe_vf_devid, i);
             if (ret != 0)
                 hns5_warn(dev, "failed to close pool:%d, ret:%d\n", i, ret);
-            priv->pool_inited &= ~(1 << i);
+            priv->pool_inited &= ~(1U << i);
         }
     }
 
@@ -1290,7 +1290,7 @@ static int hns5_eth_ppe_pool_init(struct rte_eth_dev *dev, struct rte_mempool *m
         return -EINVAL;
     }
     priv = hns5_eth_priv_get(dev);
-    if ((priv->pool_inited & (1 << mp->pool_id)) != 0)
+    if ((priv->pool_inited & (1U << mp->pool_id)) != 0)
         return 0;
     pool_cnf.align_size = 0;
     pool_cnf.buffer_size = hns5_eth_rx_buf_size(mp);
@@ -1305,7 +1305,7 @@ static int hns5_eth_ppe_pool_init(struct rte_eth_dev *dev, struct rte_mempool *m
         hns5_err(dev, "failed to hidrv_ppe_vf_open_pool, pool_id:%lu ret:%d\n", mp->pool_id, ret);
         return ret;
     }
-    priv->pool_inited |= (1 << mp->pool_id);
+    priv->pool_inited |= (1U << mp->pool_id);
     return 0;
 }
 
@@ -2297,7 +2297,7 @@ RTE_PMD_REGISTER_VDEV(net_hns5, net_hns5_pmd);
 RTE_PMD_REGISTER_PARAM_STRING(net_hns5,
     "port=<0-31>"
     "macport=<0-31>"
-    "share_group=<0-31>"
+    "share_group=<0-23>"
     "rxq_mode=<0(queue)|1(group)>"
     "fw_tnl=<0|1>"
     "base_tnl=<0-4095>"

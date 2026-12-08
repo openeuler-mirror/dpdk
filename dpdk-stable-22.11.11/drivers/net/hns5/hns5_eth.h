@@ -244,7 +244,7 @@ struct hns5_eth_priv {
     struct hns5_fdir_info fdir;
     LIST_HEAD(flows, hns5_flow) flow_list;
     LIST_HEAD(counters, hns5_flow_counter) flow_counters;
-    uint64_t pool_inited;
+    uint32_t pool_inited;
     /* rss */
     struct hns5_rss_info rss;
     /* tc */
