@@ -442,6 +442,12 @@ construct_mbuf_with_poe_msg_chain(struct rte_mbuf *ppmbuf, uint64_t next_phys_ad
 {
     struct rte_mbuf *tail = ppmbuf;
 
+    /*
+     * Rebuild the whole-packet length from the actual segment lengths while
+     * walking the chain; BD word3 may be unwritten or inconsistent.
+     */
+    fistmbuf->pkt_len = fistmbuf->data_len;
+
     while (next_phys_addr != 0) {
         ppe_rx_desc_t *rxd = (ppe_rx_desc_t *)hns5_bmu_phys2virt(next_phys_addr);
 
@@ -471,6 +477,7 @@ construct_mbuf_with_poe_msg_chain(struct rte_mbuf *ppmbuf, uint64_t next_phys_ad
         mbuf->next = 0;
         mbuf->ol_flags = 0;
         mbuf->data_len = rxd->frag.data_len;
+        fistmbuf->pkt_len += mbuf->data_len;
         fistmbuf->nb_segs++;
 
         if (likely((rxd->head.next_addr_l | rxd->head.next_addr_h) == 0))
@@ -593,6 +600,11 @@ construct_mbuf_with_poe_msg(const union ndrv_poe_msg *get_msg, ppe_rx_desc_t *rx
     rte_pktmbuf_reset(mbuf);
     mbuf->data_off = rte_pktmbuf_ppe2m_data_offset(mbuf, data_offset);
     mbuf->port = get_msg->packet_msg.sourceport;
+    /* HW may leave the whole-packet length (BD word3) unwritten, stale or
+     * carrying a different unit for a single-buffer packet while data_len is
+     * already valid; the packet length is then the buffer data length. */
+    if (likely(next_paddr == 0))
+        pkt_len = data_len;
     mbuf->data_len = data_len;
     mbuf->pkt_len = pkt_len;
     mbuf->hash.rss = get_msg->packet_msg.vqi;
