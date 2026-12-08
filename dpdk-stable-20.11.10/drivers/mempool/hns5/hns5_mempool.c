@@ -52,7 +52,8 @@
 
 #define HNS5_DISABLE 0
 #define HNS5_ENABLE 1
-#define MP_TOTAL_ELT_SIZE(mp) ((mp)->header_size + (mp)->elt_size + (mp)->trailer_size)
+#define MP_TOTAL_ELT_SIZE(mp) \
+    ((size_t)(mp)->header_size + (mp)->elt_size + (mp)->trailer_size)
 #define HNS5_BMU_MODULE_INIT_USER 1
 #define POOL_MAX 16
 #define BMU_QOS_NUM (9)
@@ -424,12 +425,10 @@ static int get_mempool_id(struct rte_mempool *mp, uint32_t *pool_id)
 
 static uint32_t hns5_mp_get_buffer_pad_size(const struct rte_mempool *mp)
 {
-    uint32_t total_elt_sz, hw_pad_size;
-    size_t value;
+    uint32_t value, hw_pad_size;
 
-    total_elt_sz = MP_TOTAL_ELT_SIZE(mp);
     // For BMU perf, buffer size must be a multiple of 256B; nKB+256B or nKB-256B performs better, and 128B-aligned data_room start performs better;
-    value = (BUM_HARD_HEAD_LEN + total_elt_sz) % SIZE_1K;
+    value = (uint32_t)((BUM_HARD_HEAD_LEN + MP_TOTAL_ELT_SIZE(mp)) % SIZE_1K);
     if (value <= BMU_BUFF_SIZE_STEP) {
         hw_pad_size = (BMU_BUFF_SIZE_STEP - value);
     } else if (value <= (SIZE_1K - BMU_BUFF_SIZE_STEP)) {
@@ -441,14 +440,16 @@ static uint32_t hns5_mp_get_buffer_pad_size(const struct rte_mempool *mp)
     return hw_pad_size;
 }
 
-static uint32_t hns5_mp_get_buffer_total_size(const struct rte_mempool *mp)
+static size_t hns5_mp_get_buffer_total_size(const struct rte_mempool *mp)
 {
-    return BUM_HARD_HEAD_LEN + MP_TOTAL_ELT_SIZE(mp) + hns5_mp_get_buffer_pad_size(mp);
+    return BUM_HARD_HEAD_LEN + MP_TOTAL_ELT_SIZE(mp) +
+        hns5_mp_get_buffer_pad_size(mp);
 }
 
 static int hns5_align_mp_size(struct rte_mempool *mp)
 {
-    uint32_t block_size, bmu_buf_size, elt_num_per_block;
+    uint32_t block_size, elt_num_per_block;
+    size_t bmu_buf_size;
     int ret;
 
     bmu_buf_size = hns5_mp_get_buffer_total_size(mp);
@@ -457,6 +458,11 @@ static int hns5_align_mp_size(struct rte_mempool *mp)
     if (ret != 0) {
         RTE_LOG(ERR, PMD, "[hns5_bmu] get_mempool_block_size fail %d\n", ret);
         return ret;
+    }
+    if (bmu_buf_size == 0 || bmu_buf_size > block_size) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] invalid buffer size %zu, block size %u\n",
+            bmu_buf_size, block_size);
+        return -EINVAL;
     }
     elt_num_per_block = block_size / bmu_buf_size;
     if (mp->size % elt_num_per_block != 0) { // mp->size not block-aligned, print warning, no return
@@ -670,7 +676,7 @@ static uint32_t hns5_bmu_get_count(const struct rte_mempool *mp)
 static int bmu_buffer_add_soft_magic(const struct rte_mempool *mp, char *vaddr, size_t len)
 {
     uint32_t block_size;
-    uint32_t buffer_size = hns5_mp_get_buffer_total_size(mp);
+    size_t buffer_size = hns5_mp_get_buffer_total_size(mp);
     bmu_buff_hdr_t *bmu_hdr = NULL;
     uint32_t block_num, buf_num_per_block;
     int ret;
@@ -679,6 +685,11 @@ static int bmu_buffer_add_soft_magic(const struct rte_mempool *mp, char *vaddr, 
     if (ret != 0) {
         RTE_LOG(ERR, PMD, "[hns5_bmu] get_mempool_block_size fail %d\n", ret);
         return ret;
+    }
+    if (buffer_size == 0 || buffer_size > block_size) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] invalid buffer size %zu, block size %u\n",
+            buffer_size, block_size);
+        return -EINVAL;
     }
     block_num = len / block_size;
     buf_num_per_block = block_size / buffer_size;
@@ -748,7 +759,8 @@ static int hns5_mp_phy_pool_inject_block(struct rte_mempool *mp __rte_unused, ui
 
 static int hns5_logic_pool_init(struct rte_mempool *mp, uint32_t pool_id)
 {
-    uint32_t buffer_size, buf_num_per_block;
+    size_t buffer_size;
+    uint32_t buf_num_per_block;
     struct hidrv_bmu_ppe_qos_thld qos_thld = {0};
     uint32_t i;
     int ret;
@@ -765,14 +777,19 @@ static int hns5_logic_pool_init(struct rte_mempool *mp, uint32_t pool_id)
     }
 
     buffer_size = hns5_mp_get_buffer_total_size(mp);
+    if (buffer_size == 0 || buffer_size > blk_size) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] invalid buffer size %zu, block size %u\n",
+            buffer_size, blk_size);
+        return -EINVAL;
+    }
     if ((buffer_size % HNS5_BMU_ALIGN_SIZE) != 0) {
-        RTE_LOG(ERR, PMD, "[hns5_bmu] BMU name %s buff size must be can sz 256 equal 0, now it %d(%d,%d,%d) %d %d\n",
+        RTE_LOG(ERR, PMD, "[hns5_bmu] BMU name %s buff size must be can sz 256 equal 0, now it %zu(%d,%d,%d) %d %d\n",
             mp->name, buffer_size, mp->header_size, mp->elt_size, mp->trailer_size, BUM_HARD_HEAD_LEN, HNS5_BMU_ALIGN_SIZE);
         return -EINVAL;
     }
     buf_num_per_block = blk_size / buffer_size;
 
-    RTE_LOG(DEBUG, PMD, "[hns5_bmu] pool_id=%u, buffer_size=%u, blk_size=%u, buf_num_per_block=%u, mp->size=%u, max_block_num=%u\n",
+    RTE_LOG(DEBUG, PMD, "[hns5_bmu] pool_id=%u, buffer_size=%zu, blk_size=%u, buf_num_per_block=%u, mp->size=%u, max_block_num=%u\n",
         pool_id, buffer_size, blk_size, buf_num_per_block, mp->size, mp->size / buf_num_per_block);
 
     vlp_cfg.buffer_size = buffer_size;
@@ -844,6 +861,10 @@ static int hns5_bmu_mbuf_populate(struct rte_mempool *mp, unsigned int max_objs,
     }
 
     total_elt_sz = hns5_mp_get_buffer_total_size(mp);
+    if (total_elt_sz == 0) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] invalid buffer size 0\n");
+        return -EINVAL;
+    }
 
     for (off = 0, i = 0; off + total_elt_sz <= len && i < max_objs; i++) {
         off += (BUM_HARD_HEAD_LEN + mp->header_size);
@@ -874,10 +895,9 @@ static ssize_t hns5_bmu_calc_mem_size(const struct rte_mempool *mp,
                      uint32_t obj_num, __rte_unused uint32_t pg_shift,
                      size_t *min_chunk_size, size_t *align)
 {
-    size_t mem_size;
+    size_t mem_size, total_elt_sz;
+    uint32_t obj_per_block, block_size;
     int ret;
-    uint32_t obj_per_block;
-    uint32_t total_elt_sz, block_size;
 
     ret = hns5_get_mempool_block_size(&block_size);
     if (ret != 0) {
@@ -887,8 +907,13 @@ static ssize_t hns5_bmu_calc_mem_size(const struct rte_mempool *mp,
     *align = block_size;
     *min_chunk_size = block_size;
     total_elt_sz = hns5_mp_get_buffer_total_size(mp);
+    if (total_elt_sz == 0 || total_elt_sz > block_size) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] invalid buffer size %zu, block size %u\n",
+            total_elt_sz, block_size);
+        return -EINVAL;
+    }
     obj_per_block = block_size / total_elt_sz;
-    mem_size = (obj_num + obj_per_block - 1) / obj_per_block * block_size; // RTE_ALIGN_CEIL(obj_num, obj_per_block) * block_size
+    mem_size = ((size_t)obj_num + obj_per_block - 1) / obj_per_block * block_size; // RTE_ALIGN_CEIL(obj_num, obj_per_block) * block_size
 
     return mem_size;
 }
