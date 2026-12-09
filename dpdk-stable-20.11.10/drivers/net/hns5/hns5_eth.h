@@ -194,6 +194,7 @@ struct hns5_eth_tx_queue {
 struct hns5_flow {
     LIST_ENTRY(hns5_flow) next;
     struct hns5_fdir_rule_ele *fdir_rule;
+    struct rte_flow *flow;                  /* handle returned to the application */
 };
 
 struct hns5_rss_info {

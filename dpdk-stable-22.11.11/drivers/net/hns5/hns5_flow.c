@@ -972,6 +972,7 @@ static int hns5_flow_create_fdir_rule(struct rte_eth_dev *dev, struct hns5_fdir_
 
     memcpy(&fdir_rule_ptr->fdir_conf, fdir_rule, sizeof(struct hns5_fdir_rule));
     hns5_flow_ptr->fdir_rule = fdir_rule_ptr;
+    hns5_flow_ptr->flow = flow;
 
     LIST_INSERT_HEAD(&priv->flow_list, hns5_flow_ptr, next);
 
@@ -1184,6 +1185,7 @@ static int hns5_flow_flush(struct rte_eth_dev *dev, struct rte_flow_error *error
         }
         LIST_REMOVE(hns5_flow_ptr, next);
         rte_free(hns5_flow_ptr->fdir_rule);
+        rte_free(hns5_flow_ptr->flow);
         rte_free(hns5_flow_ptr);
     }
 
