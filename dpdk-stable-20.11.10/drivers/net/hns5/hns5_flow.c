@@ -164,6 +164,9 @@ static int hns5_handle_action_queue(struct rte_eth_dev *dev, const struct rte_fl
 	const struct rte_flow_action_queue *queue = (const struct rte_flow_action_queue *)action->conf;
 	struct hns5_eth_rx_queue *rxq;
 
+	if (queue == NULL)
+		return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, action,
+					  "Action queue conf is NULL");
 	if (queue->index >= dev->data->nb_rx_queues)
 		return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, action,
 					  "Invalid queue index");
@@ -251,6 +254,10 @@ static int hns5_handle_actions(struct rte_eth_dev *dev, const struct rte_flow_ac
                                               actions, "Ingress rule not support count action");
                 }
                 act_count = (const struct rte_flow_action_count *)actions->conf;
+                if (act_count == NULL) {
+                    return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, actions,
+                                              "Action count conf is NULL");
+                }
                 counter_num = priv->fdir.fd_cfg.cnt_num[HNS5_FD_STAGE_1];
                 if (act_count->id >= counter_num) {
                     return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, actions,
