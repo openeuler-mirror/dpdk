@@ -333,7 +333,7 @@ hns5 驱动注册为 **vdev 虚拟设备驱动**（`RTE_PMD_REGISTER_VDEV(net_hn
 | `mode` | 是 | 见 7.2 节 | 无 | MAC 端口模式（物理接口协议类型） |
 | `macport` | 否 | 0~31 | `port` 值 | MAC 侧端口 ID（mport） |
 | `fw_tnl` | 否 | 0 或 1 | 1 | 硬件隧道分发表开关，`fw_tnl=0` 关闭 |
-| `base_tnl` | 否 | 0~256 | `port * 8` | 隧道分发表基址（每 cport 占 8 项） |
+| `base_tnl` | 否 | 0~248 | `port * 8` | 隧道分发表基址（每 cport 占 8 项） |
 
 > **注意**：`port` 和 `macport` 均必须小于 32（驱动内部用于 `1U << id` 位图索引）。TX 队列数固定为 8（与 TM 每端口队列数一致），不支持通过 devarg 调整。
 

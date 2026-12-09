@@ -27,6 +27,7 @@ extern "C" {
 #define HNS5_ETH_MAX_RXQ_NUM   64
 #define HNS5_ETH_MAX_TXQ_NUM   64
 #define HNS5_FWL_TNL_MAX_NUM   8           /* fw_tnl channels per cport */
+#define HNS5_FW_TNL_TOTAL_NUM  256         /* hardware fw_tnl entries, indices 0..255 */
 
 #define HNS5_ETH_RX_BURST_CNT  32
 #define HNS5_ETH_TX_BURST_CNT  32

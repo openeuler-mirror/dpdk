@@ -1961,6 +1961,12 @@ static int hns5_eth_params_parse(struct rte_vdev_device *vdev, struct rte_eth_de
             priv->param.cport_id, priv->param.mport_id);
         goto free_kvargs;
     }
+    /* fw_tnl has 256 entries; a port uses up to HNS5_POE_CPU_GRP_QUE_NUM consecutive ones */
+    if (priv->param.base_tnl > HNS5_FW_TNL_TOTAL_NUM - HNS5_POE_CPU_GRP_QUE_NUM) {
+        hns5_err(dev, "invalid base_tnl:%u, must be 0..%u\n",
+            priv->param.base_tnl, HNS5_FW_TNL_TOTAL_NUM - HNS5_POE_CPU_GRP_QUE_NUM);
+        goto free_kvargs;
+    }
 
     rte_kvargs_free(kvlist);
 
@@ -2321,7 +2327,7 @@ RTE_PMD_REGISTER_PARAM_STRING(net_hns5,
     "share_group=<0-23>"
     "rxq_mode=<0(queue)|1(group)>"
     "fw_tnl=<0|1>"
-    "base_tnl=<0-4095>"
+    "base_tnl=<0-248>"
     "mode=<100BASE_FX|1000BASE_X|SGMII|QSGMII|2G5BASE_X|10GBASE_R|FLEXMII_5G2P|FLEXMII_10G2P|FLEXMII_20G2P|\
     FLEXMII_10G4P|FLEXMII_20G4P|5GBASE_R|5GBASE_KR|XAUI|25GBASE_R|40GBASE_R|50GBASE_R|100GBASE_R>"
 );
