@@ -13,7 +13,6 @@
 #include <rte_eal.h>
 #include <rte_malloc.h>
 #include <rte_memcpy.h>
-#include <rte_memzone.h>
 #include <rte_string_fns.h>
 #include <rte_bus_vdev.h>
 #include <rte_bus_pci.h>
@@ -73,7 +72,6 @@
 #include "hns5_mp.h"
 #include "hns5_hairpin.h"
 
-#define HNS5_ETH_DEV_INFO_NAME_LEN     64
 #define HNS5_ETH_POOL_MAX              16      // hardware pool count (BMU/PPE)
 #define HNS5_ETH_MAX_RX_MEMPOOLS       8       // max mempools per rxq
 #define HNS5_LSC_POLL_INTERVAL_US      250000  // lsc polling interval: 250ms, also the only source reporting link up
@@ -551,11 +549,15 @@ static int hns5_eth_dev_stop(struct rte_eth_dev *dev)
         hns5_warn(dev, "failed to stop secondary data path, continue stop, ret:%d\n", ret);
 
     ret = hns5_eth_dev_set_link_down(dev);
-    if (ret != 0) {
-        hns5_err(dev, "failed to linkdown, ret:%d\n", ret);
-        return ret;
-    }
+    if (ret != 0)
+        hns5_warn(dev, "failed to linkdown, continue stop, ret:%d\n", ret);
 
+    /*
+     * Always disable the queues: stop must not abort half-way, otherwise the
+     * burst stays armed and the port can never be closed (ethdev keeps
+     * dev_started set unless stop returns 0). Clearing the POE group inputs
+     * also keeps traffic out of the BMU pools that close() is about to free.
+     */
     hns5_stop_rx_queues(dev, vcpu);
 
     for (uint32_t i = 0; i < dev->data->nb_tx_queues; i++) {
@@ -582,6 +584,9 @@ static int hns5_eth_dev_close(struct rte_eth_dev *dev)
     }
 
     /* Primary closes only a stopped port; dev_stop() already broadcast STOP_RXTX. */
+
+    /* Release the rte_flow rules created by the application before hw teardown. */
+    hns5_flow_uninit(dev);
 
     vfhandle = hidrv_ppe_vf_get_ndrv_handle(priv->ppe_vf_devid);
     if (vfhandle != NULL) {
@@ -614,6 +619,10 @@ static int hns5_eth_dev_close(struct rte_eth_dev *dev)
     /* Delete the L2 MAC entry added at probe (random MAC) */
     (void)hns5_l2_del_entry(dev, priv->address.addr_bytes, 0);
 
+    /*
+     * The core release_port() that follows dev_close() rte_free()s mac_addrs;
+     * it aliases priv->address, so detach it first.
+     */
     dev->data->mac_addrs = NULL;
     hns5_mp_uninit(dev);
     hns5_info(dev, "port:%u succeed to close\n", dev->data->port_id);
@@ -1622,10 +1631,6 @@ static int hns5_eth_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_con
     return 0;
 }
 
-
-static const char *MZ_RTE_ETH_DEV_RX_QUEUE = "rte_eth_dev_rx_queue";
-static const char *MZ_RTE_ETH_DEV_TX_QUEUE = "rte_eth_dev_tx_queue";
-
 /**
  * @brief Release RX queue
  * @param rxq  queue ptr from framework, unused
@@ -1761,10 +1766,6 @@ static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
     struct rte_eth_dev_data *data = NULL;
     struct rte_eth_dev *dev = NULL;
     struct hns5_eth_priv *priv = NULL;
-    const unsigned flags = 0;
-    const struct rte_memzone *mz_rx = NULL;
-    const struct rte_memzone *mz_tx = NULL;
-    char dev_name[HNS5_ETH_DEV_INFO_NAME_LEN] = {0};
     const char *name = NULL;
 
     name = rte_vdev_device_name(vdev);
@@ -1779,27 +1780,9 @@ static struct rte_eth_dev *hns5_eth_dev_create(struct rte_vdev_device *vdev)
     priv->intr_fd = -1; /* lsc irq not requested yet */
 
     data->mac_addrs = &priv->address;
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, dev->data->port_id);
-    mz_rx = rte_memzone_reserve(dev_name, sizeof(void *) * HNS5_ETH_MAX_RXQ_NUM, rte_socket_id(), flags);
-    if (mz_rx == NULL) {
-        rte_errno = ENOMEM;
-        return NULL;
-    }
-    memset(mz_rx->addr, 0, sizeof(void *) * HNS5_ETH_MAX_RXQ_NUM);
-    data->rx_queues = mz_rx->addr;
-
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, dev->data->port_id);
-    mz_tx = rte_memzone_reserve(dev_name, sizeof(void *) * HNS5_ETH_MAX_TXQ_NUM, rte_socket_id(), flags);
-    if (mz_tx == NULL) {
-        rte_errno = ENOMEM;
-        (void)rte_memzone_free(mz_rx);
-        return NULL;
-    }
-    memset(mz_tx->addr, 0, sizeof(void *) * HNS5_ETH_MAX_TXQ_NUM);
-    data->tx_queues = mz_tx->addr;
-
-    data->nb_rx_queues = (uint16_t)HNS5_ETH_MAX_RXQ_NUM;
-    data->nb_tx_queues = (uint16_t)HNS5_ETH_MAX_TXQ_NUM;
+    /* rx/tx queue pointer arrays are allocated by the ethdev core on configure. */
+    data->nb_rx_queues = 0;
+    data->nb_tx_queues = 0;
     data->numa_node = rte_socket_id();
 
     priv->bp_grp = (uint8_t)HNS5_POE_BP_SLOT_INVALID;
@@ -1999,14 +1982,14 @@ static int hns5_eth_dev_init_secondary(struct rte_vdev_device *vdev)
     ret = hns5_proc_init_secondary(dev);
     if (ret != 0) {
         hns5_err(dev, "secondary: failed to init process handles, ret:%d\n", ret);
-        return ret;
+        goto err_release;
     }
 
     /* per-process read of the endianness used by the rx path */
     ret = hns5_ppe_endian_mode_init(dev);
     if (ret != 0) {
         hns5_err(dev, "secondary: failed to init ppe endian mode, ret:%d\n", ret);
-        return ret;
+        goto err_release;
     }
 
     dev->dev_ops = &hns5_eth_dev_ops;
@@ -2018,11 +2001,19 @@ static int hns5_eth_dev_init_secondary(struct rte_vdev_device *vdev)
     ret = hns5_mp_init_secondary(dev);
     if (ret != 0) {
         hns5_err(dev, "secondary: failed to register mp action, ret:%d\n", ret);
-        return ret;
+        goto err_release;
     }
     rte_eth_dev_probing_finish(dev);
     hns5_info(dev, "secondary: attached\n");
     return 0;
+
+err_release:
+    /*
+     * Drop only this process's ethdev handle: the port and its resources
+     * belong to the primary, so no driver/hardware teardown may run here.
+     */
+    (void)rte_eth_dev_release_port(dev);
+    return ret;
 }
 
 static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
@@ -2036,29 +2027,29 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     ret = hns5_eth_params_parse(vdev, dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_params_parse\n");
-        return ret;
+        goto err_free_dev;
     }
     /* accelerator hardware init */
     ret = hns5_eth_poe_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_poe_init, ret:%d\n", ret);
-        return ret;
+        goto err_free_dev;
     }
     ret = hns5_eth_ppe_init_lsw(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_ppe_init, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
     ret = hns5_flow_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_flow_init, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
     if (hns5_get_tm_init_status() != true) {
         ret = hns5_tm_platform_dev_probe();
         if (ret != 0) {
             hns5_err(dev, "failed to hns5_tm_platform_dev_probe, ret:%d\n", ret);
-            goto err_bp_grp;
+            goto err_free_dev;
         }
     }
 
@@ -2066,19 +2057,19 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     ret = hns5_l2_mac_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_l2_mac_init, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
 
     /* cache the primary handles for the local data path + mp channel */
     ret = hns5_proc_init_primary(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_proc_init_primary, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
     ret = hns5_mp_init_primary(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_mp_init_primary, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
 
     /*
@@ -2090,9 +2081,15 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     rte_eth_dev_probing_finish(dev);
     return 0;
 
-err_bp_grp:
-    /* hns5_eth_poe_init() already claimed a bp slot; give it back on failure. */
-    hns5_poe_bp_grp_release(dev);
+err_free_dev:
+    /*
+     * Probe failure aborts startup; like the ethdev generic probe, no partial
+     * hw rollback is attempted here and process exit reclaims driver state.
+     * mac_addrs aliases priv->address, detach it so release_port() does not
+     * free it separately from dev_private.
+     */
+    dev->data->mac_addrs = NULL;
+    rte_eth_dev_release_port(dev);
     return ret;
 }
 
@@ -2107,9 +2104,6 @@ static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
 {
     const char *name = rte_vdev_device_name(vdev);
     struct rte_eth_dev *dev = (struct rte_eth_dev *)rte_eth_dev_allocated(name);
-    char dev_name[HNS5_ETH_DEV_INFO_NAME_LEN] = {0};
-    const struct rte_memzone *mz_rx = NULL;
-    const struct rte_memzone *mz_tx = NULL;
     int ret;
 
     if (name == NULL)
@@ -2122,33 +2116,22 @@ static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
         return 0;
     }
 
+    /* rte_eth_dev_close() already released the port: nothing left to remove. */
     if (dev == NULL)
-        return -EINVAL;
+        return 0;
 
-    /* A dead secondary must not leak the port: stop it, then release. */
+    /* Stop may fail on an already-dead port: log it and keep tearing down so
+     * the ethdev slot and driver resources are not leaked. */
     ret = hns5_eth_dev_stop(dev);
-    if (ret != 0) {
-        hns5_err(dev, "failed to stop port:%u, abort remove, ret:%d\n",
-                 dev->data->port_id, ret);
-        return ret;
-    }
+    if (ret != 0)
+        hns5_warn(dev, "failed to stop port:%u, continuing remove, ret:%d\n",
+                  dev->data->port_id, ret);
 
-    /* remove may happen without a prior close; return the bp_ppe slot here too */
-    (void)hns5_poe_bp_grp_release(dev);
-
-    /* rte_eth_dev_release_port() zeroes dev->data in the primary process, so
-     * save port_id before it is cleared to build the queue memzone names. */
-    int port_id = dev->data->port_id;
-
+    /* remove may happen without a prior close: run close to release flow,
+     * pools, RSS, L2 and mp resources, then release the ethdev slot. */
+    (void)hns5_eth_dev_close(dev);
+    dev->data->mac_addrs = NULL;
     rte_eth_dev_release_port(dev);
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_RX_QUEUE, port_id);
-    mz_rx = rte_memzone_lookup(dev_name);
-    if (mz_rx != NULL)
-        rte_memzone_free(mz_rx);
-    snprintf(dev_name, sizeof(dev_name), "%s_%d", MZ_RTE_ETH_DEV_TX_QUEUE, port_id);
-    mz_tx = rte_memzone_lookup(dev_name);
-    if (mz_tx != NULL)
-        rte_memzone_free(mz_tx);
     return 0;
 }
 

@@ -555,11 +555,15 @@ static int hns5_eth_dev_stop(struct rte_eth_dev *dev)
         hns5_warn(dev, "failed to stop secondary data path, continue stop, ret:%d\n", ret);
 
     ret = hns5_eth_dev_set_link_down(dev);
-    if (ret != 0) {
-        hns5_err(dev, "failed to linkdown, ret:%d\n", ret);
-        return ret;
-    }
+    if (ret != 0)
+        hns5_warn(dev, "failed to linkdown, continue stop, ret:%d\n", ret);
 
+    /*
+     * Always disable the queues: stop must not abort half-way, otherwise the
+     * burst stays armed and the port can never be closed (ethdev keeps
+     * dev_started set unless stop returns 0). Clearing the POE group inputs
+     * also keeps traffic out of the BMU pools that close() is about to free.
+     */
     hns5_stop_rx_queues(dev, vcpu);
 
     for (uint32_t i = 0; i < dev->data->nb_tx_queues; i++) {
@@ -586,6 +590,9 @@ static int hns5_eth_dev_close(struct rte_eth_dev *dev)
     }
 
     /* Primary closes only a stopped port; dev_stop() already broadcast STOP_RXTX. */
+
+    /* Release the rte_flow rules created by the application before hw teardown. */
+    hns5_flow_uninit(dev);
 
     vfhandle = hidrv_ppe_vf_get_ndrv_handle(priv->ppe_vf_devid);
     if (vfhandle != NULL) {
@@ -1990,14 +1997,14 @@ static int hns5_eth_dev_init_secondary(struct rte_vdev_device *vdev)
     ret = hns5_proc_init_secondary(dev);
     if (ret != 0) {
         hns5_err(dev, "secondary: failed to init process handles, ret:%d\n", ret);
-        return ret;
+        goto err_release;
     }
 
     /* per-process read of the endianness used by the rx path */
     ret = hns5_ppe_endian_mode_init(dev);
     if (ret != 0) {
         hns5_err(dev, "secondary: failed to init ppe endian mode, ret:%d\n", ret);
-        return ret;
+        goto err_release;
     }
 
     dev->dev_ops = &hns5_eth_dev_ops;
@@ -2009,11 +2016,19 @@ static int hns5_eth_dev_init_secondary(struct rte_vdev_device *vdev)
     ret = hns5_mp_init_secondary(dev);
     if (ret != 0) {
         hns5_err(dev, "secondary: failed to register mp action, ret:%d\n", ret);
-        return ret;
+        goto err_release;
     }
     rte_eth_dev_probing_finish(dev);
     hns5_info(dev, "secondary: attached\n");
     return 0;
+
+err_release:
+    /*
+     * Drop only this process's ethdev handle: the port and its resources
+     * belong to the primary, so no driver/hardware teardown may run here.
+     */
+    (void)rte_eth_dev_release_port(dev);
+    return ret;
 }
 
 static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
@@ -2027,29 +2042,29 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     ret = hns5_eth_params_parse(vdev, dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_params_parse\n");
-        return ret;
+        goto err_free_dev;
     }
     /* accelerator hardware init */
     ret = hns5_eth_poe_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_poe_init, ret:%d\n", ret);
-        return ret;
+        goto err_free_dev;
     }
     ret = hns5_eth_ppe_init_lsw(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_ppe_init, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
     ret = hns5_flow_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_flow_init, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
     if (hns5_get_tm_init_status() != true) {
         ret = hns5_tm_platform_dev_probe();
         if (ret != 0) {
             hns5_err(dev, "failed to hns5_tm_platform_dev_probe, ret:%d\n", ret);
-            goto err_bp_grp;
+            goto err_free_dev;
         }
     }
 
@@ -2057,19 +2072,19 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     ret = hns5_l2_mac_init(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_l2_mac_init, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
 
     /* cache the primary handles for the local data path + mp channel */
     ret = hns5_proc_init_primary(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_proc_init_primary, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
     ret = hns5_mp_init_primary(dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_mp_init_primary, ret:%d\n", ret);
-        goto err_bp_grp;
+        goto err_free_dev;
     }
 
     /*
@@ -2081,9 +2096,15 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     rte_eth_dev_probing_finish(dev);
     return 0;
 
-err_bp_grp:
-    /* hns5_eth_poe_init() already claimed a bp slot; give it back on failure. */
-    hns5_poe_bp_grp_release(dev);
+err_free_dev:
+    /*
+     * Probe failure aborts startup; like the ethdev generic probe, no partial
+     * hw rollback is attempted here and process exit reclaims driver state.
+     * mac_addrs aliases priv->address, detach it so release_port() does not
+     * free it separately from dev_private.
+     */
+    dev->data->mac_addrs = NULL;
+    rte_eth_dev_release_port(dev);
     return ret;
 }
 
@@ -2110,24 +2131,24 @@ static int net_hns5_vdev_remove(struct rte_vdev_device *vdev)
         return 0;
     }
 
+    /* rte_eth_dev_close() already released the port: nothing left to remove. */
     if (dev == NULL)
-        return -EINVAL;
+        return 0;
 
-    /* A dead secondary must not leak the port: stop it, then release. */
+    /* Stop may fail on an already-dead port: log it and keep tearing down so
+     * the ethdev slot and driver resources are not leaked. */
     ret = hns5_eth_dev_stop(dev);
-    if (ret != 0) {
-        hns5_err(dev, "failed to stop port:%u, abort remove, ret:%d\n",
-                 dev->data->port_id, ret);
-        return ret;
-    }
+    if (ret != 0)
+        hns5_warn(dev, "failed to stop port:%u, continuing remove, ret:%d\n",
+                  dev->data->port_id, ret);
 
-    /* remove may happen without a prior close; return the bp_ppe slot here too */
-    (void)hns5_poe_bp_grp_release(dev);
+    /* remove may happen without a prior close: run close to release flow,
+     * pools, RSS, L2 and mp resources before dropping the ethdev slot. */
+    (void)hns5_eth_dev_close(dev);
 
     /*
      * mac_addrs aliases priv->address inside dev_private; clear it so
      * rte_eth_dev_release_port() does not free it separately from dev_private.
-     * rx_queues/tx_queues are ethdev-owned and freed by release_port().
      */
     dev->data->mac_addrs = NULL;
     rte_eth_dev_release_port(dev);

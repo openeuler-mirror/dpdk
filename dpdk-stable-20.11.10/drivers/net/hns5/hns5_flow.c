@@ -1277,6 +1277,9 @@ void hns5_flow_uninit(struct rte_eth_dev *dev)
     (void)hns5_flow_flush(dev, &error);
 
     dev_data = hns5_eth_get_dev_data(dev);
-    pthread_mutex_destroy(&dev_data->flow_ops_mutex);
+    /*
+     * flow_ops_mutex is owned by the ethdev core and destroyed in
+     * rte_eth_dev_release_port(); only drop the thread-safe flag here.
+     */
     dev_data->dev_flags &= ~RTE_ETH_DEV_FLOW_OPS_THREAD_SAFE;
 }
