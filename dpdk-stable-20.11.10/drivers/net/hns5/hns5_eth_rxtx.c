@@ -91,6 +91,10 @@ static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd
                 if (nextaddr == 0)
                     return;
                 txd = hns5_bmu_phys2virt(nextaddr);
+                if (unlikely(txd == NULL)) {
+                    hns5_rxtx(ERR, "failed to translate txd chain next address\n");
+                    return;
+                }
             } while (nextaddr);
             break;
         case HIDRV_PPE_64BE:
@@ -106,6 +110,10 @@ static __rte_always_inline void hns5_ppe_txd_post_process(ppe_tx_desc_t *ppe_txd
                 if (nextaddr == 0)
                     return;
                 txd = hns5_bmu_phys2virt(nextaddr);
+                if (unlikely(txd == NULL)) {
+                    hns5_rxtx(ERR, "failed to translate txd chain next address\n");
+                    return;
+                }
             } while (nextaddr);
             break;
         default:
