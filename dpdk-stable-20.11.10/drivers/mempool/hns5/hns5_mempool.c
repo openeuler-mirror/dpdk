@@ -415,6 +415,11 @@ static int get_mempool_id(struct rte_mempool *mp, uint32_t *pool_id)
         RTE_LOG(ERR, PMD, "[hns5_bmu] get_mempool_id sscanf fail\n");
         return -EINVAL;
     }
+    if (id >= POOL_MAX) {
+        RTE_LOG(ERR, PMD, "[hns5_bmu] pool id %u in name '%s' out of range (max %u)\n",
+                id, mp->name, POOL_MAX - 1);
+        return -EINVAL;
+    }
     *pool_id = id;
 
     return 0;
