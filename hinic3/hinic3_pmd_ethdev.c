@@ -4278,12 +4278,6 @@ static int hinic3_rss_reta_query(struct rte_eth_dev *dev,
 	return 0;
 }
 
-static int hinic3_get_eeprom(__rte_unused struct rte_eth_dev *dev, struct rte_dev_eeprom_info *info)
-{
-	return hinic3_pmd_mml_lib(info->data, info->offset, info->data,
-		&info->length, info->length);
-}
-
 /**
  * Update the RETA indirection table.
  *
@@ -5235,7 +5229,6 @@ static const struct eth_dev_ops hinic3_pmd_ops = {
 	.rss_hash_conf_get             = hinic3_rss_conf_get,
 	.reta_update                   = hinic3_rss_reta_update,
 	.reta_query                    = hinic3_rss_reta_query,
-	.get_eeprom                    = hinic3_get_eeprom,
 	.stats_get                     = hinic3_dev_stats_get,
 	.stats_reset                   = hinic3_dev_stats_reset,
 	.xstats_get                    = hinic3_dev_xstats_get,
@@ -5303,7 +5296,6 @@ static const struct eth_dev_ops hinic3_pmd_vf_ops = {
 	.rss_hash_conf_get             = hinic3_rss_conf_get,
 	.reta_update                   = hinic3_rss_reta_update,
 	.reta_query                    = hinic3_rss_reta_query,
-	.get_eeprom                    = hinic3_get_eeprom,
 	.stats_get                     = hinic3_dev_stats_get,
 	.stats_reset                   = hinic3_dev_stats_reset,
 	.xstats_get                    = hinic3_dev_xstats_get,

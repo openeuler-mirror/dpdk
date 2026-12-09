@@ -51,11 +51,10 @@ else
 endif
 
 subdir('base')
-subdir('mml')
 subdir('stn')
 subdir('htn')
 
-objs = [base_objs] + [mml_objs] + [stn_objs] + [htn_objs]
+objs = [base_objs] + [stn_objs] + [htn_objs]
 
 deps += ['security']
 

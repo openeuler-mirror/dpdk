@@ -81,7 +81,6 @@ endif
 endif
 
 VPATH += $(SRCDIR)/base
-VPATH += $(SRCDIR)/mml
 VPATH += $(SRCDIR)/htn
 VPATH += $(SRCDIR)/stn
 #
@@ -111,12 +110,6 @@ SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_flow_sec.c
 SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_fdir.c
 SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_dcb.c
 SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_tm.c
-SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_dbg.c
-SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_mml_cmd.c
-SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_mml_ioctl.c
-SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_mml_lib.c
-SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_mml_main.c
-SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_mml_queue.c
 SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_pmd_hairpin.c
 SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_stn_cmdq.c
 SRCS-$(CONFIG_RTE_LIBRTE_HINIC3_PMD) += hinic3_htn_cmdq.c
