@@ -203,175 +203,6 @@ static int hinic3_xmit_mbuf_cleanup(struct hinic3_txq *txq, u32 free_cnt)
 	return i;
 }
 
-static void hinic3_get_ipv4_len_proto(const void *hdr, uint16_t *hdr_len, uint8_t *proto)
-{
-	const struct rte_ipv4_hdr *ipv4_hdr = (const struct rte_ipv4_hdr *)hdr;
-	*hdr_len = (ipv4_hdr->version_ihl & RTE_IPV4_HDR_IHL_MASK) * RTE_IPV4_IHL_MULTIPLIER;
-	*proto = ipv4_hdr->next_proto_id;
-}
-
-static void hinic3_get_ipv6_len_proto(const void *hdr, uint16_t *hdr_len, uint8_t *proto)
-{
-	const hinic3_ipv6_ext_hdr *xh = NULL;
-	uint8_t i;
-
-	*proto = ((const struct rte_ipv6_hdr *)hdr)->proto;
-	*hdr_len = sizeof(struct rte_ipv6_hdr);
-
-	/*
-	 * Consistent with ucode's IPV6_MAX_EXT_HDRS,
-	 * maximum parsing up to IPV6_MAX_EXT_HDRS layer.
-	 */
-	for (i = 0; i < IPV6_MAX_EXT_HDRS; i++) {
-		xh = (const hinic3_ipv6_ext_hdr *)((const uint8_t *)hdr + *hdr_len);
-		switch (*proto) {
-			case IPPROTO_HOPOPTS:
-			case IPPROTO_ROUTING:
-			case IPPROTO_DSTOPTS:
-				/* hdr len is a multiple of 8, excluding the first 8 bytes */
-				*hdr_len += FIXED_EXT_HDR_LEN + xh->len * UNIT_BYTES_U;
-				*proto = xh->next_hdr;
-				break;
-			case IPPROTO_AH:
-				/* hdr len is a multiple of 4, excluding the first 8 bytes */
-				*hdr_len += FIXED_EXT_HDR_LEN + xh->len * UNIT_BYTES_AH;
-				*proto = xh->next_hdr;
-				break;
-			case IPPROTO_FRAGMENT:
-				/* hdr len is fixed 8 bytes */
-				*hdr_len += FIXED_EXT_HDR_LEN;
-				*proto = xh->next_hdr;
-				break;
-			default:
-				break;
-		}
-	}
-}
-
-static uint16_t
-hinic3_ipv6_phdr_cksum(const struct rte_ipv6_hdr *ipv6_hdr, uint64_t ol_flags)
-{
-	uint32_t   sum;
-	uint8_t	   proto;
-	uint16_t   l3_len;
-	rte_be32_t l4_len;
-	rte_be32_t l4_proto;
-
-	hinic3_get_ipv6_len_proto((const void *)ipv6_hdr, &l3_len, &proto);
-	l4_proto = rte_cpu_to_be_16(proto);
-	if (ol_flags & HINIC3_PKT_TX_TCP_SEG)
-		l4_len = 0;
-	else
-		l4_len = rte_cpu_to_be_16(rte_be_to_cpu_16(ipv6_hdr->payload_len) - l3_len + sizeof(*ipv6_hdr));
-
-#ifdef DPDK_24_11
-	sum = __rte_raw_cksum(ipv6_hdr->src_addr.a, sizeof(ipv6_hdr->src_addr.a) + sizeof(ipv6_hdr->dst_addr.a), 0);
-#else
-	sum = __rte_raw_cksum(ipv6_hdr->src_addr, sizeof(ipv6_hdr->src_addr) + sizeof(ipv6_hdr->dst_addr), 0);
-#endif
-	sum = __rte_raw_cksum(&l4_len, sizeof(l4_len), sum);
-	sum = __rte_raw_cksum(&l4_proto, sizeof(l4_proto), sum);
-
-	return __rte_raw_cksum_reduce(sum);
-}
-
-static hinic3_ip_cs_handler_t g_ip_cs_handlers[] = {
-	[IPV4_INDEX] = {
-		.cksum_func = (uint16_t (*)(const void *, uint64_t))rte_ipv4_phdr_cksum,
-		.get_len_proto = hinic3_get_ipv4_len_proto,
-		.hdr_len = sizeof(struct rte_ipv4_hdr),
-	},
-	[IPV6_INDEX] = {
-		.cksum_func = (uint16_t (*)(const void *, uint64_t))hinic3_ipv6_phdr_cksum,
-		.get_len_proto = hinic3_get_ipv6_len_proto,
-		.hdr_len = sizeof(struct rte_ipv6_hdr),
-	}
-};
-
-static inline void hinic3_calculate_tcp_checksum(struct rte_mbuf *mbuf,
-					u16 inner_l3_offset)
-{
-	struct rte_ipv4_hdr *ipv4_hdr;
-	struct rte_ipv6_hdr *ipv6_hdr;
-	struct rte_tcp_hdr *tcp_hdr;
-	uint64_t ol_flags = mbuf->ol_flags;
-
-	if (ol_flags & HINIC3_PKT_TX_IPV4) {
-		ipv4_hdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv4_hdr *,
-							inner_l3_offset);
-
-		if (ol_flags & HINIC3_PKT_TX_IP_CKSUM)
-			ipv4_hdr->hdr_checksum = 0;
-
-		tcp_hdr = (struct rte_tcp_hdr *)((char *)ipv4_hdr +
-						mbuf->l3_len);
-		tcp_hdr->cksum = rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
-	} else {
-		ipv6_hdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv6_hdr *,
-							inner_l3_offset);
-		tcp_hdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_tcp_hdr *,
-							(inner_l3_offset +
-							mbuf->l3_len));
-		tcp_hdr->cksum = hinic3_ipv6_phdr_cksum(ipv6_hdr, ol_flags);
-	}
-
-	return;
-}
-
-static inline void hinic3_calculate_udp_checksum(struct rte_mbuf *mbuf,
-					u16 inner_l3_offset)
-{
-	struct rte_ipv4_hdr *ipv4_hdr;
-	struct rte_ipv6_hdr *ipv6_hdr;
-	struct rte_udp_hdr *udp_hdr;
-	uint64_t ol_flags = mbuf->ol_flags;
-
-	if (ol_flags & HINIC3_PKT_TX_IPV4) {
-		ipv4_hdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv4_hdr *, inner_l3_offset);
-
-		if (ol_flags & HINIC3_PKT_TX_IP_CKSUM)
-			ipv4_hdr->hdr_checksum = 0;
-
-		udp_hdr = (struct rte_udp_hdr *)((char *)ipv4_hdr + mbuf->l3_len);
-		udp_hdr->dgram_cksum = rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
-	} else {
-		ipv6_hdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv6_hdr *,
-							inner_l3_offset);
-		udp_hdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_udp_hdr *,
-							(inner_l3_offset +
-							mbuf->l3_len));
-		udp_hdr->dgram_cksum = hinic3_ipv6_phdr_cksum(ipv6_hdr, ol_flags);
-	}
-
-	return;
-}
-
-static inline void hinic3_calculate_checksum(struct rte_mbuf *mbuf,
-					u16 inner_l3_offset)
-{
-	uint64_t ol_flags = mbuf->ol_flags;
-
-	switch (ol_flags & HINIC3_PKT_TX_L4_MASK) {
-		case HINIC3_PKT_TX_UDP_CKSUM:
-			hinic3_calculate_udp_checksum(mbuf, inner_l3_offset);
-			break;
-
-		case HINIC3_PKT_TX_TCP_CKSUM:
-			hinic3_calculate_tcp_checksum(mbuf, inner_l3_offset);
-			break;
-
-		case HINIC3_PKT_TX_SCTP_CKSUM:
-			/* Sctp csum no need to calculate pseudo-header */
-			break;
-		default:
-			if (ol_flags & HINIC3_PKT_TX_TCP_SEG)
-				hinic3_calculate_tcp_checksum(mbuf, inner_l3_offset);
-			break;
-	}
-
-	return;
-}
-
 static inline bool
 hinic3_is_ipinip(struct rte_mbuf *mbuf)
 {
@@ -388,7 +219,8 @@ hinic3_is_ipinip(struct rte_mbuf *mbuf)
 }
 
 static int
-hinic3_tx_offload_pkt_prepare(struct rte_mbuf *mbuf, u16 *inner_l3_offset)
+hinic3_get_inner_l3_offset(struct rte_mbuf *mbuf, u16 *inner_l3_offset,
+			   u8 nic_type __rte_unused)
 {
 	uint64_t ol_flags = mbuf->ol_flags;
 
@@ -401,18 +233,29 @@ hinic3_tx_offload_pkt_prepare(struct rte_mbuf *mbuf, u16 *inner_l3_offset)
 	if ((ol_flags & HINIC3_PKT_TX_TUNNEL_MASK) &&
 	   !(ol_flags & (HINIC3_PKT_TX_TUNNEL_VXLAN | HINIC3_PKT_TX_TUNNEL_GENEVE | HINIC3_PKT_TX_TUNNEL_VXLAN_GPE)))
 		return -EINVAL;
-
-	if (hinic3_is_ipinip(mbuf))
-		return 0;
-
 #ifdef RTE_LIBRTE_ETHDEV_DEBUG
 	if (rte_validate_tx_offload(mbuf) != 0)
 		return -EINVAL;
 #endif
 	if ((ol_flags & HINIC3_PKT_TX_TUNNEL_MASK)) {
-		if ((ol_flags & HINIC3_PKT_TX_OUTER_IP_CKSUM) ||
-		    (ol_flags & HINIC3_PKT_TX_OUTER_IPV6) ||
-		    (ol_flags & HINIC3_PKT_TX_TCP_SEG)) {
+		/*
+		 * For IPv6-in-IPv6 packets, ol_flags cannot be used to determine
+		 * whether the delivered port offload value contains UDP and IP
+		 * hardware offload flags, so it is impossible to determine how
+		 * l2_len is populated. Here, the property that l2_len is 0 for
+		 * IP-in-IP is used to distinguish population modes. If
+		 * mbuf->l2_len == 0, the upper layer has enabled UDP and IP
+		 * hardware offload flags; the inner L3 offset is then
+		 * outer_l2_len + outer_l3_len.
+		 */
+		if (hinic3_is_ipinip(mbuf)) {
+			if (mbuf->l2_len == 0)
+				*inner_l3_offset = mbuf->outer_l2_len + mbuf->outer_l3_len;
+			else
+				*inner_l3_offset = mbuf->l2_len;
+		} else if ((ol_flags & HINIC3_PKT_TX_OUTER_IP_CKSUM) ||
+			  (ol_flags & HINIC3_PKT_TX_OUTER_UDP_CKSUM) ||
+			  (ol_flags & HINIC3_PKT_TX_TCP_SEG)) {
 			/*
 			 * For this senmatic, l2_len of mbuf means
 			 * len(out_udp + vxlan/geneve + in_eth)
@@ -430,9 +273,6 @@ hinic3_tx_offload_pkt_prepare(struct rte_mbuf *mbuf, u16 *inner_l3_offset)
 		/* For non-tunnel type pkts */
 		*inner_l3_offset = mbuf->l2_len;
 	}
-
-	/* Process the pseudo-header checksum */
-	hinic3_calculate_checksum(mbuf, *inner_l3_offset);
 
 	return 0;
 }
@@ -456,322 +296,7 @@ static void hinic3_tx_set_compact_task_offload(struct hinic3_wqe_info *wqe_info,
 	task->pkt_info0 = hinic3_hw_be32(task->pkt_info0);
 }
 
-static bool hinic3_vxlan_out_udp_cksum_needed(hinic3_ip_cs_handler_t *ip_handler, uint8_t *pkt_data,
-	struct rte_mbuf *mbuf) {
-	struct rte_udp_hdr *udp_hdr = NULL;
-	uint8_t proto;
-
-	ip_handler->get_len_proto(pkt_data, &(ip_handler->hdr_len), &proto);
-	if (proto == IPPROTO_UDP) {
-		udp_hdr = (struct rte_udp_hdr*)(pkt_data + ip_handler->hdr_len);
-		if (udp_hdr->dgram_cksum == 0x0 && ((mbuf->ol_flags & HINIC3_PKT_TX_OUTER_UDP_CKSUM) == 0)) {
-			return false;
-		}
-	}
-
-	return true;
-}
-
-static uint8_t hinic3_ip_phdr_cksum(hinic3_ip_cs_handler_t *ip_handler, uint8_t *pkt_data, struct rte_mbuf *mbuf)
-{
-	struct rte_tcp_hdr *tcp_hdr = NULL;
-	struct rte_udp_hdr *udp_hdr = NULL;
-	uint8_t proto;
-
-	ip_handler->get_len_proto(pkt_data, &(ip_handler->hdr_len), &proto);
-	if (proto == IPPROTO_TCP) {
-		tcp_hdr = (struct rte_tcp_hdr *)(pkt_data + ip_handler->hdr_len);
-		tcp_hdr->cksum = ip_handler->cksum_func(pkt_data, mbuf->ol_flags);
-	} else if (proto == IPPROTO_UDP) {
-		udp_hdr = (struct rte_udp_hdr *)(pkt_data + ip_handler->hdr_len);
-		udp_hdr->dgram_cksum = ip_handler->cksum_func(pkt_data, mbuf->ol_flags);
-	}
-
-	return proto;
-}
-
-static inline uint8_t hinic3_check_ip_version(uint8_t version)
-{
-	switch (version) {
-		case IPV4_VERSION:
-			return IPV4_INDEX;
-		case IPV6_VERSION:
-			return IPV6_INDEX;
-		default:
-			return IP_INDEX_INVALID;
-	}
-}
-
-static hinic3_ip_cs_handler_t* hinic3_get_outer_l3_hdr(struct rte_mbuf *mbuf, uint16_t *offset, uint8_t **ip_hdr)
-{
-	struct rte_ether_hdr *eth_hdr = NULL;
-	struct rte_vlan_hdr *vlan_hdr = NULL;
-	uint8_t version, ver_index;
-	uint16_t ether_type;
-
-	uint8_t *pkt_data = rte_pktmbuf_mtod(mbuf, uint8_t *);
-	eth_hdr = (struct rte_ether_hdr *)pkt_data;
-	*offset += sizeof(struct rte_ether_hdr);
-	ether_type = eth_hdr->ether_type;
-	while (ether_type == rte_cpu_to_be_16(RTE_ETHER_TYPE_VLAN) || ether_type == rte_cpu_to_be_16(RTE_ETHER_TYPE_QINQ)) {
-		vlan_hdr = (struct rte_vlan_hdr *)(pkt_data + *offset);
-		ether_type = vlan_hdr->eth_proto;
-		*offset += sizeof(struct rte_vlan_hdr);
-	}
-
-	*ip_hdr = (uint8_t *)(pkt_data + *offset);
-	version = (**ip_hdr >> 4) & 0x0F;
-	ver_index = hinic3_check_ip_version(version);
-	if (ver_index == IP_INDEX_INVALID) {
-		PMD_DRV_LOG(ERR, "not support outer l3 version(%u) by IPinIP checksum", version);
-		return NULL;
-	}
-
-	return &g_ip_cs_handlers[ver_index];
-}
-
-static int hinic3_vxlan_tso_ip_phdr_cksum(struct rte_mbuf *mbuf)
-{
-	uint8_t *outer_ip_hdr = NULL;
-	uint8_t *ip_hdr = NULL;
-	uint8_t version, ver_index, l4_proto;
-	uint16_t offset = 0;
-	hinic3_ip_cs_handler_t *ip_handler = NULL;
-	uint8_t *pkt_data = rte_pktmbuf_mtod(mbuf, uint8_t *);
-
-	/* outer UDP phdr checksum */
-	ip_handler = hinic3_get_outer_l3_hdr(mbuf, &offset, &outer_ip_hdr);
-	if (ip_handler == NULL) {
-		PMD_DRV_LOG(INFO, "not support outer l3 proto by vxlan checksum, check packet");
-		return -EINVAL;
-	}
-	/* if outer UDP checksum is 0 and OUT_UDP is not set, not calculate */
-	if (hinic3_vxlan_out_udp_cksum_needed(ip_handler, outer_ip_hdr, mbuf)) {
-		l4_proto = hinic3_ip_phdr_cksum(ip_handler, outer_ip_hdr, mbuf);
-		if (unlikely((mbuf->ol_flags & HINIC3_PKT_TX_TUNNEL_MASK) &&
-		   (l4_proto != IPPROTO_UDP))) {
-			PMD_DRV_LOG(INFO, "not support outer l4 proto(%u) by vxlan checksum", l4_proto);
-			return -EINVAL;
-		}
-	}
-	if (mbuf->ol_flags & HINIC3_PKT_TX_TUNNEL_MASK) {
-		offset += ip_handler->hdr_len + sizeof(struct rte_udp_hdr) + sizeof(struct rte_vxlan_hdr) +
-			  sizeof(struct rte_ether_hdr);
-		ip_hdr = (uint8_t *)(pkt_data + offset);
-		version = (*ip_hdr >> 4) & 0x0F;
-		ver_index = hinic3_check_ip_version(version);
-		if (ver_index == IP_INDEX_INVALID) {
-			PMD_DRV_LOG(INFO, "not support inner l3 version(%u) by vxlan checksum", version);
-			return -EINVAL;
-		}
-
-		/* calculate outer TCP phdr checksum */
-		ip_handler = &g_ip_cs_handlers[ver_index];
-		l4_proto = hinic3_ip_phdr_cksum(ip_handler, ip_hdr, mbuf);
-		if (unlikely(l4_proto != IPPROTO_TCP)) {
-			PMD_DRV_LOG(INFO, "not support inner l4 proto(%u) by vxlan checksum", l4_proto);
-			return -EINVAL;
-		}
-	}
-
-	return 0;
-}
-
-static u16 hinic3_ipv6_udptcp_cksum(struct rte_mbuf *mbuf, const struct rte_ipv6_hdr *ipv6_hdr, const void *l4_hdr)
-{
-	u16 cksum;
-	u32 sum, l4_len;
-
-	hinic3_ip_cs_handler_t *ip_handler = NULL;
-	ip_handler = &g_ip_cs_handlers[IPV6_INDEX];
-	l4_len = rte_be_to_cpu_16(ipv6_hdr->payload_len);
-	sum = __rte_raw_cksum(l4_hdr, l4_len, 0);
-	sum = __rte_raw_cksum_reduce(sum);
-	sum += ip_handler->cksum_func(ipv6_hdr, mbuf->ol_flags);
-
-	cksum = (u16)((sum & 0xffff0000) >> 16) + (sum & 0xffff);
-	cksum = ~cksum;
-
-	/*
-	 * Per RFC 768: If the computed checksum is zero for UDP,
-	 * it is transmitted as all ones
-	 * (the equivalent in one's complement arithmetic).
-	 */
-	if (cksum == 0 && ipv6_hdr->proto == IPPROTO_UDP)
-		cksum = 0xffff;
-
-	return cksum;
-}
-
-static u16 hinic3_get_udptcp_checksum(struct rte_mbuf *mbuf, void *l3_hdr, void *l4_hdr)
-{
-	u8 version;
-	version = *(u8*)l3_hdr >> 4;
-	if (version == 4)
-		return rte_ipv4_udptcp_cksum(l3_hdr, l4_hdr);
-	else
-		return hinic3_ipv6_udptcp_cksum(mbuf, l3_hdr, l4_hdr);
-}
-
-static void hinic3_process_inner_cksums(void *l3_hdr, struct rte_mbuf *mbuf)
-{
-	u8 l4_proto, version, ver_index;
-	struct rte_udp_hdr *udp_hdr = NULL;
-	struct rte_tcp_hdr *tcp_hdr = NULL;
-	struct rte_ipv4_hdr *ipv4_hdr = NULL;
-	hinic3_ip_cs_handler_t *ip_handler = NULL;
-	uint16_t inner_ip_total_len = 0;
-	uint16_t mbuf_data_len = 0;
-	bool is_inner_fragmented = false;
-
-	version = (*(uint8_t *)l3_hdr) >> 4;
-	ver_index = hinic3_check_ip_version(version);
-	if (unlikely(ver_index == IP_INDEX_INVALID)) {
-		PMD_DRV_LOG(ERR, "Invalid IP version %u", version);
-		return;
-	}
-	ip_handler = &g_ip_cs_handlers[ver_index];
-	if (version == IPV4_VERSION) {
-		ip_handler->get_len_proto(l3_hdr, &(ip_handler->hdr_len), &l4_proto);
-		ipv4_hdr = l3_hdr;
-
-		/* Check if inner IP packet is fragmented */
-		inner_ip_total_len = rte_be_to_cpu_16(ipv4_hdr->total_length);
-
-		/* Get actual data length in mbuf (from inner IP header to end) */
-		mbuf_data_len = rte_pktmbuf_data_len(mbuf) -
-				((uint8_t *)l3_hdr - rte_pktmbuf_mtod(mbuf, uint8_t *));
-
-		/* If inner IP total length > mbuf data length, inner IP is fragmented */
-		if (inner_ip_total_len > mbuf_data_len) {
-			is_inner_fragmented = true;
-			PMD_DRV_LOG(DEBUG, "Inner IP is fragmented: total_len=%u, mbuf_len=%u",
-				    inner_ip_total_len, mbuf_data_len);
-		}
-
-		ipv4_hdr->hdr_checksum = 0;
-		ipv4_hdr->hdr_checksum = rte_ipv4_cksum(ipv4_hdr);
-	} else {
-		ip_handler->get_len_proto(l3_hdr, &(ip_handler->hdr_len), &l4_proto);
-	}
-
-	if (l4_proto == IPPROTO_UDP) {
-		udp_hdr = (struct rte_udp_hdr *)((char *)l3_hdr + ip_handler->hdr_len);
-		udp_hdr->dgram_cksum = 0;
-		/* For fragmented inner IP (outer IP fragmented), rte_ipv4_udptcp_cksum
-		 * uses inner IP total_length field. However, if mbuf data is incomplete,
-		 * we need to temporarily adjust inner IP total_length to match mbuf
-		 * data length for correct checksum calculation.
-		 */
-		if (is_inner_fragmented && version == IPV4_VERSION) {
-			uint16_t saved_total_len = ipv4_hdr->total_length;
-			ipv4_hdr->total_length = rte_cpu_to_be_16(mbuf_data_len);
-			udp_hdr->dgram_cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, udp_hdr);
-			ipv4_hdr->total_length = saved_total_len;
-		} else {
-			udp_hdr->dgram_cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, udp_hdr);
-		}
-	} else if (l4_proto == IPPROTO_TCP){
-		tcp_hdr = (struct rte_tcp_hdr *)((char *)l3_hdr + ip_handler->hdr_len);
-		tcp_hdr->cksum = 0;
-		/* For fragmented inner IP (outer IP fragmented), rte_ipv4_udptcp_cksum
-		 * uses inner IP total_length field. However, if mbuf data is incomplete,
-		 * we need to temporarily adjust inner IP total_length to match mbuf
-		 * data length for correct checksum calculation.
-		 * This ensures TCP checksum is calculated based on actual data in mbuf,
-		 * not the full inner IP packet length.
-		 */
-		if (is_inner_fragmented && version == 4) {
-			uint16_t saved_total_len = ipv4_hdr->total_length;
-			ipv4_hdr->total_length = rte_cpu_to_be_16(mbuf_data_len);
-			tcp_hdr->cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, tcp_hdr);
-			ipv4_hdr->total_length = saved_total_len;
-		} else {
-			tcp_hdr->cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, tcp_hdr);
-		}
-	} else if (l4_proto == IPPROTO_SCTP) {
-		PMD_DRV_LOG(ERR, "sctp cksum not support");
-	} else {
-		switch (l4_proto) {
-		case IPPROTO_HOPOPTS:
-		case IPPROTO_ROUTING:
-		case IPPROTO_DSTOPTS:
-		case IPPROTO_AH:
-		case IPPROTO_FRAGMENT:
-			PMD_DRV_LOG(ERR, "ext hdr exceed the number of parsed");
-			break;
-		default:
-			break;
-		}
-	}
-}
-
-static int hinic3_ipinip_cksum(struct rte_mbuf *mbuf)
-{
-	hinic3_ip_cs_handler_t *ip_handler = NULL;
-	uint8_t *ip_hdr = NULL;
-	void *inner_ip_hdr = NULL;
-	uint16_t offset = 0;
-	u8 proto;
-	uint16_t fragment_offset;
-	bool is_first_fragment = true;
-	struct rte_ipv4_hdr *ipv4_hdr = NULL;
-	uint8_t *pkt_data = rte_pktmbuf_mtod(mbuf, uint8_t *);
-
-	ip_handler = hinic3_get_outer_l3_hdr(mbuf, &offset, &ip_hdr);
-	if (ip_handler == NULL) {
-		PMD_DRV_LOG(ERR, "not support outer l3 proto by IPinIP checksum, check packet");
-		return -EINVAL;
-	}
-
-	ip_hdr = pkt_data + offset;
-	ip_handler->get_len_proto(ip_hdr, &(ip_handler->hdr_len), &proto);
-	if (proto != IPPROTO_IPIP && proto != IPPROTO_IPV6) {
-		PMD_DRV_LOG(ERR, "packet is wrong, outer IP proto=%u, expected 4 or 41", proto);
-		return -EINVAL;
-	}
-
-	/* Check if this is the first fragment (only for inner checksum calculation) */
-	if (ip_handler == &g_ip_cs_handlers[IPV4_INDEX]) {
-		ipv4_hdr = (struct rte_ipv4_hdr *)ip_hdr;
-		fragment_offset = rte_be_to_cpu_16(ipv4_hdr->fragment_offset);
-		/* Check if this is the first fragment
-		 * IPv4 fragment_offset field: lower 13 bits are offset (in 8-byte units)
-		 */
-		is_first_fragment = ((fragment_offset & 0x1FFF) == 0);
-
-		/* Skip outer IP header checksum calculation - not needed */
-
-		/* If fragment_offset != 0, this is not the first fragment,
-		 * and inner IP header is not present in this fragment.
-		 * Skip inner checksum processing to avoid segmentation fault.
-		 */
-		if (!is_first_fragment) {
-			PMD_DRV_LOG(INFO, "Outer IP fragment (offset=%u), skip inner checksum",
-				    fragment_offset & 0x1FFF);
-			return 0;
-		}
-	}
-	/* For IPv6, there is no IP header checksum */
-	else if (ip_handler == &g_ip_cs_handlers[IPV6_INDEX]) {
-		/* IPv6 fragmentation is handled via Fragment Extension Header,
-		 * which is parsed by hinic3_get_ipv6_len_proto.
-		 * If fragment extension header exists, proto will be set accordingly.
-		 * For simplicity, we assume inner IP header is present if proto is 4 or 41.
-		 */
-		/* IPv6 outer header checksum is not needed (IPv6 has no header checksum) */
-	}
-
-	/* Process inner IP and L4 checksums (only for first fragment) */
-	offset += ip_handler->hdr_len;
-	inner_ip_hdr = (uint8_t *)(pkt_data + offset);
-	hinic3_process_inner_cksums(inner_ip_hdr, mbuf);
-
-	return 0;
-}
-
-static int hinic3_set_tx_offload_compact_task(struct hinic3_nic_dev *nic_dev,
-					     struct rte_mbuf *mbuf,
+static int hinic3_set_tx_offload_compact_task(struct rte_mbuf *mbuf,
 					     struct hinic3_sq_wqe_combo *wqe_combo,
 					     struct hinic3_wqe_info *wqe_info)
 {
@@ -785,19 +310,11 @@ static int hinic3_set_tx_offload_compact_task(struct hinic3_nic_dev *nic_dev,
 		offload_info->vlan_sel = HINIC3_TX_TPID0;
 	}
 
-	if (hinic3_is_ipinip(mbuf) && IS_SP620_NIC(nic_dev)) {
-		if(hinic3_ipinip_cksum(mbuf) != 0)
-			return -EINVAL;
-	}
 	if (!(ol_flags & HINIC3_TX_CKSUM_OFFLOAD_MASK))
 		goto set_tx_wqe_offload;
 
 	/* Tso offload. */
 	if (ol_flags & HINIC3_PKT_TX_TCP_SEG) {
-		if (hinic3_is_ipinip(mbuf)) {
-			PMD_DRV_LOG(ERR, "IPinIP not support TSO");
-			return -EINVAL;
-		}
 		wqe_info->queue_info.payload_offset = wqe_info->payload_offset >> 1;
 		if ((wqe_info->payload_offset >> 1) > MAX_PAYLOAD_OFFSET)
 			return -EINVAL;
@@ -806,13 +323,6 @@ static int hinic3_set_tx_offload_compact_task(struct hinic3_nic_dev *nic_dev,
 		offload_info->inner_l4_en = 1;
 		wqe_info->queue_info.tso = 1;
 		wqe_info->queue_info.mss = mbuf->tso_segsz;
-		/*
-		 * In VXLAN TSO scene, checksum of pseudo header in inner/outer L4 layers
-		 * must not include length of L4, should be set to zero.
-		 */
-		if (unlikely(hinic3_vxlan_tso_ip_phdr_cksum(mbuf)))
-				return -EINVAL;
-
 	} else {
 		if (ol_flags & HINIC3_PKT_TX_IP_CKSUM)
 			offload_info->inner_l3_en = 1;
@@ -980,7 +490,8 @@ hinic3_non_tso_pkt_pre_process(struct rte_mbuf *mbuf,
 static int
 hinic3_get_tx_offload_compact_task(struct rte_mbuf *mbuf,
 				  struct hinic3_wqe_info *wqe_info,
-				  u32 non_tso_max_pkt_len)
+				  u32 non_tso_max_pkt_len,
+				  u8 nic_type)
 {
 	uint64_t ol_flags = mbuf->ol_flags;
 	uint16_t inner_l3_offset = 0;
@@ -995,7 +506,7 @@ hinic3_get_tx_offload_compact_task(struct rte_mbuf *mbuf,
 	}
 
 	wqe_info->offload = 1;
-	err = hinic3_tx_offload_pkt_prepare(mbuf, &inner_l3_offset);
+	err = hinic3_get_inner_l3_offset(mbuf, &inner_l3_offset, nic_type);
 	if (err)
 		return err;
 
@@ -1279,7 +790,14 @@ u16 hinic3_xmit_pkts_compact_task(void *tx_queue, struct rte_mbuf **tx_pkts, u16
 	/* Tx loop routine */
 	for (nb_tx = 0; nb_tx < nb_pkts; nb_tx++) {
 		mbuf_pkt = *tx_pkts++;
-		if (unlikely(hinic3_get_tx_offload_compact_task(mbuf_pkt, &wqe_info, txq->non_tso_max_pkt_len))) {
+		if (unlikely(hinic3_prepare_tx_mbuf(txq, mbuf_pkt))) {
+			txq->txq_stats.off_errs++;
+			break;
+		}
+		if (unlikely(hinic3_get_tx_offload_compact_task(mbuf_pkt,
+							       &wqe_info,
+							       txq->non_tso_max_pkt_len,
+							       txq->nic_type))) {
 			txq->txq_stats.off_errs++;
 			break;
 		}
@@ -1315,7 +833,7 @@ u16 hinic3_xmit_pkts_compact_task(void *tx_queue, struct rte_mbuf **tx_pkts, u16
 		hinic3_set_wqe_combo_compact_task(txq, &wqe_combo, &wqe_info);
 
 		/* Fill tx packet offload into qsf and task field. */
-		offload_err = hinic3_set_tx_offload_compact_task(txq->nic_dev, mbuf_pkt, &wqe_combo, &wqe_info);
+		offload_err = hinic3_set_tx_offload_compact_task(mbuf_pkt, &wqe_combo, &wqe_info);
 		if (unlikely(offload_err)) {
 			hinic3_put_sq_wqe(txq, &wqe_info);
 			txq->txq_stats.off_errs++;

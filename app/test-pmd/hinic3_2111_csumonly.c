@@ -504,34 +504,6 @@ parse_encap_ip(void *encap_ip, struct testpmd_offload_info *info)
 	info->l2_len = 0;
 }
 
-static uint16_t
-hinic3_ipv6_phdr_cksum(const struct rte_ipv6_hdr *ipv6_hdr, uint64_t ol_flags, uint16_t l3_len)
-{
-	uint32_t sum;
-	rte_be32_t len;   /* L4 length. */
-	rte_be32_t proto; /* L4 protocol*/
-
-	if (ol_flags & RTE_MBUF_F_TX_TCP_SEG) {
-		len = 0;
-		proto = rte_cpu_to_be_16(IPPROTO_TCP);
-	} else {
-		len = rte_cpu_to_be_16(rte_be_to_cpu_16(ipv6_hdr->payload_len) -
-				   l3_len + sizeof(*ipv6_hdr));
-
-		if ( (ol_flags & RTE_MBUF_F_TX_L4_MASK) == RTE_MBUF_F_TX_L4_MASK)
-			proto = rte_cpu_to_be_16(IPPROTO_UDP);
-		else
-			proto = rte_cpu_to_be_16(IPPROTO_TCP);
-	}
-	sum = __rte_raw_cksum(ipv6_hdr->src_addr,
-		sizeof(ipv6_hdr->src_addr) + sizeof(ipv6_hdr->dst_addr),
-		0);
-	sum = __rte_raw_cksum(&len, sizeof(len), sum);
-
-	sum = __rte_raw_cksum(&proto, sizeof(proto), sum);
-	return __rte_raw_cksum_reduce(sum);
-}
-
 /* if possible, calculate the checksum of a packet in hw or sw,
  * depending on the testpmd command line configuration */
 static uint64_t
@@ -539,7 +511,6 @@ process_inner_cksums(void *l3_hdr, const struct testpmd_offload_info *info,
 	uint64_t tx_offloads)
 {
 	struct rte_ipv4_hdr *ipv4_hdr = l3_hdr;
-	struct rte_ipv6_hdr *ipv6_hdr = l3_hdr;
 	struct rte_udp_hdr *udp_hdr;
 	struct rte_tcp_hdr *tcp_hdr;
 	struct rte_sctp_hdr *sctp_hdr;
@@ -562,7 +533,6 @@ process_inner_cksums(void *l3_hdr, const struct testpmd_offload_info *info,
 
 	if (info->ethertype == _htons(RTE_ETHER_TYPE_IPV4)) {
 		ipv4_hdr = l3_hdr;
-        ipv4_hdr->hdr_checksum = 0;
 
 		ol_flags |= RTE_MBUF_F_TX_IPV4;
 		if (info->l4_proto == IPPROTO_TCP && tso_segsz) {
@@ -587,10 +557,6 @@ process_inner_cksums(void *l3_hdr, const struct testpmd_offload_info *info,
 		if (udp_hdr->dgram_cksum != 0) {
 			if (tx_offloads & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) {
 				ol_flags |= RTE_MBUF_F_TX_UDP_CKSUM;
-                if (ol_flags & RTE_MBUF_F_TX_IPV4)
-					udp_hdr->dgram_cksum = rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
-				else
-					udp_hdr->dgram_cksum = hinic3_ipv6_phdr_cksum(ipv6_hdr, ol_flags, info->l3_len);
 			} else {
 				udp_hdr->dgram_cksum = 0;
 				udp_hdr->dgram_cksum =
@@ -604,18 +570,10 @@ process_inner_cksums(void *l3_hdr, const struct testpmd_offload_info *info,
 #endif
 	} else if (info->l4_proto == IPPROTO_TCP) {
 		tcp_hdr = (struct rte_tcp_hdr *)((char *)l3_hdr + info->l3_len);
-		if (tso_segsz) {
+		if (tso_segsz)
 			ol_flags |= RTE_MBUF_F_TX_TCP_SEG;
-			if (ol_flags & RTE_MBUF_F_TX_IPV4)
-				tcp_hdr->cksum = rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
-			else
-				tcp_hdr->cksum = hinic3_ipv6_phdr_cksum(ipv6_hdr, ol_flags, info->l3_len);
-		} else if (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) {
+		else if (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) {
 			ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
-			if (ol_flags & RTE_MBUF_F_TX_IPV4)
-				tcp_hdr->cksum = rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
-			else
-				tcp_hdr->cksum = hinic3_ipv6_phdr_cksum(ipv6_hdr, ol_flags, info->l3_len);
 		} else {
 			tcp_hdr->cksum = 0;
 			tcp_hdr->cksum =
@@ -652,15 +610,17 @@ process_outer_cksums(void *outer_l3_hdr, struct testpmd_offload_info *info,
 	uint64_t ol_flags = 0;
 
 	if (info->outer_ethertype == _htons(RTE_ETHER_TYPE_IPV4)) {
-		ipv4_hdr->hdr_checksum = 0;
 		ol_flags |= RTE_MBUF_F_TX_OUTER_IPV4;
 
-		if (tx_offloads	& RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM)
+		if (tx_offloads	& RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM) {
 			ol_flags |= RTE_MBUF_F_TX_OUTER_IP_CKSUM;
-		else
+		} else {
+			ipv4_hdr->hdr_checksum = 0;
 			ipv4_hdr->hdr_checksum = rte_ipv4_cksum(ipv4_hdr);
-	} else
+		}
+	} else {
 		ol_flags |= RTE_MBUF_F_TX_OUTER_IPV6;
+	}
 
 	if (info->outer_l4_proto != IPPROTO_UDP)
 		return ol_flags;
@@ -673,13 +633,6 @@ process_outer_cksums(void *outer_l3_hdr, struct testpmd_offload_info *info,
 
 	/* Skip SW outer UDP checksum generation if HW supports it */
 	if (tx_offloads & RTE_ETH_TX_OFFLOAD_OUTER_UDP_CKSUM) {
-		if (info->outer_ethertype == _htons(RTE_ETHER_TYPE_IPV4))
-			udp_hdr->dgram_cksum
-				= rte_ipv4_phdr_cksum(ipv4_hdr, ol_flags);
-		else
-			udp_hdr->dgram_cksum
-				= rte_ipv6_phdr_cksum(ipv6_hdr, ol_flags);
-
 		ol_flags |= RTE_MBUF_F_TX_OUTER_UDP_CKSUM;
 		return ol_flags;
 	}

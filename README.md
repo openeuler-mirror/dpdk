@@ -115,6 +115,50 @@ sh install.sh ../dpdk-stable-21.11.9 build generic
 | Queue pool  | Y          | Y           |Y            |Y           |Y           |Y             |
 | VF Flow spilt | Y          |              |Y            |             |             |               |
 | Hairpin          | Y         | Y           |               |             |             |              |
+### 硬件卸载CSUM
+| Feature                                                   | SP620 | SP560 | SP230 |
+|-----------------------------------------------------------|-------|-------|-------|
+| Eth + IP/IP6     + L4                                     |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4                                     |   Y   |   Y   |   Y   |
+| Eth + IP6(Ext)   + L4                                     |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + VXLAN  + ETH + IP/IP6 + L4        |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4 + VXLAN  + ETH + IP(Option) + L4    |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + VXLAN  + ETH + IPv6(ext) + L4     |   Y   |   Y   |   Y   |
+| Eth + IP6(ext)   + L4 + VXLAN  + ETH + IPv6(ext) + L4     |       |       |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + ETH + IP/IP6 + L4        |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4 + Geneve + ETH + IP(Option) + L4    |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + ETH + IPv6(ext) + L4     |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + IP/IP6 + L4              |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4 + Geneve + IP(Option) + L4          |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + IPv6(ext) + L4           |   Y   |   Y   |   Y   |
+| Eth + IP/IP6                   + IP/IP6 + L4              |       |   Y   |   Y   |
+| Eth + IP(Option)               + IP(Option) + L4          |       |   Y   |   Y   |
+| Eth + IP/IP6                   + IPv6(ext) + L4           |       |   Y   |   Y   |
+| Eth + IP/IP6                   + IPv6(ext x 8) + L4       |       |   Y   |       |
+### 硬件卸载TSO
+| Feature                                                  | SP620 | SP560 | SP230 |
+|----------------------------------------------------------|-------|-------|-------|
+| Eth + IP/IP6     + L4                                    |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4                                    |   Y   |   Y   |   Y   |
+| Eth + IP6(Ext)   + L4                                    |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + VXLAN  + ETH + IP/IP6 + L4       |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4 + VXLAN  + ETH + IP(Option) + L4   |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + VXLAN  + ETH + IPv6(ext) + L4    |   Y   |   Y   |   Y   |
+| Eth + IP6(ext)   + L4 + VXLAN  + ETH + IPv6(ext) + L4    |       |       |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + ETH + IP/IP6 + L4       |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4 + Geneve + ETH + IP(Option) + L4   |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + ETH + IPv6(ext) + L4    |       |       |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + IP/IP6 + L4             |   Y   |   Y   |   Y   |
+| Eth + IP(Option) + L4 + Geneve + IP(Option) + L4         |   Y   |   Y   |   Y   |
+| Eth + IP/IP6     + L4 + Geneve + IPv6(ext) + L4          |       |       |   Y   |
+| Eth + IP/IP6                   + IP/IP6 + L4             |       |   Y   |   Y   |
+| Eth + IP(Option)               + IP(Option) + L4         |       |   Y   |   Y   |
+| Eth + IP/IP6                   + IPv6(ext) + L4          |       |       |   Y   |
+| Eth + IP/IP6                   + IPv6(ext x 8) + L4      |       |       |       |
+SP230支持内外层各一层拓展头、SP230不支持Rounting拓展头
+
+
+
 
 
 ## 5. 使用约束
