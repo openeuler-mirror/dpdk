@@ -114,7 +114,8 @@ struct hinic3_filter_t {
 	struct hinic3_fdir_filter fdir_filter;
 	struct hinic3_sec_fdir_filter sec_fdir_filter;
 	struct hinic3_rss_template_entry *template_entry;
-	bool is_sec_fdir;
+	bool is_sec_fdir;	/* SEC (secondary): driver builds the TCAM key */
+	bool is_sem_fdir;	/* SEM (semantic): whole rule sent, MPU translates */
 };
 
 enum hinic3_action_type {
@@ -1485,9 +1486,13 @@ struct hinic3_tcam_dynamic_block_info {
 	u16 dynamic_block_cnt;
 };
 
+struct hinic3_sem_tcam_filter;
+TAILQ_HEAD(hinic3_sem_tcam_filter_list, hinic3_sem_tcam_filter);
+
 struct hinic3_tcam_info {
 	struct hinic3_tcam_filter_list tcam_list;
 	struct hinic3_tcam_dynamic_block_info tcam_dynamic_info;
+	struct hinic3_sem_tcam_filter_list sem_tcam_list;
 };
 
 #define HINIC3_32_UPPER_16_BITS(n)   ((((n) >> 16)) & 0xffff)

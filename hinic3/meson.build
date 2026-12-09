@@ -73,6 +73,7 @@ sources = files(
 	'hinic3_pmd_telemetry.c',
 	'hinic3_pmd_hairpin.c',
 	'hinic3_pmd_flow_sec.c',
+	'hinic3_pmd_flow_sem.c',
 )
 
 if arch_subdir == 'arm'

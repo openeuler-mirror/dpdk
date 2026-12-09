@@ -122,6 +122,8 @@
 	HINIC3_SUPPORT_FEATURE(dev, NIC_F_GENEVE_OFFLOAD)
 #define HINIC3_SUPPORT_IPXIP_OFFLOAD(dev) \
 	HINIC3_SUPPORT_FEATURE(dev, NIC_F_IPXIP_OFFLOAD)
+#define HINIC3_SUPPORT_FDIR_EXT(dev) \
+	HINIC3_SUPPORT_FEATURE(dev, NIC_F_FDIR_EXT)
 
 #define CMD_QOS_OP_SET 1
 #define CMD_QOS_OP_GET 0
@@ -1076,7 +1078,7 @@ struct hinic3_tcam_result {
 		struct {
 			u32 func_id : 10;
 			u32 rsvd0 : 6;
-			u32 action : 8;
+			u32 action : 8;	/* SP560 FDIR uses only 4 bits, rest in rsvd1 */
 			u32 rsvd1 : 8;
 		} bs;
 	}dw1;
@@ -1269,6 +1271,28 @@ struct nic_cmd_get_rss_id {
 struct hinic3_ext_tcam_key_x_y {
 	u8 x[HINIC3_SEC_TCAM_FLOW_KEY_SIZE];
 	u8 y[HINIC3_SEC_TCAM_FLOW_KEY_SIZE];
+};
+
+#define NIC_FDIR_ACTION_RQ 0x0
+#define NIC_FDIR_ACTION_RSS 0x1
+#define NIC_FDIR_ACTION_DROP 0x5
+
+struct hinic3_tcam_action {
+	u8 action;
+	u8 rsvd0[3];
+
+	union {
+		struct {
+			u16 rq;
+			u16 rsvd;
+		} action_q;
+		struct {
+			u16 temp_id;
+			u8 rss_type;
+			u8 rss_level;
+		} action_rss;
+		u32 value[4];
+	};
 };
 
 struct hinic3_ext_tcam_cfg_rule {
