@@ -120,10 +120,7 @@ int hns5_proc_init_secondary(struct rte_eth_dev *dev)
     }
 
     hns5_proc.init_done = true;
-    hns5_info(dev, "secondary: process-local handles ready "
-        "(poe_pf:%p poe_vf:%p ppe_pf:%p ppe_vf:%p mag:%p)\n",
-        hns5_proc.poe_pfhandle, hns5_proc.poe_vfhandle,
-        hns5_proc.ppe_pfhandle, hns5_proc.ppe_vfhandle, hns5_proc.mag_handle);
+    hns5_info(dev, "secondary: process-local handles ready\n");
     return 0;
 }
 

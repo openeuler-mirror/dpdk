@@ -1009,9 +1009,7 @@ static int hns5_bmu_mbuf_populate(struct rte_mempool *mp, unsigned int max_objs,
     }
 
     // Round down memory size to multiple of 4M
-    RTE_LOG(INFO, PMD, "[hns5_bmu] except mem len:0x%zx\n", len);
     len = RTE_ALIGN_FLOOR(len, align);
-    RTE_LOG(INFO, PMD, "[hns5_bmu] inject mem len:0x%zx\n", len);
 
     if (iova % align != 0 || (uint64_t)vaddr % align != 0) {
         RTE_LOG(ERR, PMD, "[hns5_bmu] mbuf_populate addr err, not %u aligned\n", (unsigned int)align);

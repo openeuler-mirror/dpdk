@@ -742,7 +742,7 @@ static int hns5_mp_phy_pool_inject_block(struct rte_mempool *mp __rte_unused, ui
         return E_BMU_PHY_POOL_INIT_FAIL;
     }
 
-    RTE_LOG(DEBUG, PMD, "[hns5_bmu] inject phy pool, pool_id=%u, vpp_id=%u, len=%zu, blocks=%zu\n",
+    RTE_LOG(INFO, PMD, "[hns5_bmu] inject phy pool, pool_id=%u, vpp_id=%u, len=%zu, blocks=%zu\n",
         pool_id, vpp_id, len, len / blk_size);
 
     u_ret = ndrv_bmu_vf_add_vpp_blk(vfhandle, vpp_id, iova, len);
