@@ -769,7 +769,7 @@ hinic3_bifur_lock_pair(struct hinic3_bifur_dev_pair *dev_pair)
 
 	int fd = open(real_path, O_RDONLY);
 	if (fd < 0) {
-		PMD_DRV_LOG(ERR, "Build dbdf(0x%x) open path(%s) failed, err(%s) ret(%d).", dbdf, real_path, strerror(errno), ret);
+		PMD_DRV_LOG(ERR, "Build dbdf(0x%x) open path(%s) failed, err(%s).", dbdf, real_path, strerror(errno));
 		return -1;
 	}
 

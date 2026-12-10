@@ -203,6 +203,23 @@ int hinic3_start_all_sqs(struct rte_eth_dev *eth_dev)
 	return 0;
 }
 
+void hinic3_stop_all_sqs(struct rte_eth_dev *eth_dev)
+{
+	struct hinic3_nic_dev *nic_dev = NULL;
+	struct hinic3_txq *txq = NULL;
+	int i;
+
+	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
+
+	for (i = 0; i < nic_dev->num_sqs; i++) {
+		txq = eth_dev->data->tx_queues[i];
+		if (txq == NULL || txq->is_hairpin)
+			continue;
+		HINIC3_SET_TXQ_STOPPED(txq);
+		eth_dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+	}
+}
+
 static inline void hinic3_free_cpy_mbuf(struct hinic3_nic_dev *nic_dev __rte_unused, struct rte_mbuf *cpy_skb)
 {
 	rte_pktmbuf_free(cpy_skb);

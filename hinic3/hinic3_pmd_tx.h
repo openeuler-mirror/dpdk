@@ -489,6 +489,7 @@ int hinic3_prepare_tx_mbuf(struct hinic3_txq *txq, struct rte_mbuf *mbuf);
 
 int hinic3_stop_sq(struct hinic3_txq *txq);
 int hinic3_start_all_sqs(struct rte_eth_dev *eth_dev);
+void hinic3_stop_all_sqs(struct rte_eth_dev *eth_dev);
 
 int hinic3_tx_done_cleanup(void *txq, uint32_t free_cnt);
 int hinic3_tx_burst_mode_get(struct rte_eth_dev *dev, uint16_t tx_queue_id, struct rte_eth_burst_mode *mode);

@@ -24,6 +24,7 @@
 #include <rte_interrupts.h>
 #include <rte_ring.h>
 #include <rte_cycles.h>
+#include <rte_pause.h>
 #include <rte_thash.h>
 #include <rte_ip.h>
 #include <rte_hash_crc.h>
@@ -2306,6 +2307,13 @@ static void hinic3_remove_all_vlanid(struct rte_eth_dev *dev)
 	}
 }
 
+static void hinic3_intr_callback_unregister_sync(const struct rte_intr_handle *intr_handle,
+													rte_intr_callback_fn cb_fn, void *cb_arg)
+{
+	while (rte_intr_callback_unregister(intr_handle, cb_fn, cb_arg) == -EAGAIN)
+		rte_pause();
+}
+
 static void hinic3_disable_interrupt(struct rte_eth_dev *dev)
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
@@ -2314,15 +2322,10 @@ static void hinic3_disable_interrupt(struct rte_eth_dev *dev)
 	if (!hinic3_get_bit(HINIC3_DEV_INIT, &nic_dev->dev_status))
 		return;
 
-	if (IS_QPOOL_MODE(nic_dev->hwdev)) {
- 		rte_intr_callback_unregister(PCI_DEV_TO_INTR_HANDLE(pci_dev),
- 					     hinic3_dev_interrupt_handler_qpool, (void *)dev);
- 	} else {
- 		/* disable rte interrupt */
- 		rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
- 		rte_intr_callback_unregister(PCI_DEV_TO_INTR_HANDLE(pci_dev),
- 					     hinic3_dev_interrupt_handler, (void *)dev);
- 	}
+	/* disable rte interrupt */
+	rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
+	hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
+							hinic3_dev_interrupt_handler, (void *)dev);
 }
 
 static void hinic3_enable_interrupt(struct rte_eth_dev *dev)
@@ -3108,8 +3111,6 @@ static void hinic3_sw_rss_uninit(struct hinic3_nic_dev *nic_dev)
 static int hinic3_dev_start_qpool(struct rte_eth_dev *eth_dev)
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
-	struct hinic3_rxq *rxq = NULL;
-	int i;
 	int err;
 
 	hinic3_get_func_rx_buf_size(nic_dev);
@@ -3183,16 +3184,8 @@ scatter_mtu_conflict:
 	/* Flush tx && rx chip resources in case of setting vport fake fail */
 	(void)hinic3_flush_qps_res(nic_dev->hwdev);
 	rte_delay_ms(DEV_START_DELAY_MS);
-	for (i = 0; i < eth_dev->data->nb_rx_queues; i++) {
-		rxq = nic_dev->rxqs[i];
-		if (!rxq)
-			continue;
-		hinic3_remove_rq_from_rx_queue_list(nic_dev, rxq->q_id);
-		hinic3_free_rxq_mbufs(rxq);
-		hinic3_dev_rx_queue_intr_disable(eth_dev, rxq->q_id);
-		eth_dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-		eth_dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-	}
+	hinic3_stop_all_rqs(eth_dev);
+	hinic3_stop_all_sqs(eth_dev);
 	hinic3_remove_rxtx_configure(eth_dev);
 
 	hinic3_free_qp_ctxts(nic_dev->hwdev);
@@ -3249,8 +3242,6 @@ static int hinic3_dev_start(struct rte_eth_dev *eth_dev)
 {
 	struct hinic3_nic_dev *nic_dev = NULL;
 	u64 nic_features;
-	struct hinic3_rxq *rxq = NULL;
-	int i;
 	int err;
 
 	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
@@ -3420,16 +3411,8 @@ en_vport_fail:
 	/* Flush tx && rx chip resources in case of setting vport fake fail */
 	(void)hinic3_flush_qps_res(nic_dev->hwdev);
 	rte_delay_ms(DEV_START_DELAY_MS);
-	for (i = 0; i < nic_dev->num_rqs; i++) {
-		rxq = nic_dev->rxqs[i];
-		if (rxq == NULL || rxq->is_hairpin)
-			continue;
-		hinic3_remove_rq_from_rx_queue_list(nic_dev, rxq->q_id);
-		hinic3_free_rxq_mbufs(rxq);
-		hinic3_dev_rx_queue_intr_disable(eth_dev, rxq->q_id);
-		eth_dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-		eth_dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-	}
+	hinic3_stop_all_rqs(eth_dev);
+	hinic3_stop_all_sqs(eth_dev);
 
 start_rqs_fail:
 	hinic3_remove_rxtx_configure(eth_dev);
@@ -3496,6 +3479,9 @@ static void hinic3_dev_stop(struct rte_eth_dev *dev)
 	uint16_t i;
 
 	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
+	if (!IS_QPOOL_MODE(nic_dev->hwdev))
+		hinic3_disable_interrupt(dev);
+
 	if (!hinic3_test_and_clear_bit(HINIC3_DEV_START,
 				       &nic_dev->dev_status)) {
 		PMD_DRV_LOG(INFO, "Device %s already stopped",
@@ -3620,16 +3606,16 @@ static void hinic3_dev_release(struct rte_eth_dev *eth_dev)
 	hinic3_clear_bit(HINIC3_DEV_INTR_EN, &nic_dev->dev_status);
 
 	if (IS_QPOOL_MODE(nic_dev->hwdev)) {
- 		(void)rte_intr_callback_unregister(PCI_DEV_TO_INTR_HANDLE(pci_dev),
- 					   hinic3_dev_interrupt_handler_qpool,
- 					   (void *)eth_dev);
- 	} else {
- 		hinic3_set_msix_state(nic_dev->hwdev, 0, HINIC3_MSIX_DISABLE);
- 		rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
- 		(void)rte_intr_callback_unregister(PCI_DEV_TO_INTR_HANDLE(pci_dev),
- 					   hinic3_dev_interrupt_handler,
- 					   (void *)eth_dev);
- 	}
+		hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
+						   hinic3_dev_interrupt_handler_qpool,
+						   (void *)eth_dev);
+	} else {
+		hinic3_set_msix_state(nic_dev->hwdev, 0, HINIC3_MSIX_DISABLE);
+		rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
+		hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
+						   hinic3_dev_interrupt_handler,
+						   (void *)eth_dev);
+	}
 
 	/* Destroy rx mode mutex */
 	hinic3_mutex_destroy(&nic_dev->rx_mode_mutex);
@@ -4723,14 +4709,16 @@ static int hinic3_dev_xstats_reset(struct rte_eth_dev *dev)
  */
 static int hinic3_dev_xstats_get_names(struct rte_eth_dev *dev,
 				       struct rte_eth_xstat_name *xstats_names,
-				       __rte_unused unsigned int limit)
+				       unsigned int limit)
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
-	int count = 0;
+	int count = hinic3_xstats_calc_num(nic_dev);
 	u16 i, q_num;
 
-	if (xstats_names == NULL)
-		return hinic3_xstats_calc_num(nic_dev);
+	if (xstats_names == NULL || limit < (unsigned int)count)
+		return count;
+
+	count = 0;
 
 	/* Get pmd rxq stats name */
 	for (q_num = 0; q_num < nic_dev->num_rqs; q_num++) {
@@ -5811,9 +5799,9 @@ dcb_init_fail:
 	hinic3_mutex_destroy(&nic_dev->rx_mode_mutex);
 mutex_init_fail:
 enable_intr_fail:
-	(void)rte_intr_callback_unregister(PCI_DEV_TO_INTR_HANDLE(pci_dev),
-					   hinic3_dev_interrupt_handler,
-					   (void *)eth_dev);
+	hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
+					    hinic3_dev_interrupt_handler,
+					    (void *)eth_dev);
 
 reg_intr_cb_fail:
 set_default_feature_fail:
@@ -5867,9 +5855,9 @@ static int hinic3_get_nic_fd(struct rte_eth_dev *eth_dev)
 			 pci_dev->addr.bus,
 			 pci_dev->addr.devid,
 			 pci_dev->addr.function);
-	fd = open(dev_file, O_RDWR | O_TRUNC);
+	fd = open(dev_file, O_RDWR);
 	if (fd < 0) {
-		PMD_DRV_LOG(ERR, "Open nic_cdev file failed.\n");
+		PMD_DRV_LOG(ERR, "Open %s failed (%s).", dev_file, strerror(errno));
 		return -EINVAL;
 	}
 
@@ -5894,7 +5882,11 @@ hinic3_nic_common_args_check_handler(const char *key, const char *val, void *opa
 		PMD_DRV_LOG(WARNING, "%s: \"%s\" is an invalid integer.", key, val);
 		return -rte_errno;
 	}
-
+	if (tmp < 0 || (unsigned long)tmp > UINT_MAX) {
+		rte_errno = EINVAL;
+		PMD_DRV_LOG(WARNING, "%s: value \"%s\" is out of range.", key, val);
+		return -rte_errno;
+	}
 	if (strcmp(key, "rx_empty_threshold") == 0)
 		config->rx_empty_threshold = tmp;
 	else if (strcmp(key, "tx_free_loop") == 0)
@@ -6227,9 +6219,9 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 dcb_init_fail:
 get_kernel_addr_fail:
 init_rx_ptype_table_fail:
-	(void)rte_intr_callback_unregister(PCI_DEV_TO_INTR_HANDLE(pci_dev),
-					   hinic3_dev_interrupt_handler_qpool,
-					   (void *)eth_dev);
+	hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
+					    hinic3_dev_interrupt_handler_qpool,
+					    (void *)eth_dev);
 reg_intr_cb_fail:
 #ifdef DPDK_21_11
 set_default_feature_fail:
