@@ -412,37 +412,41 @@ static int hns5_parse_port_id(const struct rte_flow_item *item, struct hns5_fdir
 }
 
 static int hns5_parse_eth(const struct rte_flow_item *item, struct hns5_fdir_rule *rule,
-                          struct rte_flow_error *error __rte_unused)
+                          struct rte_flow_error *error)
 {
     const struct rte_flow_item_eth *eth_spec = NULL;
     const struct rte_flow_item_eth *eth_mask = NULL;
 
     /* Only used to describe the protocol stack. */
-    if (item->spec == NULL && item->mask == NULL) {
+    if (item->spec == NULL) {
+        if (item->mask != NULL || item->last != NULL)
+            return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ITEM,
+                                      item, "Mask or last is set without spec");
         return 0;
     }
 
     eth_mask = item->mask;
-    if (eth_mask != NULL) {
-        if (eth_mask->type != 0) {
-            hns5_set_bit(rule->tuple_set, IN_ETH_TYPE, 1);
-            rule->key_conf.mask.in_eth_type = rte_be_to_cpu_16(eth_mask->type);
-        }
-        if (rte_is_zero_ether_addr(&eth_mask->src) == 0) {
-            hns5_set_bit(rule->tuple_set, IN_SMAC, 1);
-            memcpy(rule->key_conf.mask.smac, eth_mask->src.addr_bytes, RTE_ETHER_ADDR_LEN);
-        }
-        if (rte_is_zero_ether_addr(&eth_mask->dst) == 0) {
-            hns5_set_bit(rule->tuple_set, IN_DMAC, 1);
-            memcpy(rule->key_conf.mask.dmac, eth_mask->dst.addr_bytes, RTE_ETHER_ADDR_LEN);
-        }
-        if (eth_mask->has_vlan != 0) {
-            rule->has_vlan_mask = true;
-        }
+    /* NULL mask means the DPDK default mask, not wildcard */
+    if (eth_mask == NULL)
+        eth_mask = &rte_flow_item_eth_mask;
+
+    if (eth_mask->type != 0) {
+        hns5_set_bit(rule->tuple_set, IN_ETH_TYPE, 1);
+        rule->key_conf.mask.in_eth_type = rte_be_to_cpu_16(eth_mask->type);
     }
+    if (rte_is_zero_ether_addr(&eth_mask->src) == 0) {
+        hns5_set_bit(rule->tuple_set, IN_SMAC, 1);
+        memcpy(rule->key_conf.mask.smac, eth_mask->src.addr_bytes, RTE_ETHER_ADDR_LEN);
+    }
+    if (rte_is_zero_ether_addr(&eth_mask->dst) == 0) {
+        hns5_set_bit(rule->tuple_set, IN_DMAC, 1);
+        memcpy(rule->key_conf.mask.dmac, eth_mask->dst.addr_bytes, RTE_ETHER_ADDR_LEN);
+    }
+    if (eth_mask->has_vlan != 0)
+        rule->has_vlan_mask = true;
 
     eth_spec = item->spec;
-    if ((eth_mask != NULL) && (eth_mask->has_vlan != 0) && (eth_spec->has_vlan != 0)) {
+    if ((eth_mask->has_vlan != 0) && (eth_spec->has_vlan != 0)) {
         rule->vlan_num++;
         rule->has_vlan_key = true;
     }

@@ -73,13 +73,12 @@ int hns5_poe_check_cpu_group(struct rte_eth_dev *dev, uint32_t group)
 {
     const char *reason;
 
-    if (group == HNS5_POE_GRP_KERNEL_SSH) {
+    if (group == HNS5_POE_GRP_KERNEL_SSH)
         reason = "group 1 is used by the kernel SSH path";
-    } else if (group >= HNS5_POE_CPU_GROUP_MAX_NUM) {
+    else if (group >= HNS5_POE_CPU_GROUP_MAX_NUM)
         reason = "CPU groups 24..31 must not be used and 32..63 belong to the ACC side";
-    } else {
+    else
         return 0;
-    }
     hns5_err(dev, "share_group:%u is forbidden: %s\n", group, reason);
     return -EINVAL;
 }
@@ -91,13 +90,11 @@ static int hns5_poe_validate_cpu_group(struct rte_eth_dev *dev, uint32_t group)
     int ret;
 
     ret = hns5_poe_check_cpu_group(dev, group);
-    if (ret != 0) {
+    if (ret != 0)
         return ret;
-    }
 
-    if (priv->poe_pfhandle == NULL) {
+    if (priv->poe_pfhandle == NULL)
         return 0;   /* nothing to cross-check yet */
-    }
     if (ndrv_poe_pf_get_grp_range(priv->poe_pfhandle, &range) != 0 || range.cpu_grp_num == 0) {
         hns5_warn(dev, "poe group range unavailable, keeping share_group:%u as is\n", group);
         return 0;

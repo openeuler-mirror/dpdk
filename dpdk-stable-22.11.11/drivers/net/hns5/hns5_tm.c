@@ -150,7 +150,7 @@ static int hns5_cfg_tm_trunk_port(int dev_id, uint32_t init_mode)
         trunk_cfg.bind_param.default_port = bind_port_id;
         mask_index = bind_port_id / 32;
         offset = bind_port_id % 32;
-        trunk_cfg.bind_param.phys_port_mask[mask_index] = (1 << offset);
+        trunk_cfg.bind_param.phys_port_mask[mask_index] = (1U << offset);
         ret = hidrv_tm_open_trunk(dev_id, trunk_id, &trunk_cfg);
         if (ret) {
             hns5_log_error("hidrv_tm_open_trunk  error %d\n", ret);
