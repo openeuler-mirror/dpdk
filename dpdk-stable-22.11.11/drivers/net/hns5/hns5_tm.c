@@ -256,7 +256,7 @@ static int hns5_tm_cfg_loc_bind_queue(int dev_id, struct hns5_bind_queue_info *i
     int ret;
     uint32_t idx, tm_queue_id;
     struct hidrv_tm_queue_params queue_default_cfg = {
-        .que_byte_depth = 0x4000, // PD size 512 bits, queue depth 32
+        .que_byte_depth = 0x4000, /* 0x4000 * 32B = 512KB, 32 x 16KB blocks */
         .queue_enable = 1,
         .shaping_type = HIDRV_TM_SHAPING_TYPE_BPS,
         .sched_type = HIDRV_TM_SCH_TYPE_DWRR,
