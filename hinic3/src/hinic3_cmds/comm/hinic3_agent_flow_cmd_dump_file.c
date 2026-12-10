@@ -14,6 +14,7 @@
 #include "hinic3_offload_flow_public.h"
 #include "hinic3_rte_flow_format.h"
 #include "hinic3_ufid_map_rte_flow.h"
+#include <errno.h>
 
 int
 hinic3_agent_force_stop_dump_all_flows_to_file(int argc, const char *argv[] HINIC3_UNUSED, struct ds *ds)
@@ -120,6 +121,8 @@ hinic3_agent_parse_output_file_path(struct hinic3_dump_all_flows_mgmt_t *m, cons
         goto fail;
     }
 
+    (void)setvbuf(m->file, NULL, _IONBF, 0);
+
     if (hinic3_user_scenario_get() != COM_BD) {
         // 如果非combd场景 需要改变文件用户组
         if (hinic3_agent_chown_output_file_path(resolve_path) != 0) {
@@ -147,8 +150,14 @@ static void
 hinic3_agent_dump_all_flows_to_file_stop(struct hinic3_dump_all_flows_mgmt_t *m)
 {
     hinic3_set_dumping_status(m, HINIC3_DUMP_FLOWS_IDLE);
-    if (m->file != NULL)
-        fclose(m->file);
+    if (m->file != NULL) {
+        if (fflush(m->file) != 0 || ferror(m->file) != 0) {
+            HINIC3_LOG(ERR, AGENT, "flush dump file failed! errno: %d, error: %s", errno, strerror(errno));
+        }
+        if (fclose(m->file) != 0) {
+            HINIC3_LOG(ERR, AGENT, "close dump file failed! errno: %d, error: %s", errno, strerror(errno));
+        }
+    }
     if (m->start != NULL)
         (void)hinic3_cmd_flow_dump_done(m->start);
     m->file = NULL;
@@ -177,9 +186,16 @@ hinic3_dump_flows_run(struct hinic3_dump_all_flows_mgmt_t *m, struct hinic3_dump
             break;
         }
     }
-    len = fwrite(hinic3_ds_cstr(&ds), strlen(hinic3_ds_cstr(&ds)), 1, m->file);
-    if (((len != 1) || (ferror(m->file) != 0)) && ret != HIOVS_EEMPTY) {
-        HINIC3_LOG(WARNING, AGENT, "dump all flows to file failed !");
+    size_t ds_len = strlen(hinic3_ds_cstr(&ds));
+    if (ds_len > 0) {
+        len = fwrite(hinic3_ds_cstr(&ds), ds_len, 1, m->file);
+        if ((len != 1) || (ferror(m->file) != 0)) {
+            HINIC3_LOG(ERR, AGENT, "dump all flows to file failed! errno: %d, error: %s", errno, strerror(errno));
+            ret = -1;
+        }
+    }
+    if (fflush(m->file) != 0 || ferror(m->file) != 0) {
+        HINIC3_LOG(ERR, AGENT, "flush all flows to file failed! errno: %d, error: %s", errno, strerror(errno));
         ret = -1;
     }
 
@@ -205,9 +221,16 @@ hinic3_dump_rte_flows_of_bucket(struct hinic3_dump_all_flows_mgmt_t *m, const st
         }
     }
 
-    len = fwrite(hinic3_ds_cstr(&ds), strlen(hinic3_ds_cstr(&ds)), 1, m->file);
-    if (((len != 1) || (ferror(m->file) != 0)) && ret != HIOVS_EEMPTY) {
-        HINIC3_LOG(WARNING, AGENT, "dump all rte flows to file failed !");
+    size_t ds_len = strlen(hinic3_ds_cstr(&ds));
+    if (ds_len > 0) {
+        len = fwrite(hinic3_ds_cstr(&ds), ds_len, 1, m->file);
+        if ((len != 1) || (ferror(m->file) != 0)) {
+            HINIC3_LOG(ERR, AGENT, "dump all rte flows to file failed! errno: %d, error: %s", errno, strerror(errno));
+            ret = -1;
+        }
+    }
+    if (fflush(m->file) != 0 || ferror(m->file) != 0) {
+        HINIC3_LOG(ERR, AGENT, "flush all rte flows to file failed! errno: %d, error: %s", errno, strerror(errno));
         ret = -1;
     }
 end:
@@ -263,9 +286,18 @@ hinic3_dump_flows_running_thread(void *args HINIC3_UNUSED)
         hinic3_ds_put_format(&ds_flow, "%s%" PRIu32 "\n", HINIC3_UI_FLOW_DUMP_TOTAL_FLOW_STRING, flow_count.flows);
     }
 
-    len = fwrite(hinic3_ds_cstr(&ds_flow), strlen(hinic3_ds_cstr(&ds_flow)), 1, m->file);
-    if ((len != 1) && (ferror(m->file) != 0))
-        HINIC3_LOG(WARNING, AGENT, "dump flow statistics to file failed !");
+    size_t ds_flow_len = strlen(hinic3_ds_cstr(&ds_flow));
+    if (ds_flow_len > 0) {
+        len = fwrite(hinic3_ds_cstr(&ds_flow), ds_flow_len, 1, m->file);
+        if ((len != 1) || (ferror(m->file) != 0)) {
+            HINIC3_LOG(ERR, AGENT, "dump flow statistics to file failed! errno: %d, error: %s",
+                errno, strerror(errno));
+        }
+    }
+    if (fflush(m->file) != 0 || ferror(m->file) != 0) {
+        HINIC3_LOG(ERR, AGENT, "flush flow statistics to file failed! errno: %d, error: %s",
+            errno, strerror(errno));
+    }
 
     hinic3_ds_destroy(&ds_flow);
     hinic3_agent_dump_all_flows_to_file_stop(m);
