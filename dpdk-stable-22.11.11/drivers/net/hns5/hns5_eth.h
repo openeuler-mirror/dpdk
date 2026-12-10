@@ -27,6 +27,7 @@ extern "C" {
 #define HNS5_ETH_MAX_RXQ_NUM   64
 #define HNS5_ETH_MAX_TXQ_NUM   64
 #define HNS5_FWL_TNL_MAX_NUM   8           /* fw_tnl channels per cport */
+#define HNS5_FW_TNL_TOTAL_NUM  256         /* hardware fw_tnl entries, indices 0..255 */
 
 #define HNS5_ETH_RX_BURST_CNT  32
 #define HNS5_ETH_TX_BURST_CNT  32
@@ -86,8 +87,6 @@ struct hns5_eth_port_param
     enum hidrv_mag_port_speed port_speed;   // mac speed
     enum hidrv_mag_duplex_mode duplex_mode; // duplex mode
     uint32_t autoneg;                       // /**< RTE_ETH_LINK_[AUTONEG/FIXED] */
-    uint32_t hw_txq_start;                  // TX TM port start queue id, default=cport_id*16 (TM maps 16x port)
-    uint32_t hw_txq_num;                    // TX TM port queue count, default 16
     uint32_t max_frame_len;
     uint32_t min_frame_len;
     uint8_t fw_tnl_enable;                  // fw_tnl enable: default 1 (devargs optional), set fw_tnl=0 to disable
@@ -196,6 +195,7 @@ struct hns5_eth_tx_queue {
 struct hns5_flow {
     LIST_ENTRY(hns5_flow) next;
     struct hns5_fdir_rule_ele *fdir_rule;
+    struct rte_flow *flow;                  /* handle returned to the application */
 };
 
 struct hns5_rss_info {
@@ -246,7 +246,7 @@ struct hns5_eth_priv {
     struct hns5_fdir_info fdir;
     LIST_HEAD(flows, hns5_flow) flow_list;
     LIST_HEAD(counters, hns5_flow_counter) flow_counters;
-    uint64_t pool_inited;
+    uint32_t pool_inited;
     /* rss */
     struct hns5_rss_info rss;
     /* tc */

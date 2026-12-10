@@ -162,6 +162,11 @@ int hns5_eth_poe_init(struct rte_eth_dev *dev)
     ret = hns5_poe_port_init(dev); // init poe pfhandle and vfhandle
     if (ret != 0)
         return ret;
+    /* reject a group the platform forbids before touching any hw resource */
+    ret = hns5_poe_validate_cpu_group(dev,
+        hns5_eth_priv_get(dev)->param.share_group);
+    if (ret != 0)
+        return ret;
     /* claim the poe->ppe bp slot before any fw_tnl is bound to it */
     ret = hns5_poe_bp_grp_claim(dev);
     if (ret != 0) {
@@ -169,12 +174,6 @@ int hns5_eth_poe_init(struct rte_eth_dev *dev)
         return ret;
     }
     ret = hns5_poe_module_init(dev); // only order timeout is set
-    if (ret != 0) {
-        (void)hns5_poe_bp_grp_release(dev);
-        return ret;
-    }
-    ret = hns5_poe_validate_cpu_group(dev,
-        hns5_eth_priv_get(dev)->param.share_group);
     if (ret != 0) {
         (void)hns5_poe_bp_grp_release(dev);
         return ret;
@@ -234,11 +233,11 @@ int hns5_eth_rx_queue_setup_poe(struct rte_eth_dev *dev,
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
     struct hidrv_poe_grp_cfg config = { 0 };
     struct hidrv_poe_q_th_tp_sel_cfg templete_cfg = { 0 };
-    static uint64_t inited = 0;
+    static uint32_t inited = 0;
     uint32_t group = rxq->group;
 
     /* Prevent duplicate initialization */
-    if (inited & (uint64_t)(1 << group)) {
+    if (inited & (1U << group)) {
         hns5_dbg(dev, "group:%u already init\n", group);
         return 0;
     }
@@ -278,7 +277,7 @@ int hns5_eth_rx_queue_setup_poe(struct rte_eth_dev *dev,
         }
     }
 
-    inited |= (uint64_t)(1 << group);
+    inited |= (1U << group);
     return 0;
 }
 

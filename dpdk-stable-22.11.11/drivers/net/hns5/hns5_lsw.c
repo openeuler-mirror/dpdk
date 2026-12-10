@@ -303,7 +303,8 @@ int hns5_l2_lkup_entry(struct rte_eth_dev *dev, const uint8_t *mac, uint16_t vla
     }
 
     if (valid == NULL || entry == NULL) {
-        hns5_err(dev, "invalid parameter, valid=%p, entry=%p\n", valid, entry);
+        hns5_err(dev, "invalid parameter: %s is NULL\n",
+                 valid == NULL ? "valid" : "entry");
         return -EINVAL;
     }
 

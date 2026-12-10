@@ -164,6 +164,9 @@ static int hns5_handle_action_queue(struct rte_eth_dev *dev, const struct rte_fl
 	const struct rte_flow_action_queue *queue = (const struct rte_flow_action_queue *)action->conf;
 	struct hns5_eth_rx_queue *rxq;
 
+	if (queue == NULL)
+		return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, action,
+					  "Action queue conf is NULL");
 	if (queue->index >= dev->data->nb_rx_queues)
 		return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, action,
 					  "Invalid queue index");
@@ -251,6 +254,10 @@ static int hns5_handle_actions(struct rte_eth_dev *dev, const struct rte_flow_ac
                                               actions, "Ingress rule not support count action");
                 }
                 act_count = (const struct rte_flow_action_count *)actions->conf;
+                if (act_count == NULL) {
+                    return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, actions,
+                                              "Action count conf is NULL");
+                }
                 counter_num = priv->fdir.fd_cfg.cnt_num[HNS5_FD_STAGE_1];
                 if (act_count->id >= counter_num) {
                     return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF, actions,
@@ -405,37 +412,41 @@ static int hns5_parse_port_id(const struct rte_flow_item *item, struct hns5_fdir
 }
 
 static int hns5_parse_eth(const struct rte_flow_item *item, struct hns5_fdir_rule *rule,
-                          struct rte_flow_error *error __rte_unused)
+                          struct rte_flow_error *error)
 {
     const struct rte_flow_item_eth *eth_spec = NULL;
     const struct rte_flow_item_eth *eth_mask = NULL;
 
     /* Only used to describe the protocol stack. */
-    if (item->spec == NULL && item->mask == NULL) {
+    if (item->spec == NULL) {
+        if (item->mask != NULL || item->last != NULL)
+            return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ITEM,
+                                      item, "Mask or last is set without spec");
         return 0;
     }
 
     eth_mask = item->mask;
-    if (eth_mask != NULL) {
-        if (eth_mask->type != 0) {
-            hns5_set_bit(rule->tuple_set, IN_ETH_TYPE, 1);
-            rule->key_conf.mask.in_eth_type = rte_be_to_cpu_16(eth_mask->type);
-        }
-        if (rte_is_zero_ether_addr(&eth_mask->src) == 0) {
-            hns5_set_bit(rule->tuple_set, IN_SMAC, 1);
-            memcpy(rule->key_conf.mask.smac, eth_mask->src.addr_bytes, RTE_ETHER_ADDR_LEN);
-        }
-        if (rte_is_zero_ether_addr(&eth_mask->dst) == 0) {
-            hns5_set_bit(rule->tuple_set, IN_DMAC, 1);
-            memcpy(rule->key_conf.mask.dmac, eth_mask->dst.addr_bytes, RTE_ETHER_ADDR_LEN);
-        }
-        if (eth_mask->has_vlan != 0) {
-            rule->has_vlan_mask = true;
-        }
+    /* NULL mask means the DPDK default mask, not wildcard */
+    if (eth_mask == NULL)
+        eth_mask = &rte_flow_item_eth_mask;
+
+    if (eth_mask->type != 0) {
+        hns5_set_bit(rule->tuple_set, IN_ETH_TYPE, 1);
+        rule->key_conf.mask.in_eth_type = rte_be_to_cpu_16(eth_mask->type);
     }
+    if (rte_is_zero_ether_addr(&eth_mask->src) == 0) {
+        hns5_set_bit(rule->tuple_set, IN_SMAC, 1);
+        memcpy(rule->key_conf.mask.smac, eth_mask->src.addr_bytes, RTE_ETHER_ADDR_LEN);
+    }
+    if (rte_is_zero_ether_addr(&eth_mask->dst) == 0) {
+        hns5_set_bit(rule->tuple_set, IN_DMAC, 1);
+        memcpy(rule->key_conf.mask.dmac, eth_mask->dst.addr_bytes, RTE_ETHER_ADDR_LEN);
+    }
+    if (eth_mask->has_vlan != 0)
+        rule->has_vlan_mask = true;
 
     eth_spec = item->spec;
-    if ((eth_mask != NULL) && (eth_mask->has_vlan != 0) && (eth_spec->has_vlan != 0)) {
+    if ((eth_mask->has_vlan != 0) && (eth_spec->has_vlan != 0)) {
         rule->vlan_num++;
         rule->has_vlan_key = true;
     }
@@ -965,6 +976,7 @@ static int hns5_flow_create_fdir_rule(struct rte_eth_dev *dev, struct hns5_fdir_
 
     memcpy(&fdir_rule_ptr->fdir_conf, fdir_rule, sizeof(struct hns5_fdir_rule));
     hns5_flow_ptr->fdir_rule = fdir_rule_ptr;
+    hns5_flow_ptr->flow = flow;
 
     LIST_INSERT_HEAD(&priv->flow_list, hns5_flow_ptr, next);
 
@@ -1177,6 +1189,7 @@ static int hns5_flow_flush(struct rte_eth_dev *dev, struct rte_flow_error *error
         }
         LIST_REMOVE(hns5_flow_ptr, next);
         rte_free(hns5_flow_ptr->fdir_rule);
+        rte_free(hns5_flow_ptr->flow);
         rte_free(hns5_flow_ptr);
     }
 
@@ -1261,6 +1274,9 @@ void hns5_flow_uninit(struct rte_eth_dev *dev)
     (void)hns5_flow_flush(dev, &error);
 
     dev_data = hns5_eth_get_dev_data(dev);
-    pthread_mutex_destroy(&dev_data->flow_ops_mutex);
+    /*
+     * flow_ops_mutex is owned by the ethdev core and destroyed in
+     * rte_eth_dev_release_port(); only drop the thread-safe flag here.
+     */
     dev_data->dev_flags &= ~RTE_ETH_DEV_FLOW_OPS_THREAD_SAFE;
 }

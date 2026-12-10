@@ -462,6 +462,7 @@ int hns5_fdir_filter_program(struct rte_eth_dev *dev, struct hns5_fdir_rule *rul
         ret = fw_key_soft_to_hardware(dev, &rule->key_conf, &fd_key, &actn);
     if (ret != 0) {
         hns5_err(dev, "hns5 key soft to hardware failed, %d", ret);
+        (void)hidrv_ppe_pf_ftable_mixed_del_entry(priv->ppe_pf_devid, HNS5_FD_TABLE_ID, rule->type, entry);
         return -EINVAL;
     }
 
