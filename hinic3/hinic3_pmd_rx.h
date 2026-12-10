@@ -6,6 +6,7 @@
 #define _HINIC3_PMD_RX_H_
 
 #include "hinic3_pmd_wq.h"
+#include "hinic3_pmd_sw_rss.h"
 
 #define RQ_CQE_OFFOLAD_TYPE_PTYPE_OFFLOAD_SHIFT		0
 #define RQ_CQE_OFFOLAD_TYPE_PKT_TYPE_SHIFT		0
