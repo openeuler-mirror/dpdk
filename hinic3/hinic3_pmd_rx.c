@@ -1506,10 +1506,15 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 				pos = idx & rxq->q_mask;
 				prefetch_mbuf = rxq->rx_info[pos].mbuf;
 				rte_prefetch0(prefetch_mbuf);
-				rte_prefetch0(rxq->cqe_addrs[pos]);
-				rte_prefetch0((char *)rxq->cqe_addrs[pos] + 64);
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+				rte_prefetch0(rte_mbuf_buf_addr((prefetch_mbuf), prefetch_mbuf->pool) + RTE_PKTMBUF_HEADROOM);
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 				idx++;
-				idx &= rxq->q_mask;
 			}
 			rxq->prefetch_flag = true;
 		}

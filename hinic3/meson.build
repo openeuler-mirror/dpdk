@@ -61,6 +61,7 @@ deps += ['security']
 
 sources = files(
 	'hinic3_pmd_ethdev.c',
+	'hinic3_pmd_sw_rss.c',
 	'hinic3_pmd_rx.c',
 	'hinic3_pmd_tx.c',
 	'hinic3_pmd_tx_compact.c',
