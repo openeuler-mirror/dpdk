@@ -73,6 +73,7 @@ struct hinic3_fdir_filter {
 	uint32_t level;
 	uint16_t q_grp_id;
 	uint16_t rss_group_id;
+	uint8_t rss_type;
 	struct hinic3_fdir_rule_key key_mask;
 	struct hinic3_fdir_rule_key key_spec;
 	uint32_t rq_index; /* queue assigned when matched */
