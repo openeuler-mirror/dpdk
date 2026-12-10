@@ -31,6 +31,7 @@
 #define HINIC3_UINT15_MAX 0x7fff
 #define HINIC3_INVALID_INDEX (-1)
 #define HINIC3_VXLAN_UDP_DPORT 4789
+#define HINIC3_VXLAN_GPE_UDP_DPORT 4790
 #define HINIC3_GENEVE_UDP_DPORT 6081
 
 #define HINIC3_DEV_PRIVATE_TO_TCAM_INFO(nic_dev) \
@@ -403,15 +404,100 @@ hinic3_flow_sec_fdir_vlan(const struct rte_flow_item *flow_item,
     return 0;
 }
 
+/*
+ * The outer IP protocol is fixed by the tunnel type. Fill it in when the
+ * rule does not constrain it, and reject an explicit mismatch instead of
+ * programming a rule that can never match.
+ */
+static int
+hinic3_flow_sec_check_outer_proto(struct hinic3_filter_t *filter, uint8_t proto,
+				  const struct rte_flow_item *item,
+				  struct rte_flow_error *error)
+{
+	uint8_t mask = filter->sec_fdir_filter.outer_proto_mask;
+	uint8_t spec = filter->sec_fdir_filter.outer_proto_spec;
+
+	if (mask != 0 && (spec & mask) != (proto & mask)) {
+		rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM,
+				   item, "Outer IP proto does not match the tunnel type");
+		return -rte_errno;
+	}
+
+	filter->sec_fdir_filter.outer_proto_mask = HINIC3_UINT8_MAX;
+	filter->sec_fdir_filter.outer_proto_spec = proto;
+
+	return 0;
+}
+
+/*
+ * The IPv6-in-IPv6 key only holds the low 88 bits of the outer addresses.
+ * SP620 has always dropped the other bits, while the SP560 firmware checks
+ * them and fails the rule, so clear the bits the key does not have.
+ */
+static void
+hinic3_flow_sec_fixup_ipv6_tunnel_addrs(struct hinic3_sec_fdir_filter *sec_fdir)
+{
+	uint32_t *mask[2];
+	unsigned int i;
+
+	mask[0] = sec_fdir->key_mask.ipv6.src_ip;
+	mask[1] = sec_fdir->key_mask.ipv6.dst_ip;
+
+	for (i = 0; i < RTE_DIM(mask); i++) {
+		mask[i][0] = 0;
+		mask[i][1] &= 0x00ffffffU;
+	}
+}
+
 static int
 hinic3_flow_sec_fdir_ipv4(const struct rte_flow_item *flow_item,
 		      struct hinic3_filter_t	 *filter,
 		      struct rte_flow_error	 *error,
-		      enum hinic3_fdir_tunnel_mode tunnel_mode,
+		      enum hinic3_fdir_tunnel_mode *tunnel_mode,
 		      bool is_tunnel)
 {
 	const struct rte_flow_item_ipv4 *spec_ipv4, *mask_ipv4;
-	bool is_outer = is_tunnel && (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL);
+	bool is_outer;
+
+	/*
+	 * Transit the tunnel mode the same way as the normal fdir path: the
+	 * first IP changes MAX to NORMAL, and a second IP still at NORMAL
+	 * means a tunnel IP (IPIP) rule, which only SP560 supports.
+	 */
+	if (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_MAX) {
+		*tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_NORMAL;
+	} else if (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
+		/*
+		 * A second IP before the tunnel header cannot be described by the
+		 * key, so reject it instead of upgrading the first IP to outer.
+		 */
+		if (is_tunnel) {
+			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM,
+					   flow_item,
+					   "Unexpected IP layer before the tunnel header");
+			return -rte_errno;
+		}
+		/*
+		 * The sec pattern list accepts two IP layers on SP560 only, so
+		 * a second IP still at NORMAL means an IPIP rule here. Upgrade
+		 * the first IP, which was parsed as normal, to the outer IP.
+		 */
+		*tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_IPIP;
+		filter->fdir_filter.tunnel_type = HINIC3_FDIR_TUNNEL_MODE_IPIP;
+		filter->fdir_filter.outer_ip_type = filter->fdir_filter.ip_type;
+		filter->sec_fdir_filter.outer_proto_mask =
+			filter->sec_fdir_filter.key_mask.proto;
+		filter->sec_fdir_filter.outer_proto_spec =
+			filter->sec_fdir_filter.key_spec.proto;
+		filter->sec_fdir_filter.key_mask.proto = 0;
+		filter->sec_fdir_filter.key_spec.proto = 0;
+		/* The outer protocol is implied by the inner IP version. */
+		if (hinic3_flow_sec_check_outer_proto(filter, IPPROTO_IPIP,
+						     flow_item, error) != 0)
+			return -rte_errno;
+	}
+
+	is_outer = is_tunnel && (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL);
 
 	mask_ipv4 = (const struct rte_flow_item_ipv4 *)flow_item->mask;
 	spec_ipv4 = (const struct rte_flow_item_ipv4 *)flow_item->spec;
@@ -468,7 +554,7 @@ hinic3_flow_sec_fdir_ipv4(const struct rte_flow_item *flow_item,
 		return -rte_errno;
 	}
 
-	if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
+	if (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
 		filter->sec_fdir_filter.key_mask.ipv4.src_ip =
 			rte_be_to_cpu_32(mask_ipv4->hdr.src_addr);
 		filter->sec_fdir_filter.key_spec.ipv4.src_ip =
@@ -497,11 +583,51 @@ static int
 hinic3_flow_sec_fdir_ipv6(const struct rte_flow_item *flow_item,
 		      struct hinic3_filter_t	 *filter,
 		      struct rte_flow_error	 *error,
-		      enum hinic3_fdir_tunnel_mode tunnel_mode,
+		      enum hinic3_fdir_tunnel_mode *tunnel_mode,
 		      bool is_tunnel)
 {
 	const struct rte_flow_item_ipv6 *spec_ipv6, *mask_ipv6;
-	bool is_outer = is_tunnel && (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL);
+	bool is_outer;
+
+	/*
+	 * Transit the tunnel mode the same way as the normal fdir path: the
+	 * first IP changes MAX to NORMAL, and a second IP still at NORMAL
+	 * means a tunnel IP (IPIP) rule, which only SP560 supports.
+	 */
+	if (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_MAX) {
+		*tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_NORMAL;
+	} else if (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
+		/*
+		 * A second IP before the tunnel header cannot be described by the
+		 * key, so reject it instead of upgrading the first IP to outer.
+		 */
+		if (is_tunnel) {
+			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM,
+					   flow_item,
+					   "Unexpected IP layer before the tunnel header");
+			return -rte_errno;
+		}
+		/*
+		 * The sec pattern list accepts two IP layers on SP560 only, so
+		 * a second IP still at NORMAL means an IPIP rule here. Upgrade
+		 * the first IP, which was parsed as normal, to the outer IP.
+		 */
+		*tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_IPIP;
+		filter->fdir_filter.tunnel_type = HINIC3_FDIR_TUNNEL_MODE_IPIP;
+		filter->fdir_filter.outer_ip_type = filter->fdir_filter.ip_type;
+		filter->sec_fdir_filter.outer_proto_mask =
+			filter->sec_fdir_filter.key_mask.proto;
+		filter->sec_fdir_filter.outer_proto_spec =
+			filter->sec_fdir_filter.key_spec.proto;
+		filter->sec_fdir_filter.key_mask.proto = 0;
+		filter->sec_fdir_filter.key_spec.proto = 0;
+		/* The outer protocol is implied by the inner IP version. */
+		if (hinic3_flow_sec_check_outer_proto(filter, IPPROTO_IPV6,
+						     flow_item, error) != 0)
+			return -rte_errno;
+	}
+
+	is_outer = is_tunnel && (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL);
 
 	mask_ipv6 = (const struct rte_flow_item_ipv6 *)flow_item->mask;
 	spec_ipv6 = (const struct rte_flow_item_ipv6 *)flow_item->spec;
@@ -550,7 +676,7 @@ hinic3_flow_sec_fdir_ipv6(const struct rte_flow_item *flow_item,
 		return -rte_errno;
 	}
 
-	if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
+	if (*tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
 		hinic3_sec_fdir_set_ipv6_addrs(
 			filter->sec_fdir_filter.key_mask.ipv6.src_ip,
 			filter->sec_fdir_filter.key_mask.ipv6.dst_ip,
@@ -667,34 +793,33 @@ hinic3_flow_sec_fdir_vxlan_geneve(struct rte_flow_error	  *error,
 			      const struct rte_flow_item  *flow_item)
 {
 	const struct rte_flow_item_vxlan *spec_vxlan, *mask_vxlan;
+	const struct rte_flow_item_vxlan_gpe *spec_gpe, *mask_gpe;
 	uint32_t vxlan_vni_id = 0;
 	uint32_t vxlan_vni_id_mask = 0;
 	uint16_t expected_dport;
 	uint16_t outer_dport_mask;
 	uint16_t outer_dport_spec;
-	uint8_t outer_proto_mask;
-	uint8_t outer_proto_spec;
-
-	spec_vxlan = (const struct rte_flow_item_vxlan *)flow_item->spec;
-	mask_vxlan = (const struct rte_flow_item_vxlan *)flow_item->mask;
 
 	filter->fdir_filter.tunnel_type = tunnel_mode;
 
 	if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_VXLAN)
 		expected_dport = HINIC3_VXLAN_UDP_DPORT;
+	else if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_GPE)
+		expected_dport = HINIC3_VXLAN_GPE_UDP_DPORT;
 	else
 		expected_dport = HINIC3_GENEVE_UDP_DPORT;
 
 	outer_dport_mask = filter->sec_fdir_filter.outer_dport_mask;
 	outer_dport_spec = filter->sec_fdir_filter.outer_dport_spec;
-	outer_proto_mask = filter->sec_fdir_filter.outer_proto_mask;
-	outer_proto_spec = filter->sec_fdir_filter.outer_proto_spec;
 
 	if (outer_dport_mask != 0 &&
 	    (outer_dport_spec & outer_dport_mask) != (expected_dport & outer_dport_mask)) {
 		if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_VXLAN) {
 			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM, flow_item,
 				"Invalid sec fdir filter outer UDP dport, vxlan expects 4789");
+		} else if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_GPE) {
+			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM, flow_item,
+				"Invalid sec fdir filter outer UDP dport, vxlan-gpe expects 4790");
 		} else {
 			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM, flow_item,
 				"Invalid sec fdir filter outer UDP dport, geneve expects 6081");
@@ -703,12 +828,35 @@ hinic3_flow_sec_fdir_vxlan_geneve(struct rte_flow_error	  *error,
 		return -rte_errno;
 	}
 
-	if (outer_proto_mask != 0 &&
-	    (outer_proto_spec & outer_proto_mask) != (IPPROTO_UDP & outer_proto_mask)) {
-		rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM, flow_item,
-			"Invalid sec fdir filter outer IP proto, vxlan/geneve expects UDP");
+	if (hinic3_flow_sec_check_outer_proto(filter, IPPROTO_UDP, flow_item,
+					     error) != 0)
 		return -rte_errno;
+
+	if (tunnel_mode == HINIC3_FDIR_TUNNEL_MODE_GPE) {
+		spec_gpe = (const struct rte_flow_item_vxlan_gpe *)flow_item->spec;
+		mask_gpe = (const struct rte_flow_item_vxlan_gpe *)flow_item->mask;
+
+		if (!spec_gpe && !mask_gpe)
+			return 0;
+
+		if (!spec_gpe || !mask_gpe) {
+			rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ITEM,
+				flow_item, "Invalid sec fdir filter vxlan-gpe mask or spec");
+			return -rte_errno;
+		}
+
+		rte_memcpy(((uint8_t *)&vxlan_vni_id + 1), spec_gpe->vni, 3);
+		filter->sec_fdir_filter.key_spec.tunnel.tunnel_id =
+			rte_be_to_cpu_32(vxlan_vni_id);
+		rte_memcpy(((uint8_t *)&vxlan_vni_id_mask + 1), mask_gpe->vni, 3);
+		filter->sec_fdir_filter.key_mask.tunnel.tunnel_id =
+			rte_be_to_cpu_32(vxlan_vni_id_mask);
+
+		return 0;
 	}
+
+	spec_vxlan = (const struct rte_flow_item_vxlan *)flow_item->spec;
+	mask_vxlan = (const struct rte_flow_item_vxlan *)flow_item->mask;
 
 	if (!spec_vxlan && !mask_vxlan)
 		return 0;
@@ -768,19 +916,19 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
 							NULL, "Invalid pattern");
 		return -rte_errno;
 	}
-    enum hinic3_fdir_tunnel_mode tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_NORMAL;
+    enum hinic3_fdir_tunnel_mode tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_MAX;
     bool is_tunnel = false;
     bool vlan_precessed = false;
     filter->sec_fdir_filter.ip_type = HINIC3_FDIR_IP_TYPE_ANY;
     filter->sec_fdir_filter.has_ip_flag = false;
-    filter->sec_fdir_filter.outer_proto_mask = HINIC3_UINT8_MAX;
-    filter->sec_fdir_filter.outer_proto_spec = IPPROTO_UDP;
     filter->fdir_filter.outer_ip_type = HINIC3_FDIR_IP_TYPE_ANY;
     filter->fdir_filter.tunnel_type = HINIC3_FDIR_TUNNEL_MODE_NORMAL;
 
     for (; flow_item->type != HINIC3_FLOW_ITEM_TYPE_END; flow_item++) {
         if (flow_item->type == HINIC3_FLOW_ITEM_TYPE_VXLAN ||
-            flow_item->type == HINIC3_FLOW_ITEM_TYPE_GENEVE) {
+            flow_item->type == HINIC3_FLOW_ITEM_TYPE_VXLAN_GPE ||
+            flow_item->type == HINIC3_FLOW_ITEM_TYPE_GENEVE ||
+            flow_item->type == HINIC3_FLOW_ITEM_TYPE_GRE) {
             is_tunnel = true;
             break;
         }
@@ -796,7 +944,7 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
         type = flow_item->type;
         switch (type) {
         case HINIC3_FLOW_ITEM_TYPE_ETH:
-            if (is_tunnel && tunnel_mode != HINIC3_FDIR_TUNNEL_MODE_NORMAL) {
+            if (tunnel_mode != HINIC3_FDIR_TUNNEL_MODE_MAX) {
                 err = hinic3_flow_sec_check_inner_eth(flow_item, error);
                 if (err != 0)
                     return err;
@@ -809,7 +957,7 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
             break;
 
         case HINIC3_FLOW_ITEM_TYPE_VLAN:
-            if ((is_tunnel && tunnel_mode != HINIC3_FDIR_TUNNEL_MODE_NORMAL) || vlan_precessed)
+            if (vlan_precessed || tunnel_mode != HINIC3_FDIR_TUNNEL_MODE_MAX)
                 break;
             err = hinic3_flow_sec_fdir_vlan(flow_item, filter, error);
             if (err != 0)
@@ -819,14 +967,14 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
 
         case HINIC3_FLOW_ITEM_TYPE_IPV4:
             err = hinic3_flow_sec_fdir_ipv4(flow_item, filter, error,
-                    tunnel_mode, is_tunnel);
+                    &tunnel_mode, is_tunnel);
             if (err != 0)
                 return -rte_errno;
             break;
 
         case HINIC3_FLOW_ITEM_TYPE_IPV6:
             err = hinic3_flow_sec_fdir_ipv6(flow_item, filter, error,
-                    tunnel_mode, is_tunnel);
+                    &tunnel_mode, is_tunnel);
             if (err != 0)
                 return -rte_errno;
             break;
@@ -853,11 +1001,27 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
                 return -rte_errno;
             break;
 
+        case HINIC3_FLOW_ITEM_TYPE_VXLAN_GPE:
+            tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_GPE;
+            err = hinic3_flow_sec_fdir_vxlan_geneve(error, filter,
+                    tunnel_mode, flow_item);
+            if (err != 0)
+                return -rte_errno;
+            break;
+
         case HINIC3_FLOW_ITEM_TYPE_GENEVE:
             tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_GENEVE;
             err = hinic3_flow_sec_fdir_vxlan_geneve(error, filter,
                     tunnel_mode, flow_item);
             if (err != 0)
+                return -rte_errno;
+            break;
+
+        case HINIC3_FLOW_ITEM_TYPE_GRE:
+            tunnel_mode = HINIC3_FDIR_TUNNEL_MODE_NVGRE;
+            filter->fdir_filter.tunnel_type = HINIC3_FDIR_TUNNEL_MODE_NVGRE;
+            if (hinic3_flow_sec_check_outer_proto(filter, IPPROTO_GRE,
+                                                 flow_item, error) != 0)
                 return -rte_errno;
             break;
 
@@ -868,6 +1032,11 @@ hinic3_flow_parse_sec_fdir_pattern(__rte_unused struct rte_eth_dev *dev,
             break;
         }
     }
+
+    if (filter->fdir_filter.tunnel_type != HINIC3_FDIR_TUNNEL_MODE_NORMAL &&
+        filter->fdir_filter.outer_ip_type == HINIC3_FDIR_IP_TYPE_IPV6 &&
+        filter->fdir_filter.ip_type == HINIC3_FDIR_IP_TYPE_IPV6)
+        hinic3_flow_sec_fixup_ipv6_tunnel_addrs(&filter->sec_fdir_filter);
 
     return 0;
 }
@@ -1172,6 +1341,10 @@ static void hinic3_sec_fdir_tcam_key_init(struct rte_eth_dev *dev,
 			      struct hinic3_tcam_key *tcam_key)
 {
 	size_t i;
+	/*
+	 * Only VXLAN and GENEVE reach the SEC path. IP-in-IP, GRE and
+	 * VXLAN-GPE are installed through the semantic rules only.
+	 */
 	static const struct hinic3_sec_fdir_tcam_key_init_entry tcam_key_inits[] = {
 		{
 			HINIC3_FDIR_TUNNEL_MODE_VXLAN,
