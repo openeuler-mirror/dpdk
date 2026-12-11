@@ -159,7 +159,6 @@ tx_test_setup(void)
 	g_txq->sq_bot_sge_addr = (u64)((u8 *)g_wqe_buf + TEST_WQE_BUF_SIZE);
 	g_txq->cos = 0;
 	g_txq->tx_wqe_compact_task = 0;
-	g_txq->is_sp620_nic = 0;
 	g_txq->is_hairpin = false;
 	g_txq->db_addr = g_db_buf;
 	memset(&g_txq->txq_stats, 0, sizeof(g_txq->txq_stats));

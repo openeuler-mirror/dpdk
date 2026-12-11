@@ -1,0 +1,712 @@
+From 4ce6ac1845c3cae8edc915eca671b0682ba3093b Mon Sep 17 00:00:00 2001
+From: bcopton <314894831@qq.com>
+Date: Wed, 9 Dec 2026 17:48:51 +0800
+Subject: [PATCH] net/af_xdp: add multi-buf (XDP_USE_SG) support for jumbo
+ frames
+
+Port the multi-buffer data path from dpdk-search commit b590d487
+("tx rx path: restore multi-buf support") onto the AF_XDP PMD series.
+
+Add the xdp_use_sg devarg: with it set, xsk_configure binds XDP_USE_SG
+(kernel >= 6.3) and RX aggregates the XDP_PKT_CONTD descriptor chains
+the kernel emits for frames larger than one UMEM chunk into a single
+chained mbuf. A chain split across burst boundaries is parked in
+pkt_rx_queue.sg_head and completed by the next burst; chains longer
+than ETH_AF_XDP_MAX_SG_SEGS (64) are dropped as a whole and counted in
+rx_stats.sg_drops, reported through the per-queue error counter.
+
+TX sends a chained mbuf as one descriptor per segment with
+XDP_PKT_CONTD on all but the last (reserve_and_fill_chain, all-or-
+nothing), both for UMEM-local and foreign mbufs; the copy path copies
+each segment into its own local frame. Each segment gets its own COMP,
+so pull_umem_cq now frees a single segment instead of walking ->next,
+and TX submits the descriptor count rather than the packet count.
+
+Add the mbuf_size devarg (multi-hw driver-built pool only) to size the
+per-frame dataroom and therefore the kernel's multi-buf slicing, with
+checks that the mempool object still fits one page. Advertise
+max_rx_pktlen = 64 * frag_data, SCATTER/MULTI_SEGS offloads and
+scattered_rx, and require a SEC("xdp.frags") custom program since the
+default libbpf program cannot receive multi-buf frames.
+
+Derived from sxdtsj's commit b590d487fd46d444c2c7a39ecae36ff5ff83a609,
+rebased onto the xdp-patches-v25.11 series.
+
+Signed-off-by: bcopton <314894831@qq.com>
+---
+ drivers/net/af_xdp/rte_eth_af_xdp.c | 420 ++++++++++++++++++++++++++--
+ 1 file changed, 397 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/net/af_xdp/rte_eth_af_xdp.c b/drivers/net/af_xdp/rte_eth_af_xdp.c
+index fd28f58..96a8406 100644
+--- a/drivers/net/af_xdp/rte_eth_af_xdp.c
++++ b/drivers/net/af_xdp/rte_eth_af_xdp.c
+@@ -82,6 +82,18 @@ RTE_LOG_REGISTER_DEFAULT(af_xdp_logtype, NOTICE);
+ #define ETH_AF_XDP_RX_BATCH_SIZE	XSK_RING_CONS__DEFAULT_NUM_DESCS
+ #define ETH_AF_XDP_TX_BATCH_SIZE	XSK_RING_CONS__DEFAULT_NUM_DESCS
+ 
++/* Multi-buf (XDP_USE_SG): cap segments per packet; over-long chains are
++ * dropped whole (counted in rx_stats.sg_drops) instead of draining the pool.
++ */
++#define ETH_AF_XDP_MAX_SG_SEGS		64
++
++/* Pre-6.3 uapi lacks XDP_PKT_CONTD; with 0 the aggregation loop degenerates
++ * to one-desc-one-packet (the kernel never emits continuation descs there).
++ */
++#ifndef XDP_PKT_CONTD
++#define XDP_PKT_CONTD			0
++#endif
++
+ #define ETH_AF_XDP_ETH_OVERHEAD		(RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN)
+ 
+ /* FILL/COMP ring capacity = 2x desc; COMP is also doubled so it can drain
+@@ -152,6 +164,7 @@ struct rx_stats {
+ 	uint64_t rx_pkts;
+ 	uint64_t rx_bytes;
+ 	uint64_t imissed_offset;
++	uint64_t sg_drops;   /* multi-buf chains dropped (nb_segs over cap) */
+ };
+ 
+ struct pkt_rx_queue {
+@@ -171,6 +184,14 @@ struct pkt_rx_queue {
+ 	int xsk_map_key;
+ 	int busy_budget;
+ 	bool fill_owner;   /* shared UMEM: sole socket responsible for FILL refill */
++#if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
++	/* Multi-buf RX: packet split across a burst boundary (last desc had
++	 * XDP_PKT_CONTD); the next burst appends to this chain.
++	 */
++	struct rte_mbuf *sg_head;
++	/* Over-cap chain being swallowed: free descs until the terminator. */
++	bool sg_discard;
++#endif
+ };
+ 
+ struct tx_stats {
+@@ -223,6 +244,8 @@ struct pmd_internals {
+ 	char prog_path[PATH_MAX];
+ 	bool custom_prog_configured;
+ 	bool force_copy;
++	bool xdp_use_sg;      /* bind XDP_USE_SG multi-buf flag */
++	int mbuf_size;        /* devarg: multi-hw pool dataroom incl. headroom; 0 = default */
+ 	bool use_cni;
+ 	bool use_pinned_map;
+ 	char dp_path[PATH_MAX];
+@@ -365,6 +388,8 @@ af_xdp_funnel_is_owner(const struct pmd_internals *internals, int sock_idx)
+ #define ETH_AF_XDP_RX_HW_QUEUES_ARG		"rx_hw_queues"
+ #define ETH_AF_XDP_SOCKS_PER_QUEUE_ARG		"socks_per_queue"
+ #define ETH_AF_XDP_TX_FUNNEL_ARG		"tx_funnel"
++#define ETH_AF_XDP_XDP_USE_SG_ARG		"xdp_use_sg"
++#define ETH_AF_XDP_MBUF_SIZE_ARG		"mbuf_size"
+ /* Optional: explicitly set the forward core count for tx_funnel (0 = auto
+  * rte_lcore_count()-1), for when --nb-cores mismatches it.
+  */
+@@ -404,6 +429,8 @@ static const char * const valid_arguments[] = {
+ 	ETH_AF_XDP_RX_HW_QUEUES_ARG,
+ 	ETH_AF_XDP_SOCKS_PER_QUEUE_ARG,
+ 	ETH_AF_XDP_TX_FUNNEL_ARG,
++	ETH_AF_XDP_XDP_USE_SG_ARG,
++	ETH_AF_XDP_MBUF_SIZE_ARG,
+ 	ETH_AF_XDP_FUNNEL_CORES_ARG,
+ 	NULL
+ };
+@@ -550,6 +577,9 @@ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	int i;
+ 	struct rte_mbuf *fq_bufs[ETH_AF_XDP_RX_BATCH_SIZE];
+ 	struct rte_eth_dev *dev = &rte_eth_devices[rxq->port];
++	struct rte_mbuf *sg_head, *sg_tail;
++	bool sg_discard;
++	uint16_t nb_rx;
+ 
+ 	/* Shared rings: only fill_owner refills FILL/recycles COMP; others never
+ 	 * touch them (multi-consumer corrupts the SPSC ring).
+@@ -617,43 +647,109 @@ af_xdp_rx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 		}
+ 	}
+ 
++	/* Multi-buf (XDP_USE_SG): a jumbo frame arrives as several descs; all
++	 * but the last carry XDP_PKT_CONTD. Aggregate them into one chained
++	 * mbuf; nb_pkts here counts descs, nb_rx below counts complete packets.
++	 * A chain split by the burst boundary stays in rxq->sg_head and is
++	 * completed by the next burst.
++	 */
++	nb_rx = 0;
++	sg_head = rxq->sg_head;
++	sg_tail = NULL;
++	sg_discard = rxq->sg_discard;
++	if (sg_head != NULL)
++		sg_tail = rte_pktmbuf_lastseg(sg_head);
++	rxq->sg_head = NULL;
++	rxq->sg_discard = false;
++
+ 	for (i = 0; i < nb_pkts; i++) {
+ 		const struct xdp_desc *desc;
++		struct rte_mbuf *seg;
+ 		uint64_t addr;
+ 		uint32_t len;
+ 		uint64_t offset;
++		bool contd;
+ 
+ 		desc = xsk_ring_cons__rx_desc(rx, idx_rx++);
+ 		addr = desc->addr;
+ 		len = desc->len;
++		contd = (desc->options & XDP_PKT_CONTD) != 0;
+ 
+ 		offset = xsk_umem__extract_offset(addr);
+ 		addr = xsk_umem__extract_addr(addr);
+ 
+-		bufs[i] = (struct rte_mbuf *)
++		seg = (struct rte_mbuf *)
+ 				xsk_umem__get_data(umem->buffer, addr +
+ 					umem->mb_pool->header_size);
+ 		/* Restore the mbuf's pool (shared UMEM may leave it stale/NULL). */
+-		bufs[i]->pool = umem->mb_pool;
+-		bufs[i]->data_off = offset - sizeof(struct rte_mbuf) -
++		seg->pool = umem->mb_pool;
++		seg->data_off = offset - sizeof(struct rte_mbuf) -
+ 			rte_pktmbuf_priv_size(umem->mb_pool) -
+ 			umem->mb_pool->header_size;
+-		bufs[i]->port = rxq->port;
++		seg->port = rxq->port;
++		seg->next = NULL;
+ 
+-		rte_pktmbuf_pkt_len(bufs[i]) = len;
+-		rte_pktmbuf_data_len(bufs[i]) = len;
++		rte_pktmbuf_pkt_len(seg) = len;
++		rte_pktmbuf_data_len(seg) = len;
+ 		rx_bytes += len;
++
++		if (unlikely(sg_discard)) {
++			/* Swallowing the tail of an over-cap chain. */
++			rte_pktmbuf_free(seg);
++			if (!contd)
++				sg_discard = false;
++			continue;
++		}
++
++		if (sg_head == NULL) {
++			if (!contd) {
++				/* Single-desc packet: the common case. */
++				seg->nb_segs = 1;
++				bufs[nb_rx++] = seg;
++				continue;
++			}
++			seg->nb_segs = 1;
++			sg_head = sg_tail = seg;
++			continue;
++		}
++
++		if (unlikely(sg_head->nb_segs >= ETH_AF_XDP_MAX_SG_SEGS)) {
++			/* Over-long chain: free the whole chain, then keep
++			 * swallowing descs until the terminating one.
++			 */
++			rte_pktmbuf_free(sg_head);
++			sg_head = NULL;
++			rxq->stats.sg_drops++;
++			rte_pktmbuf_free(seg);
++			sg_discard = contd;
++			continue;
++		}
++
++		/* Append: only the head carries pkt_len/nb_segs. */
++		seg->nb_segs = 1;
++		sg_tail->next = seg;
++		sg_tail = seg;
++		sg_head->pkt_len += len;
++		sg_head->nb_segs++;
++		if (!contd) {
++			bufs[nb_rx++] = sg_head;
++			sg_head = NULL;
++		}
+ 	}
+ 
++	/* Park an unfinished chain (or discard state) for the next burst. */
++	rxq->sg_head = sg_head;
++	rxq->sg_discard = sg_discard;
++
+ 	xsk_ring_cons__release(rx, nb_pkts);
+ 	if (!umem->shared_rings)
+ 		(void)reserve_fill_queue(umem, nb_pkts, fq_bufs, fq);
+ 
+ 	/* statistics */
+-	rxq->stats.rx_pkts += nb_pkts;
++	rxq->stats.rx_pkts += nb_rx;
+ 	rxq->stats.rx_bytes += rx_bytes;
+ 
+-	return nb_pkts;
++	return nb_rx;
+ }
+ #else
+ static uint16_t
+@@ -773,7 +869,12 @@ pull_umem_cq(struct xsk_umem_info *umem, int size, struct xsk_ring_cons *cq)
+ 		addr = *xsk_ring_cons__comp_addr(cq, idx_cq++);
+ #if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
+ 		addr = xsk_umem__extract_addr(addr);
+-		rte_pktmbuf_free((struct rte_mbuf *)
++		/* COMP returns one address per frame; with multi-buf TX each
++		 * segment of a chain gets its own COMP. Free the single mbuf
++		 * only -- rte_pktmbuf_free would walk a stale ->next chain
++		 * and double-free segments that have their own COMP pending.
++		 */
++		rte_pktmbuf_free_seg((struct rte_mbuf *)
+ 					xsk_umem__get_data(umem->buffer,
+ 					addr + umem->mb_pool->header_size));
+ #else
+@@ -830,6 +931,10 @@ reserve_and_fill(struct pkt_tx_queue *txq, struct rte_mbuf *mbuf,
+ 
+ 	desc = xsk_ring_prod__tx_desc(&txq->tx, idx_tx);
+ 	desc->len = mbuf->pkt_len;
++	/* Ring slots are reused: clear any stale XDP_PKT_CONTD left by a
++	 * previous multi-buf packet, or the kernel waits for more frags.
++	 */
++	desc->options = 0;
+ 
+ 	addr = (uint64_t)mbuf - (uint64_t)umem->buffer
+ 		- umem->mb_pool->header_size;
+@@ -846,6 +951,53 @@ out:
+ 	return desc;
+ }
+ 
++/* Multi-buf TX: reserve one desc per segment of a chained mbuf (all-or-
++ * nothing: a partially reserved packet would go on the wire truncated).
++ * Every desc but the last carries XDP_PKT_CONTD; the kernel reassembles
++ * them into one frame. pkt_ptr (optional) receives the head's data address
++ * for the copy path. Returns the number of descs reserved (0 on failure).
++ */
++static inline uint16_t
++reserve_and_fill_chain(struct pkt_tx_queue *txq, struct rte_mbuf *mbuf,
++		       struct xsk_umem_info *umem, void **pkt_ptr)
++{
++	uint32_t idx_tx = 0;
++	struct rte_mbuf *seg;
++	uint16_t n = 0;
++
++	if (!xsk_ring_prod__reserve(&txq->tx, mbuf->nb_segs, &idx_tx))
++		return 0;
++
++	for (seg = mbuf; seg != NULL; seg = seg->next) {
++		struct xdp_desc *desc;
++		uint64_t addr, offset;
++
++		if (unlikely(n >= mbuf->nb_segs))
++			break;	/* chain longer than nb_segs: never write past
++				 * the reserved descs
++				 */
++
++		desc = xsk_ring_prod__tx_desc(&txq->tx, idx_tx + n);
++		desc->len = seg->data_len;
++		desc->options = seg->next != NULL ? XDP_PKT_CONTD : 0;
++
++		addr = (uint64_t)seg - (uint64_t)umem->buffer
++			- umem->mb_pool->header_size;
++		offset = rte_pktmbuf_mtod(seg, uint64_t) - (uint64_t)seg
++			+ umem->mb_pool->header_size;
++
++		if (pkt_ptr != NULL && n == 0)
++			*pkt_ptr = xsk_umem__get_data(umem->buffer,
++						      addr + offset);
++
++		desc->addr = addr |
++			(offset << XSK_UNALIGNED_BUF_OFFSET_SHIFT);
++		n++;
++	}
++
++	return n;
++}
++
+ #if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
+ static uint16_t
+ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+@@ -857,6 +1009,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	unsigned long tx_bytes = 0;
+ 	int i;
+ 	uint16_t count = 0;
++	uint16_t nb_descs = 0;   /* descs submitted (>= count with multi-buf) */
+ 	struct xdp_desc *desc;
+ 	/* COMP: recycled by kick_tx (non-shared) or fill_owner in RX (shared). */
+ 	struct xsk_ring_cons *cq;
+@@ -920,6 +1073,79 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 	for (i = 0; i < nb_pkts; i++) {
+ 		mbuf = bufs[i];
+ 
++		/* Multi-buf TX: a chained mbuf is sent as one desc per segment,
++		 * CONTD on all but the last; the kernel reassembles. Each segment
++		 * gets its own COMP and pull_umem_cq frees it individually, so a
++		 * chain must never fall through to the single-segment paths below.
++		 */
++		if (unlikely(mbuf != NULL && mbuf->pool != NULL &&
++			     mbuf->nb_segs > 1)) {
++			if (RTE_MBUF_DIRECT(mbuf) && mbuf->pool == umem->mb_pool) {
++				uint16_t nseg = reserve_and_fill_chain(txq, mbuf,
++								       umem, NULL);
++
++				if (!nseg) {
++					kick_tx(txq);
++					nseg = reserve_and_fill_chain(txq, mbuf,
++								      umem, NULL);
++					/* Unsent mbuf stays owned by the caller. */
++					if (!nseg)
++						goto out;
++				}
++				tx_bytes += mbuf->pkt_len;
++				nb_descs += nseg;
++				count++;
++				continue;
++			}
++
++			/* Foreign multi-seg: copy segment by segment into local
++			 * frames, send as a CONTD desc chain.
++			 */
++			{
++				struct rte_mbuf *lhead = NULL, *ltail = NULL, *seg;
++				uint16_t nseg = 0;
++
++				for (seg = mbuf; seg != NULL; seg = seg->next) {
++					local_mbuf = rte_pktmbuf_alloc(umem->mb_pool);
++					if (!local_mbuf ||
++					    seg->data_len >
++					    rte_pktmbuf_tailroom(local_mbuf)) {
++						if (local_mbuf)
++							rte_pktmbuf_free(local_mbuf);
++						rte_pktmbuf_free(lhead);
++						goto out;
++					}
++					rte_memcpy(rte_pktmbuf_mtod(local_mbuf, void *),
++						   rte_pktmbuf_mtod(seg, void *),
++						   seg->data_len);
++					local_mbuf->data_len = seg->data_len;
++					local_mbuf->pkt_len = seg->data_len;
++					if (lhead == NULL) {
++						lhead = ltail = local_mbuf;
++						lhead->nb_segs = mbuf->nb_segs;
++						lhead->pkt_len = mbuf->pkt_len;
++					} else {
++						ltail->next = local_mbuf;
++						ltail = local_mbuf;
++					}
++					nseg++;
++				}
++				if (!reserve_and_fill_chain(txq, lhead, umem, NULL)) {
++					kick_tx(txq);
++					if (!reserve_and_fill_chain(txq, lhead,
++								    umem, NULL)) {
++						rte_pktmbuf_free(lhead);
++						goto out;
++					}
++				}
++				tx_bytes += mbuf->pkt_len;
++				rte_pktmbuf_free(mbuf);
++				nb_descs += nseg;
++				count++;
++				continue;
++			}
++		}
++
+ 		/* Drop mbufs with a NULL/stale pool (defensive); must goto out, not
+ 		 * continue, since tx_burst uses prefix semantics (caller frees the
+ 		 * tail after the returned count).
+@@ -943,6 +1169,7 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 					goto out;
+ 			}
+ 			tx_bytes += desc->len;
++			nb_descs++;
+ 			count++;
+ 		} else {
+ 			local_mbuf = rte_pktmbuf_alloc(umem->mb_pool);
+@@ -965,12 +1192,14 @@ af_xdp_tx_zc(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
+ 				   desc->len);
+ 			rte_pktmbuf_free(mbuf);
+ 			tx_bytes += desc->len;
++			nb_descs++;
+ 			count++;
+ 		}
+ 	}
+ 
+ out:
+-	xsk_ring_prod__submit(&txq->tx, count);
++	/* Submit descs, not packets: a multi-buf packet occupies nb_segs descs. */
++	xsk_ring_prod__submit(&txq->tx, nb_descs);
+ 	kick_tx(txq);
+ 
+ 	/* Attribute stats to the caller queue (orig_txq), not the funnel target,
+@@ -1193,6 +1422,23 @@ eth_dev_stop(struct rte_eth_dev *dev)
+ 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
+ 		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+ 		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
++#if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
++		{
++			struct pmd_internals *internals = dev->data->dev_private;
++			struct pkt_rx_queue *rxq = &internals->rx_queues[i];
++
++			/* Free a multi-buf chain parked across a burst boundary. */
++			if (rxq->sg_head != NULL) {
++				rte_pktmbuf_free(rxq->sg_head);
++				rxq->sg_head = NULL;
++			}
++			/* Keep sg_discard: the RX ring is not drained on stop,
++			 * so after restart the orphaned CONTD tail of the
++			 * dropped chain must still be swallowed, not treated
++			 * as a new chain head.
++			 */
++		}
++#endif
+ 	}
+ 
+ 	return 0;
+@@ -1232,6 +1478,9 @@ eth_dev_configure(struct rte_eth_dev *dev)
+ {
+ 	struct pmd_internals *internal = dev->data->dev_private;
+ 
++	/* Multi-buf RX returns chained mbufs; reflect that in port info. */
++	dev->data->scattered_rx = internal->xdp_use_sg ? 1 : 0;
++
+ 	/* Same-queue TX/RX: TX and RX queue counts must match. */
+ 	if (dev->data->nb_rx_queues != dev->data->nb_tx_queues)
+ 		return -EINVAL;
+@@ -1327,7 +1576,35 @@ eth_dev_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
+ #else
+ 	dev_info->max_rx_pktlen = ETH_AF_XDP_FRAME_SIZE - XDP_PACKET_HEADROOM;
+ #endif
+-	dev_info->max_mtu = dev_info->max_rx_pktlen - ETH_AF_XDP_ETH_OVERHEAD;
++#if defined(XDP_UMEM_UNALIGNED_CHUNK_FLAG)
++	/* Multi-buf: RX aggregates XDP_PKT_CONTD chains, so a packet may span
++	 * ETH_AF_XDP_MAX_SG_SEGS frames. Derive the per-frame payload from the
++	 * actual pool dataroom (driver-built pool in multi-hw mode, the app's
++	 * pool otherwise), not the page size, so the advertised cap matches
++	 * what the 64-seg limit really allows.
++	 */
++	if (internals->xdp_use_sg) {
++		uint32_t dataroom = internals->mbuf_size > 0 ?
++			(uint32_t)internals->mbuf_size :
++			RTE_MBUF_DEFAULT_DATAROOM;
++		uint32_t frag_data = dataroom > RTE_PKTMBUF_HEADROOM ?
++			dataroom - RTE_PKTMBUF_HEADROOM : 0;
++
++		if (internals->rx_queues != NULL &&
++		    internals->rx_queues[0].mb_pool != NULL) {
++			uint32_t pool_data = rte_pktmbuf_data_room_size(
++				internals->rx_queues[0].mb_pool);
++
++			if (pool_data > RTE_PKTMBUF_HEADROOM)
++				frag_data = pool_data - RTE_PKTMBUF_HEADROOM;
++		}
++		dev_info->max_rx_pktlen = ETH_AF_XDP_MAX_SG_SEGS * frag_data;
++		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_SCATTER;
++		dev_info->tx_offload_capa |= RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
++	}
++#endif
++	dev_info->max_mtu = RTE_MIN(dev_info->max_rx_pktlen - ETH_AF_XDP_ETH_OVERHEAD,
++				    (uint32_t)UINT16_MAX);
+ 
+ 	dev_info->default_rxportconf.burst_size = ETH_AF_XDP_DFLT_BUSY_BUDGET;
+ 	dev_info->default_txportconf.burst_size = ETH_AF_XDP_DFLT_BUSY_BUDGET;
+@@ -1363,8 +1640,10 @@ eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats,
+ 			qstats->q_ibytes[i] = rxq->stats.rx_bytes;
+ 			qstats->q_opackets[i] = txq->stats.tx_pkts;
+ 			qstats->q_obytes[i] = txq->stats.tx_bytes;
+-			qstats->q_errors[i] = rte_atomic_load_explicit(&txq->stats.owner_errs,
+-				rte_memory_order_relaxed);
++			qstats->q_errors[i] =
++				rte_atomic_load_explicit(&txq->stats.owner_errs,
++					rte_memory_order_relaxed) +
++				rxq->stats.sg_drops;
+ 		}
+ 
+ 		ipackets += rxq->stats.rx_pkts;
+@@ -1720,10 +1999,18 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 			 * FILL refill policy (break on alloc failure) is what keeps the
+ 			 * shared pool from being drained; cache_size is a secondary knob.
+ 			 */
++			/* mbuf_size devarg overrides the dataroom (incl. headroom),
++			 * which sets the UMEM frame_size and thus the kernel's
++			 * multi-buf slice granularity.
++			 */
++			uint32_t dataroom = internals->mbuf_size > 0 ?
++				(uint32_t)internals->mbuf_size :
++				RTE_MBUF_DEFAULT_BUF_SIZE;
++
+ 			mb_pool = rte_pktmbuf_pool_create(pool_name,
+ 					ETH_AF_XDP_NUM_BUFFERS,
+ 					RTE_CACHE_LINE_SIZE, 0,
+-					RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
++					dataroom, rte_socket_id());
+ 			if (mb_pool == NULL) {
+ 				AF_XDP_LOG_LINE(ERR,
+ 					"Failed to create RX mempool %s: %s (rte_errno=%d)",
+@@ -1740,6 +2027,14 @@ xsk_umem_info *xdp_umem_configure(struct pmd_internals *internals,
+ 						sizeof(struct rte_mbuf) +
+ 						rte_pktmbuf_priv_size(mb_pool) +
+ 						RTE_PKTMBUF_HEADROOM;
++		/* Verification anchor: per-fragment payload capacity of multi-buf
++		 * slicing; nb_segs of a jumbo frame = ceil(pktlen / frag_data).
++		 */
++		AF_XDP_LOG_LINE(INFO,
++			"UMEM frame_size=%u frame_headroom=%u frag_data=%u (mbuf_size devarg=%d)",
++			usr_config.frame_size, usr_config.frame_headroom,
++			usr_config.frame_size - usr_config.frame_headroom,
++			internals->mbuf_size);
+ 
+ 		umem = rte_zmalloc_socket("umem", sizeof(*umem), 0,
+ 					  rte_socket_id());
+@@ -2357,11 +2652,15 @@ xsk_configure(struct pmd_internals *internals, struct pkt_rx_queue *rxq,
+ 	cfg.bind_flags |= XDP_USE_NEED_WAKEUP;
+ #endif
+ 
+-	/* XDP_USE_SG is intentionally not bound: the data path handles one
+-	 * descriptor per packet (no XDP_PKT_CONTD). Multi-buffer frames are
+-	 * dropped by the kernel on redirect to these sockets instead of being
+-	 * delivered as several descriptors.
++#if defined(XDP_USE_SG)
++	/* xdp_use_sg=1 adds XDP_USE_SG (multi-buf, kernel >= 6.3). RX aggregates
++	 * XDP_PKT_CONTD descs into chained mbufs (af_xdp_rx_zc). Requires the
++	 * XDP program to be SEC("xdp.frags") (BPF_F_XDP_HAS_FRAGS), else jumbo
++	 * frames never reach the socket. TX still sends one desc per mbuf.
+ 	 */
++	if (internals->xdp_use_sg)
++		cfg.bind_flags |= XDP_USE_SG;
++#endif
+ 
+ 	/* Disable libbpf from loading XDP program */
+ 	if (internals->use_cni || internals->use_pinned_map)
+@@ -2847,7 +3146,8 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 		 int *busy_budget, int *force_copy, int *use_cni,
+ 		 int *use_pinned_map, char *dp_path, uint32_t *xdp_mode,
+ 		 int *rx_hw_queues, int *socks_per_queue,
+-		 int *tx_funnel, int *funnel_cores)
++		 int *tx_funnel, int *xdp_use_sg, int *funnel_cores,
++		 int *mbuf_size)
+ {
+ 	int ret;
+ 
+@@ -2931,6 +3231,20 @@ parse_parameters(struct rte_kvargs *kvlist, char *if_name, int *start_queue,
+ 		goto free_kvlist;
+ 	}
+ 
++	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_XDP_USE_SG_ARG,
++				 &parse_integer_arg, xdp_use_sg);
++	if (ret < 0 || *xdp_use_sg < 0) {
++		ret = -EINVAL;
++		goto free_kvlist;
++	}
++
++	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_MBUF_SIZE_ARG,
++				 &parse_integer_arg, mbuf_size);
++	if (ret < 0 || *mbuf_size < 0) {
++		ret = -EINVAL;
++		goto free_kvlist;
++	}
++
+ 	ret = rte_kvargs_process(kvlist, ETH_AF_XDP_FUNNEL_CORES_ARG,
+ 				 &parse_integer_arg, funnel_cores);
+ 	if (ret < 0 || *funnel_cores < 0) {
+@@ -2979,7 +3293,8 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 	       const char *prog_path, int busy_budget, int force_copy,
+ 	       int use_cni, int use_pinned_map, const char *dp_path,
+ 	       uint32_t xdp_mode, int rx_hw_queues,
+-		       int socks_per_queue, int tx_funnel, int funnel_cores)
++		       int socks_per_queue, int tx_funnel, int xdp_use_sg,
++		       int funnel_cores, int mbuf_size)
+ {
+ 	const char *name = rte_vdev_device_name(dev);
+ 	const unsigned int numa_node = dev->device.numa_node;
+@@ -3255,6 +3570,59 @@ init_internals(struct rte_vdev_device *dev, const char *if_name,
+ 
+ 	internals->shared_umem = shared_umem;
+ 	internals->force_copy = force_copy;
++	internals->xdp_use_sg = xdp_use_sg;
++	internals->mbuf_size = mbuf_size;
++#ifndef XDP_USE_SG
++	if (xdp_use_sg) {
++		AF_XDP_LOG_LINE(ERR,
++			"xdp_use_sg=1 requires XDP_USE_SG in the build uapi "
++			"(linux/if_xdp.h, kernel >= 6.3); not supported by this build");
++		goto err_free_internals;
++	}
++#endif
++	/* mbuf_size only sizes the driver-built multi-hw pool; else the dataroom
++	 * comes from the app's mempool passed to rx_queue_setup.
++	 */
++	if (mbuf_size > 0 && !internals->multi_hw_queue) {
++		AF_XDP_LOG_LINE(ERR,
++			"mbuf_size=%d requires rx_hw_queues>1 (driver-built pool); "
++			"otherwise size the application's rx mempool instead",
++			mbuf_size);
++		goto err_free_internals;
++	}
++	if (mbuf_size > 0 && mbuf_size <= RTE_PKTMBUF_HEADROOM + XDP_PACKET_HEADROOM) {
++		AF_XDP_LOG_LINE(ERR,
++			"mbuf_size(%d) must exceed RTE_PKTMBUF_HEADROOM(%d) + XDP_PACKET_HEADROOM(%d)",
++			mbuf_size, RTE_PKTMBUF_HEADROOM, XDP_PACKET_HEADROOM);
++		goto err_free_internals;
++	}
++	/* Unaligned-chunk UMEM: the whole mempool object (header + mbuf + priv
++	 * + dataroom, cacheline-aligned) must fit in one page; use the same
++	 * calculation the UMEM setup uses, not a raw sum.
++	 */
++	if (mbuf_size > 0) {
++		struct rte_mempool_objsz sz;
++
++		(void)rte_mempool_calc_obj_size((uint32_t)mbuf_size, 0, &sz);
++		if (sz.total_size > (uint32_t)getpagesize()) {
++			AF_XDP_LOG_LINE(ERR,
++				"mbuf_size(%d) too large: mbuf object (%u) must fit in one page (%d)",
++				mbuf_size, sz.total_size, getpagesize());
++			goto err_free_internals;
++		}
++	}
++	/* Multi-buf RX needs a frags-capable XDP program (SEC("xdp.frags")).
++	 * The default libbpf program is plain SEC("xdp"): the kernel then
++	 * drops every jumbo frame silently. Require a custom program.
++	 */
++	if (xdp_use_sg && !use_cni && !use_pinned_map &&
++	    strnlen(internals->prog_path, PATH_MAX) == 0) {
++		AF_XDP_LOG_LINE(ERR,
++			"xdp_use_sg=1 requires xdp_prog=<afxdp_kern_v1.o> built "
++			"with SEC(\"xdp.frags\"); the default libbpf program "
++			"cannot receive multi-buf frames");
++		goto err_free_internals;
++	}
+ 	internals->use_cni = use_cni;
+ 	internals->use_pinned_map = use_pinned_map;
+ 	internals->mode_flag = XDP_FLAGS_UPDATE_IF_NOEXIST | xdp_mode;
+@@ -3543,7 +3911,9 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 	int rx_hw_queues = 1;
+ 	int socks_per_queue = 0;
+ 	int tx_funnel = 0;
++	int xdp_use_sg = 0;
+ 	int funnel_cores = 0;
++	int mbuf_size = 0;
+ 	struct rte_eth_dev *eth_dev = NULL;
+ 	const char *name = rte_vdev_device_name(dev);
+ 
+@@ -3588,7 +3958,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 			     &xsk_queue_cnt, &shared_umem, prog_path,
+ 			     &busy_budget, &force_copy, &use_cni, &use_pinned_map,
+ 			     dp_path, &xdp_mode, &rx_hw_queues,
+-			     &socks_per_queue, &tx_funnel, &funnel_cores) < 0) {
++			     &socks_per_queue, &tx_funnel,
++			     &xdp_use_sg, &funnel_cores, &mbuf_size) < 0) {
+ 		AF_XDP_LOG_LINE(ERR, "Invalid kvargs value");
+ 		return -EINVAL;
+ 	}
+@@ -3662,7 +4033,8 @@ rte_pmd_af_xdp_probe(struct rte_vdev_device *dev)
+ 				 xsk_queue_cnt, shared_umem, prog_path,
+ 				 busy_budget, force_copy, use_cni, use_pinned_map,
+ 				 dp_path, xdp_mode, rx_hw_queues,
+-				 socks_per_queue, tx_funnel, funnel_cores);
++				 socks_per_queue, tx_funnel,
++				 xdp_use_sg, funnel_cores, mbuf_size);
+ 	if (eth_dev == NULL) {
+ 		AF_XDP_LOG_LINE(ERR, "Failed to init internals");
+ 		return -1;
+@@ -3730,4 +4102,6 @@ RTE_PMD_REGISTER_PARAM_STRING(net_af_xdp,
+ 			      "rx_hw_queues=<int> "
+ 		      "socks_per_queue=<int> "
+ 		      "tx_funnel=<int> "
+-		      "funnel_cores=<int> ");
++		      "funnel_cores=<int> "
++		      "xdp_use_sg=<int> "
++		      "mbuf_size=<int> ");
+-- 
+2.56.1.windows.1
+

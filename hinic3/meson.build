@@ -51,16 +51,16 @@ else
 endif
 
 subdir('base')
-subdir('mml')
 subdir('stn')
 subdir('htn')
 
-objs = [base_objs] + [mml_objs] + [stn_objs] + [htn_objs]
+objs = [base_objs] + [stn_objs] + [htn_objs]
 
 deps += ['security']
 
 sources = files(
 	'hinic3_pmd_ethdev.c',
+	'hinic3_pmd_sw_rss.c',
 	'hinic3_pmd_rx.c',
 	'hinic3_pmd_tx.c',
 	'hinic3_pmd_tx_compact.c',
@@ -74,6 +74,7 @@ sources = files(
 	'hinic3_pmd_telemetry.c',
 	'hinic3_pmd_hairpin.c',
 	'hinic3_pmd_flow_sec.c',
+	'hinic3_pmd_flow_sem.c',
 )
 
 if arch_subdir == 'arm'

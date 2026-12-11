@@ -122,6 +122,8 @@
 	HINIC3_SUPPORT_FEATURE(dev, NIC_F_GENEVE_OFFLOAD)
 #define HINIC3_SUPPORT_IPXIP_OFFLOAD(dev) \
 	HINIC3_SUPPORT_FEATURE(dev, NIC_F_IPXIP_OFFLOAD)
+#define HINIC3_SUPPORT_FDIR_EXT(dev) \
+	HINIC3_SUPPORT_FEATURE(dev, NIC_F_FDIR_EXT)
 
 #define CMD_QOS_OP_SET 1
 #define CMD_QOS_OP_GET 0
@@ -956,7 +958,8 @@ struct hinic3_rss_template_mgmt {
 	u16 func_id;
 	u8 cmd;
 	u8 template_id;
-	u8 rsvd1[4];
+	u16 temp_id; /* FDIR RSS template id, used by alloc/free */
+	u8 rsvd1[2];
 };
 
 struct hinic3_cmd_rss_hash_key {
@@ -1069,6 +1072,14 @@ struct hinic3_tcam_result {
 			u32 flag : 1;
 			u32 rsvd : 21;
 		}bs;
+		struct {
+			u32 rss_temp_id : 8;
+			u32 rss_instance_id : 6;
+			u32 rss_node_id : 5;
+			u32 rss_level : 2;
+			u32 rss_type : 8;
+			u32 rsvd : 3;
+		} temp;
 	}dw0;
 
 	union {
@@ -1076,7 +1087,7 @@ struct hinic3_tcam_result {
 		struct {
 			u32 func_id : 10;
 			u32 rsvd0 : 6;
-			u32 action : 8;
+			u32 action : 8;	/* SP560 FDIR uses only 4 bits, rest in rsvd1 */
 			u32 rsvd1 : 8;
 		} bs;
 	}dw1;
@@ -1269,6 +1280,28 @@ struct nic_cmd_get_rss_id {
 struct hinic3_ext_tcam_key_x_y {
 	u8 x[HINIC3_SEC_TCAM_FLOW_KEY_SIZE];
 	u8 y[HINIC3_SEC_TCAM_FLOW_KEY_SIZE];
+};
+
+#define NIC_FDIR_ACTION_RQ 0x0
+#define NIC_FDIR_ACTION_RSS 0x1
+#define NIC_FDIR_ACTION_DROP 0x5
+
+struct hinic3_tcam_action {
+	u8 action;
+	u8 rsvd0[3];
+
+	union {
+		struct {
+			u16 rq;
+			u16 rsvd;
+		} action_q;
+		struct {
+			u16 temp_id;
+			u8 rss_type;
+			u8 rss_level;
+		} action_rss;
+		u32 value[4];
+	};
 };
 
 struct hinic3_ext_tcam_cfg_rule {
@@ -1676,6 +1709,9 @@ int hinic3_rss_template_alloc(void *hwdev, u16 q_grp_id);
  * @retval non-zero : Failure
  */
 int hinic3_rss_template_free(void *hwdev, u16 q_grp_id);
+
+int hinic3_rss_sem_template_alloc(void *hwdev, u16 *temp_id);
+int hinic3_rss_sem_template_free(void *hwdev, u16 *temp_id);
 
 /**
  * Set RSS indirect table

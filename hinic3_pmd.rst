@@ -37,3 +37,13 @@ is chosen by ``rx_cqe_compact_en`` (compact cqe or separate cqe). Disabled by de
 - ``sw_rss_flush_us`` parameter [int]
 Set the threshold for the number of coalesced time in the SW RSS cache, unit is us.
 Default value is 10us. Note: The configured value must be a multiple of 5.
+- ``rx_dma_align`` parameter [int]
+Set the RX DMA address alignment or direct offset.
+0: disable (no alignment/offset).
+64, 128, 256, 512: align the DMA start address to the specified byte boundary (alignment mode).
+1..15: shift the DMA start address forward by exactly this many bytes (direct offset mode), useful for PCIe burst experiments on x86.
+Note: In offset mode, queue setup reserves N bytes of data room (N = offset value); in alignment mode, it reserves (N-1) bytes.
+Both normal and vector rearm paths apply the chosen offset. The sp560 compact CQE handling keys off rx_dma_align being non-zero for consistency.
+- ``rss_hash_engine`` parameter [int]
+Set the RSS hash calculation engine type.
+Note: Value 0 selects XOR-based hash, value 1 selects Toeplitz hash.

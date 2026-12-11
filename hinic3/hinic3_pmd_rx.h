@@ -6,6 +6,7 @@
 #define _HINIC3_PMD_RX_H_
 
 #include "hinic3_pmd_wq.h"
+#include "hinic3_pmd_sw_rss.h"
 
 #define RQ_CQE_OFFOLAD_TYPE_PTYPE_OFFLOAD_SHIFT		0
 #define RQ_CQE_OFFOLAD_TYPE_PKT_TYPE_SHIFT		0
@@ -207,6 +208,8 @@
 #define HINIC3_RX_CSUM_SCTP_CRC_ERR	BIT(6)
 #define HINIC3_RX_CSUM_HW_CHECK_NONE	BIT(7)
 #define HINIC3_RX_CSUM_IPSU_OTHER_ERR	BIT(8)
+/* compact CQE cannot tell L3 from L4, set by software only */
+#define HINIC3_RX_CSUM_L3_L4_ERR	BIT(9)
 
 enum hinic3_compact_cqe_csum_err_type {
 	HINIC3_RX_COMPACT_CSUM_NO_ERROR = 0,
@@ -623,6 +626,7 @@ void hinic3_init_rx_queue_list(struct hinic3_nic_dev *nic_dev);
 void hinic3_remove_rq_from_rx_queue_list(struct hinic3_nic_dev *nic_dev,
 					 u16 queue_id);
 int hinic3_start_all_rqs(struct rte_eth_dev *eth_dev);
+void hinic3_stop_all_rqs(struct rte_eth_dev *eth_dev);
 
 #ifdef HINIC3_XSTAT_RXBUF_INFO
 void hinic3_get_stats(struct hinic3_rxq *rxq);

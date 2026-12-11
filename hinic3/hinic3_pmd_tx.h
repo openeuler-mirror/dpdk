@@ -442,7 +442,7 @@ struct hinic3_txq {
 
 	u32 cos;
 	u8 tx_wqe_compact_task;
-	u8 is_sp620_nic;
+	u8 nic_type;
 	u16 tx_free_loop;
 	u32 non_tso_max_pkt_len;
 
@@ -485,9 +485,11 @@ void hinic3_free_all_txq_mbufs(struct hinic3_nic_dev *nic_dev);
 u16 hinic3_xmit_pkts_compact_task(void *tx_queue, struct rte_mbuf **tx_pkts, u16 nb_pkts);
 
 u16 hinic3_xmit_pkts(void *tx_queue, struct rte_mbuf **tx_pkts, u16 nb_pkts);
+int hinic3_prepare_tx_mbuf(struct hinic3_txq *txq, struct rte_mbuf *mbuf);
 
 int hinic3_stop_sq(struct hinic3_txq *txq);
 int hinic3_start_all_sqs(struct rte_eth_dev *eth_dev);
+void hinic3_stop_all_sqs(struct rte_eth_dev *eth_dev);
 
 int hinic3_tx_done_cleanup(void *txq, uint32_t free_cnt);
 int hinic3_tx_burst_mode_get(struct rte_eth_dev *dev, uint16_t tx_queue_id, struct rte_eth_burst_mode *mode);

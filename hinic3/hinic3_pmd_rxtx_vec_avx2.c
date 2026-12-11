@@ -130,7 +130,7 @@ hinic3_recv_burst_compact_cqe_vec_avx2(struct hinic3_rxq *rxq,
 					flags = HINIC3_PKT_RX_IP_CKSUM_GOOD |
 						HINIC3_PKT_RX_L4_CKSUM_GOOD;
 				} else if (csum_err == 1) {
-					flags = HINIC3_PKT_RX_IP_CKSUM_BAD;
+					flags = HINIC3_PKT_RX_IP_CKSUM_UNKNOWN;
 					rxq->rxq_stats.csum_errors++;
 				} else if (csum_err == 2) {
 					rxq->rxq_stats.other_errors++;

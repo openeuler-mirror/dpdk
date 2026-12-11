@@ -1257,6 +1257,16 @@ static uint64_t hinic3_rx_csum(uint16_t csum_err, struct hinic3_rxq *rxq)
 	if (unlikely(csum_err & HINIC3_RX_CSUM_HW_CHECK_NONE))
 		return HINIC3_PKT_RX_IP_CKSUM_UNKNOWN;
 
+	/*
+	 * Compact CQE reports an L3/L4 checksum error but cannot tell which
+	 * layer is wrong: it is still a checksum error, count it and report
+	 * the result as unknown.
+	 */
+	if (unlikely(csum_err == HINIC3_RX_CSUM_L3_L4_ERR)) {
+		rxq->rxq_stats.csum_errors++;
+		return HINIC3_PKT_RX_IP_CKSUM_UNKNOWN;
+	}
+
 	flags = 0;
 
 	/* IP checksum error */
@@ -1340,7 +1350,7 @@ int hinic3_start_all_rqs(struct rte_eth_dev *eth_dev)
 
 	for (i = 0; i < nic_dev->num_rqs; i++) {
 		rxq = eth_dev->data->rx_queues[i];
-		if (rxq == NULL ||rxq->is_hairpin)
+		if (rxq == NULL || rxq->is_hairpin)
 			continue;
 		rxq->is_scattered_rx = eth_dev->data->scattered_rx;
 		hinic3_add_rq_to_rx_queue_list(nic_dev, rxq->q_id);
@@ -1378,18 +1388,29 @@ int hinic3_start_all_rqs(struct rte_eth_dev *eth_dev)
 
 	return 0;
 out:
+	hinic3_stop_all_rqs(eth_dev);
+	return err;
+}
+
+void hinic3_stop_all_rqs(struct rte_eth_dev *eth_dev)
+{
+	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
+	struct hinic3_rxq *rxq = NULL;
+	u16 i;
+
 	for (i = 0; i < nic_dev->num_rqs; i++) {
 		rxq = eth_dev->data->rx_queues[i];
-		if (rxq == NULL)
+		if (rxq == NULL || rxq->is_hairpin)
 			continue;
+
 		hinic3_remove_rq_from_rx_queue_list(nic_dev, rxq->q_id);
 		hinic3_free_rxq_mbufs(rxq);
 		/* free_rxq_mbufs only reclaims active slots; return the padding here. */
-		hinic3_free_rxq_padding(rxq);
+		if (nic_dev->vec_allowed)
+			hinic3_free_rxq_padding(rxq);
 		hinic3_dev_rx_queue_intr_disable(eth_dev, rxq->q_id);
 		eth_dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
 	}
-	return err;
 }
 
 static bool
@@ -1506,10 +1527,15 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 				pos = idx & rxq->q_mask;
 				prefetch_mbuf = rxq->rx_info[pos].mbuf;
 				rte_prefetch0(prefetch_mbuf);
-				rte_prefetch0(rxq->cqe_addrs[pos]);
-				rte_prefetch0((char *)rxq->cqe_addrs[pos] + 64);
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+				rte_prefetch0(rte_mbuf_buf_addr((prefetch_mbuf), prefetch_mbuf->pool) + RTE_PKTMBUF_HEADROOM);
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 				idx++;
-				idx &= rxq->q_mask;
 			}
 			rxq->prefetch_flag = true;
 		}
@@ -1560,7 +1586,7 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 		checksum_err = 0;
 		switch (compact_cqe.checksum_err) {
 			case HINIC3_RX_COMPACT_L3_L4_CSUM_ERROR:
-				checksum_err = HINIC3_RX_CSUM_IP_CSUM_ERR;
+				checksum_err = HINIC3_RX_CSUM_L3_L4_ERR;
 				break;
 			case HINIC3_RX_COMPACT_CSUM_OTHER_ERROR:
 				checksum_err = HINIC3_RX_CSUM_IPSU_OTHER_ERR;
@@ -1922,7 +1948,7 @@ u16 hinic3_recv_pkts_sep_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, 
 		checksum_err = 0;
 		switch (compact_cqe.checksum_err) {
 		case HINIC3_RX_COMPACT_L3_L4_CSUM_ERROR:
-			checksum_err = HINIC3_RX_CSUM_IP_CSUM_ERR;
+			checksum_err = HINIC3_RX_CSUM_L3_L4_ERR;
 			break;
 		case HINIC3_RX_COMPACT_CSUM_OTHER_ERROR:
 			checksum_err = HINIC3_RX_CSUM_IPSU_OTHER_ERR;

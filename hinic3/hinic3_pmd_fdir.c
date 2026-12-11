@@ -26,6 +26,7 @@
 #include "hinic3_pmd_csr.h"
 #include "hinic3_pmd_bifur.h"
 #include "hinic3_pmd_flow_sec.h"
+#include "hinic3_pmd_flow_sem.h"
 #include "hinic3_pmd_fdir.h"
 #include "hinic3_pmd_rx.h"
 
@@ -1345,7 +1346,23 @@ void hinic3_free_fdir_filter(struct rte_eth_dev *dev)
 
 	(void)hinic3_set_fdir_tcam_rule_filter(nic_dev->hwdev, false);
 
-	(void)hinic3_flush_tcam_rule(nic_dev->hwdev);
+	/*
+	 * This is used to clean up the rules left by a previous process that
+	 * exited abnormally (e.g. kill -15). There is no rule bookkeeping on the
+	 * software side, so the flush command is sent directly according to the
+	 * flow table type of the chip.
+	 */
+	switch (hinic3_get_fdir_mode(nic_dev)) {
+	case HINIC3_FDIR_MODE_SEM:
+		(void)hinic3_fdir_flush_sem_tcam_rule(nic_dev->hwdev);
+		break;
+	case HINIC3_FDIR_MODE_SEC:
+		(void)hinic3_fdir_flush_sec_tcam_rule(nic_dev->hwdev);
+		break;
+	default:
+		(void)hinic3_flush_tcam_rule(nic_dev->hwdev);
+		break;
+	}
 }
 
 static int hinic3_flow_set_arp_filter(struct rte_eth_dev *dev,
