@@ -639,31 +639,6 @@ hinic3_prepare_tx_mbuf(struct hinic3_txq *txq, struct rte_mbuf *mbuf)
 		return ret;
 
 	if (!IS_SP230_NIC(nic_dev)) {
-		/*
-		 * The pseudo-header checksum is written back into the
-		 * packet's L3/L4 header, which would corrupt data still
-		 * referenced by another consumer for a shared or indirect
-		 * mbuf, so fail those packets instead. Only the L4 checksum,
-		 * TSO and the outer UDP checksum write into the packet;
-		 * VLAN insertion and the IP checksum alone rewrite nothing,
-		 * so rejecting those as well broke flooding of cloned mbufs.
-		 */
-		if (unlikely((mbuf->ol_flags & (HINIC3_PKT_TX_L4_MASK |
-						HINIC3_PKT_TX_TCP_SEG |
-						HINIC3_PKT_TX_OUTER_UDP_CKSUM)) &&
-			     (rte_mbuf_refcnt_read(mbuf) > 1 ||
-			      RTE_MBUF_CLONED(mbuf))))
-			return -EINVAL;
-
-		/*
-		 * The headers must be contiguous in the first segment,
-		 * otherwise the pseudo-header write below would run past
-		 * the end of the first segment.
-		 */
-		if (unlikely(rte_pktmbuf_data_len(mbuf) <
-			     inner_l3_offset + mbuf->l3_len + mbuf->l4_len))
-			return -ENOTSUP;
-
 		/* Process the outer and inner pseudo-header checksums. */
 		hinic3_calculate_outer_phdr_checksum(mbuf, mbuf->outer_l2_len);
 		hinic3_calculate_phdr_checksum(mbuf, inner_l3_offset);
