@@ -2323,6 +2323,10 @@ static void hinic3_disable_interrupt(struct rte_eth_dev *dev)
 	if (!hinic3_get_bit(HINIC3_DEV_INIT, &nic_dev->dev_status))
 		return;
 
+	/* skip if already disabled to avoid duplicated msix-disable ioctl */
+	if (!hinic3_test_and_clear_bit(HINIC3_DEV_INTR_EN, &nic_dev->dev_status))
+		return;
+
 	/* disable rte interrupt */
 	rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
 	hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
@@ -2346,6 +2350,8 @@ static void hinic3_enable_interrupt(struct rte_eth_dev *dev)
  		rte_intr_callback_register(PCI_DEV_TO_INTR_HANDLE(pci_dev),
  					   hinic3_dev_interrupt_handler, (void *)dev);
  	}
+
+	hinic3_set_bit(HINIC3_DEV_INTR_EN, &nic_dev->dev_status);
 }
 
 #define HINIC3_RX_VEC_START RTE_INTR_VEC_RXTX_OFFSET
@@ -3065,15 +3071,18 @@ static void hinic3_dev_release(struct rte_eth_dev *eth_dev)
 
 	hinic3_remove_all_vlanid(eth_dev);
 
-	hinic3_clear_bit(HINIC3_DEV_INTR_EN, &nic_dev->dev_status);
-
 	if (IS_QPOOL_MODE(nic_dev->hwdev)) {
+		hinic3_clear_bit(HINIC3_DEV_INTR_EN, &nic_dev->dev_status);
 		hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
 						   hinic3_dev_interrupt_handler_qpool,
 						   (void *)eth_dev);
 	} else {
 		hinic3_set_msix_state(nic_dev->hwdev, 0, HINIC3_MSIX_DISABLE);
-		rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
+		/* disable msix only when still enabled to avoid duplicated
+		 * msix-disable ioctl rejected by kernel
+		 */
+		if (hinic3_test_and_clear_bit(HINIC3_DEV_INTR_EN, &nic_dev->dev_status))
+			rte_intr_disable(PCI_DEV_TO_INTR_HANDLE(pci_dev));
 		hinic3_intr_callback_unregister_sync(PCI_DEV_TO_INTR_HANDLE(pci_dev),
 						   hinic3_dev_interrupt_handler,
 						   (void *)eth_dev);
