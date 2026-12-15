@@ -70,7 +70,6 @@ rte_bit_relaxed_clear32(unsigned int nr, volatile uint32_t *addr)
 #include "hinic3_pmd_bifur.h"
 
 #define HINIC3_QUEUE_MAX          64
-#define HINIC3_QUEUE_BITMAP_MAX   32
 #define HINIC3_QUEUE_ALLOW_NUM    32
 
 #define HINIC3_UINT8_MAX          0xff
@@ -1318,7 +1317,6 @@ hinic3_flow_set_rss_action_config(struct rte_eth_dev	       *dev,
 
 static int
 hinic3_check_rss_queues(struct rte_eth_dev		 *dev,
-			const struct rte_pci_device	 *pci_dev,
 			const struct rte_flow_action_rss *act_r,
 			const struct rte_flow_action	 *act,
 			struct rte_flow_error		 *error)
@@ -1334,10 +1332,9 @@ hinic3_check_rss_queues(struct rte_eth_dev		 *dev,
 	}
 
 	for (i = 0; i < act_r->queue_num; i++) {
-		if ((pci_dev->id.device_id == HINIC3_DEV_ID_SP920 && act_r->queue[i] >= HINIC3_QUEUE_MAX) ||
-			(hinic3_bifur_is_shared_dev(nic_dev->hwdev->pci_dev) && act_r->queue[i] >= HINIC3_QUEUE_ALLOW_NUM) ||
-			(act_r->queue_num > 1 && act_r->queue[i] >= HINIC3_QUEUE_BITMAP_MAX) ||
-			(act_r->queue[i] >= dev->data->nb_rx_queues)) {
+		if ((hinic3_bifur_is_shared_dev(nic_dev->hwdev->pci_dev) &&
+		     act_r->queue[i] >= HINIC3_QUEUE_ALLOW_NUM) ||
+		    (act_r->queue[i] >= dev->data->nb_rx_queues)) {
 			rte_flow_error_set(error, EINVAL,
 					   HINIC3_FLOW_ERROR_TYPE_ACTION,
 					   act, "Invalid action queue id.");
@@ -1345,8 +1342,7 @@ hinic3_check_rss_queues(struct rte_eth_dev		 *dev,
 		}
 	}
 
-	if ((hinic3_bifur_is_shared_dev(nic_dev->hwdev->pci_dev) && act_r->queue_num > HINIC3_QUEUE_ALLOW_NUM) ||
-	    (pci_dev->id.device_id == HINIC3_DEV_ID_SP920 && act_r->queue_num > HINIC3_QUEUE_MAX)) {
+	if (act_r->queue_num > HINIC3_QUEUE_ALLOW_NUM) {
 		rte_flow_error_set(error, EINVAL,
 				   HINIC3_FLOW_ERROR_TYPE_ACTION,
 				   act, "Invalid action queue number.");
@@ -1711,7 +1707,6 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 	const struct rte_flow_action_queue *act_q;
 	const struct rte_flow_action *act = actions;
 	const struct rte_flow_action_rss *act_r;
-	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(dev);
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	struct hinic3_rxq *rxq;
 	uint32_t i;
@@ -1779,25 +1774,16 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 		if (IS_BIFUR_MODE(nic_dev->hwdev) ||
 		   (IS_NORMAL_MODE(nic_dev->hwdev) && bifur_en) ||
 		   (IS_QPOOL_MODE(nic_dev->hwdev) && IS_SP230_NIC(nic_dev))) {
-			for (i = 0; i < HINIC3_QUEUE_BITMAP_MAX; i++) {
-		 		rte_bit_relaxed_clear32(i, &filter->fdir_filter.rq_index);
-		 	}
+			filter->fdir_filter.rq_index = 0;
 
-			err = hinic3_check_rss_queues(dev, pci_dev, act_r, act, error);
+			err = hinic3_check_rss_queues(dev, act_r, act, error);
 			if (err) {
 				return err;
 			}
 
 			if (act_r->queue_num > 1) {
-				for (i = 0; i < act_r->queue_num; i++) {
-					if (rte_bit_relaxed_get32(act_r->queue[i], &filter->fdir_filter.rq_index) != 0) {
-						rte_flow_error_set(error, EINVAL,
-								HINIC3_FLOW_ERROR_TYPE_ACTION, act,
-								"Duplicate action queue numbers.");
-						return -rte_errno;
-					}
-					rte_bit_relaxed_set32(act_r->queue[i], &filter->fdir_filter.rq_index);
-				}
+				filter->fdir_filter.rq_index =
+					(uint32_t)((UINT64_C(1) << act_r->queue_num) - 1);
 			} else {
 				filter->fdir_filter.rq_index = act_r->queue[0];
 			}
@@ -1805,21 +1791,8 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 			if (act_r->key)
 				return hinic3_flow_set_rss_action_config(dev, actions, error);
 		} else {
-			if (IS_SP230_NIC(nic_dev)) {
-				if (act_r->level != 0) {
-					rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
-							   "Current rss not support level");
-					return -rte_errno;
-				}
-				if (act_r->queue_num > 32) {
-					rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
-							   "Invalid rss queue num, queue num exceed 32");
-					return -rte_errno;
-				}
-			}
-
-			if (!act_r || act_r->queue_num == 0) {
- 	 			rte_flow_error_set(error, EINVAL,
+			if (act_r->queue_num == 0) {
+				rte_flow_error_set(error, EINVAL,
 						   HINIC3_FLOW_ERROR_TYPE_ACTION, act,
 						   "Invalid rss queue num is zero");
 				return -rte_errno;
@@ -1833,6 +1806,20 @@ hinic3_flow_parse_action(struct rte_eth_dev	      *dev,
 					return -rte_errno;
 				}
 			}
+
+			if (IS_SP230_NIC(nic_dev)) {
+				if (act_r->level != 0) {
+					rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+							   "Current rss not support level");
+					return -rte_errno;
+				}
+				if (act_r->queue_num > 32) {
+					rte_flow_error_set(error, EINVAL, HINIC3_FLOW_ERROR_TYPE_ACTION, act,
+							   "Invalid rss queue num, queue num exceed 32");
+					return -rte_errno;
+				}
+			}
+
 			if (IS_SP230_NIC(nic_dev)) {
 				err = hinic3_flow_set_group_rss_action_config(dev, act_r, act, error, &filter->template_entry);
 				if (err)
