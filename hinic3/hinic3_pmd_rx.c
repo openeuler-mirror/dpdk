@@ -1534,6 +1534,7 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 	u8 cqe_len;
 	bool is_sp560 = rxq->is_sp560_nic;
 	bool is_scattered = rxq->is_scattered_rx;
+	bool is_sw_rss = nic_dev->config.rx_sw_rss != 0;
 	u32 rss_type = rxq->nic_dev->rss_type.val;
 	u16 checksum_err;
 #ifdef HINIC3_XSTAT_PROF_RX
@@ -1578,18 +1579,23 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 		if (rxq->prefetch_flag == false) {
 			hw_ci = rxq->hw_cons_idx;
 			idx = sw_ci;
-			while(idx != hw_ci && nb_prefetch++ < nb_pkts) {
+			while (idx != hw_ci && nb_prefetch++ < nb_pkts) {
 				pos = idx & rxq->q_mask;
 				prefetch_mbuf = rxq->rx_info[pos].mbuf;
 				rte_prefetch0(prefetch_mbuf);
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-				rte_prefetch0(rte_mbuf_buf_addr((prefetch_mbuf), prefetch_mbuf->pool) + RTE_PKTMBUF_HEADROOM);
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
+				rte_prefetch0((char *)prefetch_mbuf->buf_addr + RTE_PKTMBUF_HEADROOM);
+				/*
+				 * Kunpeng 950 specific optimization: prefetch the first two
+				 * cache lines (packet header for VXLAN-GPE) for SW RSS.
+				 */
+				if (is_sw_rss) {
+					rte_prefetch0((char *)prefetch_mbuf->buf_addr +
+						      RTE_PKTMBUF_HEADROOM +
+						      HINIC3_RX_KUNPENG950_PREFETCH_OFFSET_64);
+					rte_prefetch0((char *)prefetch_mbuf->buf_addr +
+						      RTE_PKTMBUF_HEADROOM +
+						      HINIC3_RX_KUNPENG950_PREFETCH_OFFSET_128);
+				}
 				idx++;
 			}
 			rxq->prefetch_flag = true;
