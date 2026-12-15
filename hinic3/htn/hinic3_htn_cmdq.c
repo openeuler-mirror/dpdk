@@ -58,12 +58,14 @@ static inline u16 get_local_qid(struct hinic3_nic_dev *nic_dev,
 				enum hinic3_qp_ctxt_type ctxt_type)
 {
 	if (ctxt_type == HINIC3_QP_CTXT_TYPE_RQ) {
-		if (nic_dev->rxqs[start_qid] == NULL)
+		if (nic_dev->rxqs[start_qid] == NULL ||
+		    nic_dev->rxqs[start_qid]->is_hairpin)
 			return 0;
 		return nic_dev->rxqs[start_qid]->local_qid;
 	}
 
-	if (nic_dev->txqs[start_qid] == NULL)
+	if (nic_dev->txqs[start_qid] == NULL ||
+	    nic_dev->txqs[start_qid]->is_hairpin)
 		return 0;
 	return nic_dev->txqs[start_qid]->local_qid;
 }
