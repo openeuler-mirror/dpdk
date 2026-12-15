@@ -289,19 +289,20 @@ uint64_t hinic3_get_partition_free_space_size(void)
 int hinic3_check_file_realpath(const char *absolute_path, char *resolve_path, struct ds *ds)
 {
     char *result = realpath(absolute_path, resolve_path);
+    const char *check_path = (result == NULL) ? absolute_path : resolve_path;
 
     if (result == NULL) {
-        hinic3_ds_put_format(ds, HINIC3_UI_FILE_PATH_CREATE_STRING, HINIC3_UI_LEADING_SIGN_INFO, resolve_path);
+        hinic3_ds_put_format(ds, HINIC3_UI_FILE_PATH_CREATE_STRING, HINIC3_UI_LEADING_SIGN_INFO, check_path);
     } else {
-        hinic3_ds_put_format(ds, HINIC3_UI_FILE_PATH_APPEND_STRING, HINIC3_UI_LEADING_SIGN_INFO, resolve_path);
+        hinic3_ds_put_format(ds, HINIC3_UI_FILE_PATH_APPEND_STRING, HINIC3_UI_LEADING_SIGN_INFO, check_path);
     }
 
-    if ((strlen(resolve_path) == 0) || (strlen(resolve_path) >= PATH_MAX)) {
-        hinic3_ds_put_format(ds, HINIC3_UI_FILE_PATH_TIPS_STRING, HINIC3_UI_LEADING_SIGN_ERROR, resolve_path);
+    if ((strlen(check_path) == 0) || (strlen(check_path) >= PATH_MAX)) {
+        hinic3_ds_put_format(ds, HINIC3_UI_FILE_PATH_TIPS_STRING, HINIC3_UI_LEADING_SIGN_ERROR, check_path);
         return -1;
     }
 
-    if (strcmp(resolve_path, absolute_path) != 0) {
+    if (strcmp(check_path, absolute_path) != 0) {
         hinic3_ds_put_format(ds, "%s%s\n", HINIC3_UI_LEADING_SIGN_ERROR, HINIC3_UI_FILE_NOT_ABSOLUTE_PATH_STRING);
         return -1;
     }
@@ -455,7 +456,7 @@ int hinic3_build_output_absolute_path(const char *path, const char *filename,
     char *absolute_path, unsigned int path_len, struct ds *ds)
 {
     int ret;
-    char resolve_path[PATH_MAX];
+    char resolve_path[PATH_MAX] = {0};
     char normalized_path[PATH_MAX];
 
     if (path == NULL || filename == NULL || absolute_path == NULL ||

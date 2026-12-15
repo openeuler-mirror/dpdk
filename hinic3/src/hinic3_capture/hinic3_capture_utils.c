@@ -606,11 +606,13 @@ pcap_task_resource_destroy(struct pcap_task_t *task)
     int ret;
     struct pcap_task_mgr_t *task_mgr = pcap_get_task_mgr();
 
-    ret = fflush(task->save_file);
-    if (ret != 0)
-        HINIC3_LOG(ERR, CAPTURE, "fflush fail, err is %d!", ret);
-    (void)fclose(task->save_file);
-    task->save_file = NULL;
+    if (task->save_file != NULL) {
+        ret = fflush(task->save_file);
+        if (ret != 0)
+            HINIC3_LOG(ERR, CAPTURE, "fflush fail, err is %d!", ret);
+        (void)fclose(task->save_file);
+        task->save_file = NULL;
+    }
 
     if (task->key.write_way == WRITE_BY_PMD)
         return;

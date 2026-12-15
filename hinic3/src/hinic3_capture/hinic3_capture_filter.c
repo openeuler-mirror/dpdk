@@ -778,13 +778,21 @@ pcap_convert_key_to_driver_filter(struct pcap_task_t *task)
     return;
 }
 
-static inline void
-pcap_pkt_parse_not_ip(struct pcap_pkt_parse_ctx *ctx HINIC3_UNUSED, struct pcap_pkt_sub_hdr *sub_hdr)
+static inline int
+pcap_pkt_parse_not_ip(struct pcap_pkt_parse_ctx *ctx, struct pcap_pkt_sub_hdr *sub_hdr)
 {
     struct pcap_pkt_l2 *l2 = &sub_hdr->l2;
 
-    if ((l2->eth_type == htons(ETH_TYPE_ARP)) || (l2->eth_type == htons(ETH_TYPE_RARP)))
-        sub_hdr->save_len += HINIC3_ARP_ETH_HEADER_LEN;
+    if ((l2->eth_type != htons(ETH_TYPE_ARP)) && (l2->eth_type != htons(ETH_TYPE_RARP)))
+        return 0;
+             
+    if (!pcap_check_pkt_boundary(ctx->pkt_itr, HINIC3_ARP_ETH_HEADER_LEN, ctx->pkt_end)) {
+        HINIC3_LOG(ERR, CAPTURE, "Length of packet is too small when extract arp header!");
+        return -1;
+    }
+                 
+    sub_hdr->save_len += HINIC3_ARP_ETH_HEADER_LEN;
+    return 0;
 }
 
 static inline bool
@@ -923,6 +931,11 @@ pcap_pkt_parse_l3_ipv4(struct pcap_pkt_parse_ctx *ctx, struct pcap_pkt_sub_hdr *
     sub_hdr->valid_flags |= PCAP_FLAG_KEY_IP_PROTO | PCAP_FLAG_KEY_SIP | PCAP_FLAG_KEY_DIP | PCAP_FLAG_KEY_HOST;
 
     len = IP_IHL(iph->ip_ihl_ver) * RTE_IPV4_IHL_MULTIPLIER;
+    if (len < sizeof(struct ip_header) ||
+        !pcap_check_pkt_boundary(ctx->pkt_itr, len, ctx->pkt_end)) {
+        HINIC3_LOG(ERR, CAPTURE, "Invalid or truncated ipv4 header!");
+        return -1;
+    }
     sub_hdr->save_len += len;
     pcap_move_pkt_itr(ctx, len);
 
@@ -1136,8 +1149,7 @@ pcap_pkt_parse_sub(struct pcap_pkt_parse_ctx *ctx, struct pcap_pkt_sub_hdr *sub_
         return ret;
 
     if (!pcap_is_pkt_ip(sub_hdr->l2.eth_type)) {
-        pcap_pkt_parse_not_ip(ctx, sub_hdr);
-        return 0;
+        return pcap_pkt_parse_not_ip(ctx, sub_hdr);
     }
 
     ret = pcap_pkt_parse_l3(ctx, sub_hdr, &has_l4);
