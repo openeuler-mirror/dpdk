@@ -1192,7 +1192,8 @@ static int hinic3_del_dynamic_tcam_filter(struct rte_eth_dev *dev,
 
 	nic_dev->tcam_rule_nums--;
 
-	if (!(nic_dev->ethertype_rule_nums + nic_dev->tcam_rule_nums))
+	if (!(nic_dev->ethertype_rule_nums + nic_dev->tcam_rule_nums) &&
+	    !IS_QPOOL_MODE(nic_dev->hwdev))
 		(void)hinic3_set_fdir_tcam_rule_filter(nic_dev->hwdev, false);
 
 	return 0;
@@ -1559,7 +1560,8 @@ int hinic3_flow_add_del_ethertype_filter(struct rte_eth_dev *dev,
 		nic_dev->ethertype_rule_nums = nic_dev->ethertype_rule_nums -
 			hinic3_flow_ethertype_rule_nums(ethertype_filter);
 
-		if (!(nic_dev->ethertype_rule_nums + nic_dev->tcam_rule_nums)) {
+		if (!(nic_dev->ethertype_rule_nums + nic_dev->tcam_rule_nums) &&
+		    !IS_QPOOL_MODE(nic_dev->hwdev)) {
 			ret = hinic3_set_fdir_tcam_rule_filter(nic_dev->hwdev, false);
 			if (ret) {
 				PMD_DRV_LOG(ERR, "disable fdir rule failed, err: %d", ret);
