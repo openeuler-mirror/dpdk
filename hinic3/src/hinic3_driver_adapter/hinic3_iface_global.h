@@ -103,8 +103,7 @@ struct hinic_global_api_args {
 
 enum hinic3_packet_forward_mod {
     HINIC3_FORWARD_MODE_BANDWIDTH,
-    HINIC3_FORWARD_MODE_LATENCY,
-    HINIC3_FORWARD_MODE_30M
+    HINIC3_FORWARD_MODE_LATENCY
 };
 
 // global apis

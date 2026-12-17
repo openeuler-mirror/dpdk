@@ -1695,11 +1695,6 @@ static int hinic3_forward_mode_set_sub(struct hinic3_nlattr *nla, enum hinic3_pa
         HINIC3_LOG(INFO, DRIVER, "hinic3 forward mod set, set latency.");
         ret = hinic3_nlattr_put_u8(nla, HINIC3_GLOBAL_CFG_ARG_LATENCY_MOD, HINIC3_FORWARD_MODE_LATENCY);
     }
-    else if (mod == HINIC3_FORWARD_MODE_30M)
-    {
-        HINIC3_LOG(INFO, DRIVER, "hinic3 forward mod set, 30M.");
-        ret = hinic3_nlattr_put_u8(nla, HINIC3_GLOBAL_CFG_ARG_LATENCY_MOD, HINIC3_FORWARD_MODE_30M);
-    }
     else
     {
         HINIC3_LOG(ERR, DRIVER, "hinic3 forward mod set error, input invalid mod %d!", mod);
@@ -1834,11 +1829,6 @@ int hinic3_forward_mode_init(void)
 {
     enum hinic3_packet_forward_mod mod = hinic3_packet_forward_mod_get();
     int ret = 0;
-
-    if (mod == HINIC3_FORWARD_MODE_BANDWIDTH)
-    {
-        mod = HINIC3_FORWARD_MODE_30M;
-    }
 
     ret = hinic3_forward_mode_set(mod);
     if (ret != 0)

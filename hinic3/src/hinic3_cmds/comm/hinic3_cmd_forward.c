@@ -50,9 +50,6 @@ hinic3_forward_mode_set_cmd(struct unixctl_conn *conn, int argc HINIC3_UNUSED, c
         return;
     }
 
-    if (mode == HINIC3_FORWARD_MODE_BANDWIDTH)
-        mode = HINIC3_FORWARD_MODE_30M;
-
     ret = hinic3_forward_mode_set(mode);
     if (ret != 0) {
         *(int*)aux = -1;
