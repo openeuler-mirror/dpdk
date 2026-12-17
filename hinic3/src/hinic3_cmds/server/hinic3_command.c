@@ -6,6 +6,7 @@
 #include "hinic3_command.h"
 #include <sys/socket.h>
 #include <grp.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -469,6 +470,28 @@ hinic3_set_cmd_info_to_log(const char *usr_name, const char *func_name, int resu
     hinic3_free(cmd_info);
 }
 
+static void
+hinic3_get_peer_usr_name(int sock_fd, char *usr_name, size_t len)
+{
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    struct passwd *pw = NULL;
+
+    if (usr_name == NULL || len == 0)
+        return;
+
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0) {
+        snprintf(usr_name, len, "unknown");
+        return;
+    }
+
+    pw = getpwuid(cred.uid);
+    if (pw != NULL)
+        snprintf(usr_name, len, "%s", pw->pw_name);
+    else 
+        snprintf(usr_name, len, "%u", (unsigned int)cred.uid);
+}
+
 static int
 proc_conn(int data_socket)
 {
@@ -504,7 +527,9 @@ proc_conn(int data_socket)
     }
 
     ret = dispatch_command(&conn, argc - 1, argv + 1); // argv参数的第一个为uid
-    (void)hinic3_set_cmd_info_to_log(argv[0], argv[1], ret);
+    char usr_name[HINIC3_COMMAND_STR_MAX_LEN] = { 0 };
+    hinic3_get_peer_usr_name(conn.sock_fd, usr_name, sizeof(usr_name));
+    (void)hinic3_set_cmd_info_to_log(usr_name, argv[1], ret);
 
     (void)fclose(conn.sock_file);
     return 0;

@@ -65,6 +65,18 @@ static const char g_blacklist_chars[] = {
 };
 
 static const char *g_protected_paths[] = {
+    "/home/*/.bashrc",
+    "/home/*/.bash_profile",
+    "/home/*/.bash_login",
+    "/home/*/.bash_logout",
+    "/home/*/.profile",
+    "/home/*/.zshrc",
+    "/home/*/.zprofile",
+    "/home/*/.zshenv",
+    "/home/*/.cshrc",
+    "/home/*/.tcshrc",
+    "/home/*/.kshrc",
+    "/home/*/.login",
     "/home/*/.local/share/*",
     "/home/*/.local/share/",
     "/home/*/.local/share",
@@ -544,6 +556,7 @@ pcap_key_parse(struct pcap_key_t *cap_key, int argc, const char *argv[], struct 
     int ret;
     int work_argc = argc;
     const char **work_argv = argv;
+    const char *protected_path = NULL;
 
     work_argc -= 1;
     work_argv += 1;
@@ -607,6 +620,14 @@ pcap_key_parse(struct pcap_key_t *cap_key, int argc, const char *argv[], struct 
         cap_key->absolute_path, sizeof(cap_key->absolute_path), ds);
     if (ret != 0)
         return -1;
+
+    /* re-check protected paths on the resolved absolute path to prevent symlink bypass */
+    protected_path = pcap_check_protected_path(cap_key->absolute_path);
+    if (protected_path != NULL) {
+        hinic3_ds_put_format(ds, "%sprotected path \"%s\" is not allowed!\n",
+            HINIC3_UI_LEADING_SIGN_ERROR, protected_path);
+        return -1;
+    }
 
     /* check whether neccesary parameters exist */
     if ((cap_key->flags & PCAP_FILTER_NECESSARY_MASK) != PCAP_FILTER_NECESSARY_MASK) {
