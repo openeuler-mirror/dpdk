@@ -555,6 +555,15 @@ process_inner_cksums(void *l3_hdr, const struct testpmd_offload_info *info,
 	else
 		return 0; /* packet type not supported, nothing to do */
 
+	/* An IPv4 fragment carries part of the L4 payload, so its L4
+	 * checksum cannot be computed per fragment; the IP header
+	 * checksum stays valid for every fragment.
+	 */
+	if (info->ethertype == _htons(RTE_ETHER_TYPE_IPV4) &&
+	    (((struct rte_ipv4_hdr *)l3_hdr)->fragment_offset &
+	     _htons(RTE_IPV4_HDR_OFFSET_MASK | RTE_IPV4_HDR_MF_FLAG)) != 0)
+		return ol_flags;
+
 	if (info->l4_proto == IPPROTO_UDP) {
 		udp_hdr = (struct rte_udp_hdr *)((char *)l3_hdr + info->l3_len);
 		/* do not recalculate udp cksum if it was 0 */
@@ -909,6 +918,9 @@ pkt_burst_checksum_forward(struct fwd_stream *fs)
 	uint32_t rx_bad_outer_l4_csum;
 	uint32_t rx_bad_outer_ip_csum;
 	struct testpmd_offload_info info;
+	bool is_fragment;
+	const uint16_t frag_mask = _htons(RTE_IPV4_HDR_OFFSET_MASK |
+					  RTE_IPV4_HDR_MF_FLAG);
 
 	/* receive a burst of packet */
 	nb_rx = common_fwd_stream_receive(fs, pkts_burst, nb_pkt_per_burst);
@@ -968,8 +980,14 @@ pkt_burst_checksum_forward(struct fwd_stream *fs)
 		parse_ethernet(eth_hdr, &info);
 		l3_hdr = (char *)eth_hdr + info.l2_len;
 
+		/* An IPv4 fragment does not carry the complete tunnel/L4
+		 * headers, so tunnel parsing and L4 offload do not apply.
+		 */
+		is_fragment = (info.ethertype == _htons(RTE_ETHER_TYPE_IPV4)) &&
+			      (info.fragment_offset & frag_mask) != 0;
+
 		/* check if it's a supported tunnel */
-		if (txp->parse_tunnel) {
+		if (txp->parse_tunnel && !is_fragment) {
 			if (info.l4_proto == IPPROTO_UDP) {
 				struct rte_udp_hdr *udp_hdr;
 
@@ -1012,7 +1030,7 @@ pkt_burst_checksum_forward(struct fwd_stream *fs)
 				parse_gre(gre_hdr, &info);
 				if (info.is_tunnel)
 					tx_ol_flags |= RTE_MBUF_F_TX_TUNNEL_GRE;
-			} else if ((info.l4_proto == IPPROTO_IPIP || info.l4_proto == IPPROTO_IPV6) && (info.fragment_offset == 0)) {
+			} else if (info.l4_proto == IPPROTO_IPIP || info.l4_proto == IPPROTO_IPV6) {
 				void *encap_ip_hdr;
 
 				encap_ip_hdr = (char *)l3_hdr + info.l3_len;

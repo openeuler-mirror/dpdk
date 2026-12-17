@@ -426,7 +426,8 @@ install_test_pmd() {
 		return 1
 	fi
 
-	# 根据 DPDK_MAJOR 选择对应的 csumonly.c
+	# 根据 DPDK_MAJOR 选择对应的 csumonly.c，未适配的版本直接报错，
+	# 避免用其他版本的文件替换导致编译失败
 	local csumonly_src=""
 	case "$DPDK_MAJOR" in
 		20) csumonly_src="hinic3_2011_csumonly.c" ;;
@@ -434,15 +435,10 @@ install_test_pmd() {
 		22) csumonly_src="hinic3_2211_csumonly.c" ;;
 		23) csumonly_src="hinic3_2311_csumonly.c" ;;
 		*)
-			# 未匹配的版本，使用最新可用的
-			csumonly_src=$(ls -1 "$test_pmd_src_dir"/hinic3_*_csumonly.c 2>/dev/null | sort | tail -1)
-			if [ -z "$csumonly_src" ]; then
-				echo "错误: 未找到任何 csumonly.c 文件"
-				restore_changes
-				return 1
-			fi
-			csumonly_src=$(basename "$csumonly_src")
-			echo "提示: 未找到 DPDK $DPDK_MAJOR 专用版本, 使用 $csumonly_src"
+			echo "错误: 未适配 DPDK $DPDK_MAJOR 的 csumonly.c"
+			echo "提示: install test 当前仅支持 20.11 ~ 23.11"
+			restore_changes
+			return 1
 			;;
 	esac
 
