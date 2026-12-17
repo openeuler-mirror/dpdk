@@ -351,7 +351,6 @@ hinic3_ipsec_get_netdev_name(const struct rte_pci_device *pci_dev,
 
 	dir = opendir(path);
 	if (dir == NULL) {
-		PMD_DRV_LOG(ERR, "Cannot open %s: %s", path, strerror(errno));
 		return -errno;
 	}
 
@@ -387,25 +386,18 @@ hinic3_pmd_ipsec_init(struct rte_eth_dev *eth_dev)
 		return 0;
 
 	fd = open(HINIC3_IPSEC_NICTOOL_DEV, O_RDWR);
-	if (fd < 0) {
-		PMD_DRV_LOG(ERR, "Failed to open %s: %s, IPsec offload disabled",
-			    HINIC3_IPSEC_NICTOOL_DEV, strerror(errno));
+	if (fd < 0)
 		return -errno;
-	}
 
 	ret = hinic3_ipsec_get_netdev_name(pci_dev, netdev_name,
 					   sizeof(netdev_name));
 	if (ret != 0) {
-		PMD_DRV_LOG(ERR,
-			    "Failed to get netdev for %s: %d, IPsec offload disabled",
-			    nic_dev->dev_name, ret);
 		close(fd);
 		return ret;
 	}
 
 	ipsec_dev = rte_zmalloc("hinic3_ipsec_dev", sizeof(*ipsec_dev), 0);
 	if (ipsec_dev == NULL) {
-		PMD_DRV_LOG(ERR, "Failed to allocate IPsec device");
 		close(fd);
 		return -ENOMEM;
 	}
@@ -416,7 +408,6 @@ hinic3_pmd_ipsec_init(struct rte_eth_dev *eth_dev)
 
 	ctx = rte_zmalloc("hinic3_security_ctx", sizeof(*ctx), 0);
 	if (ctx == NULL) {
-		PMD_DRV_LOG(ERR, "Failed to allocate security context");
 		close(fd);
 		rte_free(ipsec_dev);
 		return -ENOMEM;
@@ -549,6 +540,13 @@ del_sa:
 		(void)hinic3_ipsec_send_sa(ipsec_dev, &priv->sa);
 		priv->sa_valid = 0;
 	}
+
+	/*
+	 * Wipe the cached key material before the session memory is
+	 * released, so plaintext keys do not linger in the heap or the
+	 * mempool.
+	 */
+	memset(priv, 0, sizeof(*priv));
 
 #if !HINIC3_SECURITY_API_V2
 	rte_mempool_put(mp, priv);
@@ -743,6 +741,13 @@ hinic3_security_session_destroy(void *device,
 	}
 
 	if (ret == 0) {
+		/*
+		 * Wipe the cached key material before the session memory is
+		 * released, so plaintext keys do not linger in the heap or
+		 * the mempool.
+		 */
+		memset(priv, 0, sizeof(*priv));
+
 #if HINIC3_SECURITY_API_V2
 		priv->deleted = 1;
 #else

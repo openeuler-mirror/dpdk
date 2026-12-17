@@ -5262,7 +5262,12 @@ static int hinic3_func_init(struct rte_eth_dev *eth_dev)
 	}
 
 	hinic3_tm_conf_init(eth_dev);
-	(void)hinic3_pmd_ipsec_init(eth_dev);
+
+	if (nic_dev->hwdev->cfg_mgmt->svc_cap.chip_svc_type & CFG_SVC_IPSEC_BIT4) {
+		err = hinic3_pmd_ipsec_init(eth_dev);
+		if (err)
+			PMD_DRV_LOG(INFO, "IPsec offload disabled on netdev");
+	}
 
 	return 0;
 
@@ -5683,7 +5688,12 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 		PMD_DRV_LOG(ERR, "Failed to init dcb: %d", err);
 		goto dcb_init_fail;
 	}
-	(void)hinic3_pmd_ipsec_init(eth_dev);
+
+	if (nic_dev->hwdev->cfg_mgmt->svc_cap.chip_svc_type & CFG_SVC_IPSEC_BIT4) {
+		err = hinic3_pmd_ipsec_init(eth_dev);
+		if (err)
+			PMD_DRV_LOG(INFO, "IPsec offload disabled on netdev");
+	}
 
 	return 0;
 
