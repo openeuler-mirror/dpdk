@@ -604,8 +604,8 @@ uint16_t
 hinic3_vf_recv_pkts_in_virtual_queue(void *virtual_rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 {
     struct hinic3_queue *rxq = (struct hinic3_queue *)virtual_rx_queue;
-    struct hinic3_virtual_queue *virtual_rxq = rxq->variant.virtqueue;
-    struct hinic3_physical_queue *physical_rxq = virtual_rxq->physical_queue;
+    struct hinic3_virtual_queue *virtual_rxq = NULL;
+    struct hinic3_physical_queue *physical_rxq = NULL;
     uint16_t upcall_num = 0;
     uint16_t distribute_num = 0;
     struct rte_mbuf *buffer[HINIC3_NETDEV_MAX_BURST] = {0};
@@ -617,6 +617,13 @@ hinic3_vf_recv_pkts_in_virtual_queue(void *virtual_rx_queue, struct rte_mbuf **r
         hinic3_add_error_stats(HINIC3_PORTS_ERROR_VIRTUAL_RX_QUEUE_INVALID, 1);
         return 0;
     }
+
+    virtual_rxq = rxq->variant.virtqueue;
+    if (virtual_rxq == NULL || virtual_rxq->physical_queue == NULL) {
+        hinic3_add_error_stats(HINIC3_PORTS_ERROR_VIRTUAL_RX_QUEUE_INVALID, 1);
+        return 0;
+    }
+    physical_rxq = virtual_rxq->physical_queue;
 
     /* 先取软件队列中的包，缓存区不满则取硬件队列，并分发至对应的软件队列 */
     if (rte_ring_count(virtual_rxq->ring) != 0)

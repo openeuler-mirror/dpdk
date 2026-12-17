@@ -798,10 +798,10 @@ static inline void hinic3_free_hydra_key(struct hinic3_conntrack_key *key)
         hydra_key_node_cur->next = NULL;
         if (hydra_key_node_cur->item_data != NULL)
         {
-            free(hydra_key_node_cur->item_data);
+            hinic3_free(hydra_key_node_cur->item_data);
             hydra_key_node_cur->item_data = NULL;
         }
-        free(hydra_key_node_cur);
+        hinic3_free(hydra_key_node_cur);
         hydra_key_node_cur = hydra_key_node_next;
     }
 

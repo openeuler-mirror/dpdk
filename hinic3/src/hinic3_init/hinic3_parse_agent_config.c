@@ -643,7 +643,7 @@ static int hinic3_parse_value_from_cfg(struct rte_cfgfile *inifile)
         return -1;
     }
 
-    if (strlen(qos_level) > QOS_LEVEL_MAX_LENGTH) {
+    if (strlen(qos_level) >= QOS_LEVEL_MAX_LENGTH) {
         HINIC3_LOG(ERR, AGENT, "qos_level is too long");
         return -1;
     }

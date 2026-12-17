@@ -44,6 +44,7 @@ struct hinic3_command_mgr {
     int listen_socket;
     int epoll_fd;
     uint32_t thread_exit;
+    bool thread_started;
 };
 
 struct hinic3_command_mgr g_command_mgr = {0};
@@ -622,6 +623,7 @@ hinic3_command_init(void)
         HINIC3_LOG(ERR, AGENT, "listen thread create fail");
         goto err;
     }
+    g_command_mgr.thread_started = true;
 
     hinic3_set_ctrl_thread_cpu_affinity(&g_command_mgr.thread);
     return 0;
@@ -696,8 +698,16 @@ hinic3_command_mgr_init(void)
 void
 hinic3_command_mgr_uninit(void)
 {
-    if (hinic3_command_mgr_init_flag) {
-        hinic3_shash_destroy_free_data(&g_command_mgr.command_map);
-    }
     g_command_mgr.thread_exit = HINIC3_THREAD_EXIT_STATUS;
+
+    if (!hinic3_command_mgr_init_flag)
+        return;
+             
+    if (g_command_mgr.thread_started) {
+        (void)pthread_join(g_command_mgr.thread, NULL);
+        g_command_mgr.thread_started = false;
+    }
+                 
+    hinic3_shash_destroy_free_data(&g_command_mgr.command_map);
+    hinic3_command_mgr_init_flag = false;
 }

@@ -15,6 +15,8 @@
 #define HINIC3_IPV4_HEADER_LEN sizeof(struct hinic3_mirror_pkt_l3)
 #define HINIC3_VXLAN_GPE_HEADER_LEN  8
 #define HINIC3_SHIM_HEADER_LEN 12
+#define HINIC3_MIRROR_RAW_ENCAP_MIN_LEN (HINIC3_ETH_HEADER_LEN + HINIC3_IP_HEADER_LEN + \
+    HINIC3_UDP_HEADER_LEN + HINIC3_VXLAN_GPE_HEADER_LEN + HINIC3_SHIM_HEADER_LEN)
 
 static int hinic3_parse_mirror_IPv4_item(const struct rte_flow_item *item,
     struct hinic3_mirror_session_info *session_info, const uint8_t flow_type HINIC3_UNUSED)
@@ -269,6 +271,8 @@ static int hinic3_parse_mirror_vxlan_gpe_shim_item(struct hinic3_mirror_session_
     session_info->key.tunnel.vxlan_gpe_shim.shim_len = (shim->len + 1) * 4; // shim_header_total_len
     copy_len = (session_info->key.tunnel.vxlan_gpe_shim.shim_len < sizeof(session_info->key.tunnel.vxlan_gpe_shim.data)) ?
         session_info->key.tunnel.vxlan_gpe_shim.shim_len : sizeof(session_info->key.tunnel.vxlan_gpe_shim.data);
+    if (copy_len > sizeof(struct hinic3_shim_info))
+            copy_len = sizeof(struct hinic3_shim_info);
     memcpy(session_info->key.tunnel.vxlan_gpe_shim.data, shim, copy_len);
     session_info->ip_type_flag |= HINIC3_FLG_MIRROR_SHIM;
 
@@ -286,7 +290,8 @@ static int hinic3_parse_mirror_vxlan_gpe_act(const struct rte_flow_action *act,
 {
     int ret = 0;
     const struct rte_flow_action_raw_encap *encap_info  = (const struct rte_flow_action_raw_encap *)act->conf;
-    if (encap_info == NULL || encap_info -> data == NULL) {
+    if (encap_info == NULL || encap_info->data == NULL ||
+        encap_info->size < HINIC3_MIRROR_RAW_ENCAP_MIN_LEN) {
         return -1;
     }
     uint8_t *itr = encap_info->data;

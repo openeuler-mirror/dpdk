@@ -45,6 +45,8 @@ pcap_pkt_save_info_get(struct pcap_pkt_summary *buf, const struct pcap_key_t *ke
         info->save_head = buf->data;
         info->save_len = buf->len;
     }
+    if (info->save_len > buf->len)
+        info->save_len = buf->len;
 }
 
 static inline uint32_t

@@ -6,6 +6,7 @@
 #include "hinic3_virtual_queue.h"
 
 static struct hinic3_virtual_queue_manager g_virtual_queue_manager = { 0 };
+static bool g_virtual_queue_mutex_inited = false;
 
 static int
 hinic3_create_physical_and_virtual_queue_all(void)
@@ -104,6 +105,7 @@ hinic3_virtual_queue_init(void)
         HINIC3_LOG(ERR, VPORT, "failed to init virtual queue manager mutex!");
         return ret;
     }
+    g_virtual_queue_mutex_inited = true;
 
     ret = hinic3_virtual_queue_malloc_manager_mem(&info);
     if (ret != 0)
@@ -123,16 +125,25 @@ void
 hinic3_virtual_queue_uninit(void)
 {
     // 先释放端口，返还所有软件队列到链表
-    if (g_virtual_queue_manager.virtual_queues != NULL)
+    if (g_virtual_queue_manager.virtual_queues != NULL) {
         hinic3_free(g_virtual_queue_manager.virtual_queues);
-
-    if (g_virtual_queue_manager.virtual_queue_groups != NULL)
+        g_virtual_queue_manager.virtual_queues = NULL;
+    }
+     
+    if (g_virtual_queue_manager.virtual_queue_groups != NULL) {
         hinic3_free(g_virtual_queue_manager.virtual_queue_groups);
-
-    if (g_virtual_queue_manager.physical_queues != NULL)
+        g_virtual_queue_manager.virtual_queue_groups = NULL;
+    }
+         
+    if (g_virtual_queue_manager.physical_queues != NULL) {
         hinic3_free(g_virtual_queue_manager.physical_queues);
-
-    hinic3_pthread_mutex_destroy(&g_virtual_queue_manager.mutex);
+        g_virtual_queue_manager.physical_queues = NULL;
+    }
+                
+    if (g_virtual_queue_mutex_inited == true) {
+        hinic3_pthread_mutex_destroy(&g_virtual_queue_manager.mutex);
+        g_virtual_queue_mutex_inited = false;
+    }
 }
 
 static void
