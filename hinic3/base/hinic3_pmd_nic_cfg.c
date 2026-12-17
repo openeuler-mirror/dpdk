@@ -1262,15 +1262,16 @@ int hinic3_rss_set_hash_key(void *hwdev, u8 *key, u16 key_size)
 	return hinic3_rss_cfg_hash_key(hwdev, HINIC3_CMD_OP_SET, key, key_size);
 }
 
-static int hinic3_rss_get_indir_tbl_qpool_htn(int fd, struct drv_cmd_rss_indir_tbl *cmd_indir_tbl, u32 *indir_table_size)
+static int hinic3_rss_get_indir_tbl_qpool_htn(struct hinic3_nic_dev *nic_dev,
+				struct drv_cmd_rss_indir_tbl *cmd_indir_tbl, u32 *indir_table_size)
 {
 	struct msg_module msg_to_kernel = { 0 };
 	int err = 0;
 
-	fill_ioctl_msg(&msg_to_kernel, SEND_TO_BIFUR_DRIVER, GET_RSS_INDIR_TBL,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_RSS_INDIR_TBL,
 		       sizeof(struct drv_cmd_rss_indir_tbl), sizeof(struct drv_cmd_rss_indir_tbl),
 		       cmd_indir_tbl, cmd_indir_tbl);
-	err = ioctl(fd, 0, &msg_to_kernel);
+	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
 	if (err < 0 || cmd_indir_tbl->indir_table_size > HINIC3_RSS_INDIR_SIZE) {
 		PMD_DRV_LOG(ERR, "Get qpool indir tbl err: %d.", err);
 		return err;
@@ -1370,7 +1371,8 @@ int hinic3_rss_get_indir_tbl(void *hwdev, u32 *indir_table, u32 indir_table_size
 	nic_dev = ((struct hinic3_hwdev *)hwdev)->dev_handle;
 	if (IS_QPOOL_MODE((struct hinic3_hwdev *)hwdev)) {
 		if (IS_SP230_NIC(nic_dev)) {
-			err = hinic3_rss_get_indir_tbl_qpool_htn(nic_dev->fd, &cmd_indir_tbl, &indir_table_size);
+			err = hinic3_rss_get_indir_tbl_qpool_htn(nic_dev, &cmd_indir_tbl,
+				&indir_table_size);
 			cmd_buf->buf = cmd_indir_tbl.rss_indir.entry;
 			nic_dev->indir_table_size = indir_table_size;
 		} else {
@@ -1400,7 +1402,7 @@ int hinic3_rss_get_indir_tbl(void *hwdev, u32 *indir_table, u32 indir_table_size
 		return err;
 	}
 
-	if (IS_SP230_NIC(nic_dev)) 
+	if (IS_SP230_NIC(nic_dev))
 		hinic3_cmd_buf_to_rss_indir_table_htn((struct hinic3_hwdev *)hwdev, cmd_buf, indir_table, indir_table_size);
 	else
 		hinic3_cmd_buf_to_rss_indir_table_stn((struct hinic3_hwdev *)hwdev, cmd_buf, indir_table, indir_table_size);
@@ -1416,20 +1418,21 @@ int hinic3_rss_set_indir_tbl_qpool(void *hwdev, const u32 *indir_table, u32 indi
 	struct msg_module msg_to_kernel = { 0 };
 	struct nic_rss_indirect_tbl *indir_tbl = &(cmd_indir_tbl.rss_indir);
 	u32 i;
-	int err, module;
+	int err;
 	int in_size = sizeof(struct drv_cmd_rss_indir_tbl);
 	int out_size = sizeof(struct drv_cmd_rss_indir_tbl);
 
-	if (!hwdev || !indir_table)
+	if (!hwdev || !indir_table) {
+		PMD_DRV_LOG(ERR, "Invalid hwdev or indir_table");
 		return -EINVAL;
+	}
 
-	if (IS_SP230_NIC(nic_dev)) {
+	if (nic_dev->send_mode == SEND_TO_BIFUR_DRIVER) {
 		cmd_indir_tbl.func_id = hinic3_global_func_id(hwdev);
 		cmd_indir_tbl.pid = nic_dev->global_id;
-		module = SEND_TO_BIFUR_DRIVER;
 	} else {
+		/* This branch has no effect on SP230 NICs but applies to other NICs. */
 		indir_tbl->dw0.bs.qgrp_id = hinic3_global_func_id(nic_dev->hwdev);
-		module = SEND_TO_NIC_DRIVER;
 	}
 
 	for (i = 0; i < indir_table_size; i++)
@@ -1437,7 +1440,7 @@ int hinic3_rss_set_indir_tbl_qpool(void *hwdev, const u32 *indir_table, u32 indi
 
 	rte_mb();
 
-	fill_ioctl_msg(&msg_to_kernel, module, SET_RSS_INDIR_TBL, in_size, out_size,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, SET_RSS_INDIR_TBL, in_size, out_size,
 		       &cmd_indir_tbl, &cmd_indir_tbl);
 
 	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
@@ -2870,9 +2873,23 @@ int hinic3_get_fec_mode(struct hinic3_hwdev *hwdev, u8 *advertised_fec, u8 *supp
 	return 0;
 }
 
-int hinic3_qinfo_type_detect(const char *dev_file, struct rte_pci_device *pci_dev)
+int hinic3_qinfo_type_detect(struct rte_pci_device *pci_dev)
 {
-	if (access(dev_file, F_OK) == 0)
+	char pci_bdf[PCI_PRI_STR_SIZE];
+	char dev_file_bifur[PATH_MAX], dev_file_nic[PATH_MAX];
+	snprintf(pci_bdf, sizeof(pci_bdf), PCI_PRI_FMT,
+			 pci_dev->addr.domain,
+			 pci_dev->addr.bus,
+			 pci_dev->addr.devid,
+			 pci_dev->addr.function);
+	snprintf(dev_file_bifur, sizeof(dev_file_bifur),
+		 "/sys/class/bifur_cdev/bifur_cdev!%s", pci_bdf);
+	snprintf(dev_file_nic, sizeof(dev_file_nic),
+		 "/sys/class/nic_cdev/nic_cdev!%s/qinfo_mode", pci_bdf);
+
+	/* Support both paths: NIC for new SP230 versions and BIFUR for legacy versions. */
+	if (access(dev_file_nic, F_OK) == 0 ||
+		 (is_sp230_pci_dev(pci_dev) && access(dev_file_bifur, F_OK) == 0))
 		return HINIC3_QINFO_TYPE_QPOOL;
 
 	if (access(BIFUR_GDEV_PATH, F_OK) == 0 && (!is_sp230_pci_dev(pci_dev)))

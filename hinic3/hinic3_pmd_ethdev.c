@@ -480,6 +480,21 @@ hinic3_get_nic_type(struct rte_pci_device *pci_dev)
 	}
 }
 
+static void
+hinic3_init_send_mode(struct rte_eth_dev *eth_dev)
+{
+	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
+	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
+	char dev_file[PATH_MAX];
+	snprintf(dev_file, sizeof(dev_file), "/dev/bifur_cdev/" PCI_PRI_FMT,
+			 pci_dev->addr.domain,
+			 pci_dev->addr.bus,
+			 pci_dev->addr.devid,
+			 pci_dev->addr.function);
+	nic_dev->send_mode = (IS_SP230_NIC(nic_dev) && (access(dev_file, F_OK) == 0)) ?
+							SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
+}
+
 /*
  * Which FDIR rule path the device uses. The nic feature is checked first;
  * SP620 firmware does not report it yet, so it falls back to getting the
@@ -504,7 +519,6 @@ hinic3_get_fdir_mode(struct hinic3_nic_dev *nic_dev)
 
 	return HINIC3_FDIR_MODE_NORMAL;
 }
-
 
 /**
  * Interrupt handler triggered by NIC for handling specific event
@@ -740,8 +754,7 @@ static int hinic3_get_link_state_qpool(struct hinic3_nic_dev *nic_dev)
 	struct drv_cmd_kernel_nic_data cfg_kernel_data = { 0 };
 	struct msg_module msg_to_kernel = { 0 };
 	int err = 0;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
-	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_KERN_DEV_DATA,
 		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
 		       &cfg_kernel_data, &cfg_kernel_data);
 
@@ -759,8 +772,7 @@ int hinic3_get_group_num_qpool(struct hinic3_nic_dev *nic_dev, u8 *num_tc)
 	struct drv_cmd_kernel_nic_data cfg_kernel_data = { 0 };
 	struct msg_module msg_to_kernel = { 0 };
 	int err = 0;
-
-	fill_ioctl_msg(&msg_to_kernel, SEND_TO_BIFUR_DRIVER, GET_KERN_DEV_DATA,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_KERN_DEV_DATA,
 			sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
 			&cfg_kernel_data, &cfg_kernel_data);
 
@@ -779,8 +791,7 @@ static int hinic3_get_kernel_mtu(struct rte_eth_dev *eth_dev)
  	struct drv_cmd_kernel_nic_data cfg_kernel_data  = { 0 };
  	struct msg_module msg_to_kernel = { 0 };
  	int err = 0;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
- 	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_KERN_DEV_DATA,
  		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
  		       &cfg_kernel_data, &cfg_kernel_data);
 
@@ -800,8 +811,7 @@ static int hinic3_verify_queue_depth(struct hinic3_nic_dev *nic_dev, u16 *q_dept
 	struct drv_cmd_kernel_nic_data cfg_kernel_data  = { 0 };
  	struct msg_module msg_to_kernel = { 0 };
  	int err = 0;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
- 	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_KERN_DEV_DATA,
  		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
  		       &cfg_kernel_data, &cfg_kernel_data);
 
@@ -828,8 +838,7 @@ static int hinic3_get_kernel_addr(struct rte_eth_dev *eth_dev)
  	struct drv_cmd_kernel_nic_data cfg_kernel_data  = { 0 };
  	struct msg_module msg_to_kernel = { 0 };
  	int err = 0;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
- 	fill_ioctl_msg(&msg_to_kernel, module, GET_KERN_DEV_DATA,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_KERN_DEV_DATA,
  		       sizeof(cfg_kernel_data), sizeof(cfg_kernel_data),
  		       &cfg_kernel_data, &cfg_kernel_data);
 
@@ -1146,13 +1155,12 @@ static int hinic3_get_rx_user_queue(struct hinic3_nic_dev *nic_dev, struct hinic
 	queueinfo.lcore_id = nic_dev->global_id;
 	queueinfo.func_id = hinic3_global_func_id(nic_dev->hwdev);
 	queueinfo.qid = rxq->q_id;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
 	in_size = sizeof(queueinfo);
 	out_size = sizeof(queueinfo);
 	
-	fill_ioctl_msg(&msg_to_kernel, module, GET_USER_QUEUE_ID, in_size, out_size,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_USER_QUEUE_ID, in_size, out_size,
 		&queueinfo, &queueinfo);
 	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
 	if (err < 0)
@@ -1171,9 +1179,8 @@ static int hinic3_release_user_queue(struct hinic3_nic_dev *nic_dev, int queue_i
 	queueinfo.lcore_id = nic_dev->global_id;
 	queueinfo.func_id = hinic3_global_func_id(nic_dev->hwdev);
 	queueinfo.qid = queue_id;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 	(void)memset(&msg_to_kernel, 0, sizeof(msg_to_kernel));
-	fill_ioctl_msg(&msg_to_kernel, module, DEL_USER_QUEUE_ID,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, DEL_USER_QUEUE_ID,
 			sizeof(queueinfo), sizeof(queueinfo),
 			&queueinfo, &queueinfo);
 	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
@@ -1581,7 +1588,6 @@ static int hinic3_get_tx_user_queue(struct hinic3_nic_dev *nic_dev, struct hinic
 	struct drv_cmd_user_queue_get queueinfo;
 	struct msg_module msg_to_kernel;
 	int in_size, out_size, err;
-	u32 module = IS_SP230_NIC(nic_dev) ? SEND_TO_BIFUR_DRIVER : SEND_TO_NIC_DRIVER;
 	queueinfo.lcore_id = nic_dev->global_id;
 	queueinfo.func_id = hinic3_global_func_id(nic_dev->hwdev);
 	queueinfo.qid = txq->q_id;
@@ -1590,7 +1596,7 @@ static int hinic3_get_tx_user_queue(struct hinic3_nic_dev *nic_dev, struct hinic
 	in_size = sizeof(queueinfo);
 	out_size = sizeof(queueinfo);
 
-	fill_ioctl_msg(&msg_to_kernel, module, GET_USER_QUEUE_ID, in_size, out_size,
+	fill_ioctl_msg(&msg_to_kernel, nic_dev->send_mode, GET_USER_QUEUE_ID, in_size, out_size,
 		&queueinfo, &queueinfo);
 	err = ioctl(nic_dev->fd, 0, &msg_to_kernel);
 	if (err < 0)
@@ -5314,7 +5320,7 @@ static int hinic3_get_nic_fd(struct rte_eth_dev *eth_dev)
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
 	char dev_file[PATH_MAX];
 	int fd;
-	if (IS_SP230_NIC(nic_dev))
+	if (nic_dev->send_mode == SEND_TO_BIFUR_DRIVER)
 		snprintf(dev_file, sizeof(dev_file), "/dev/bifur_cdev/" PCI_PRI_FMT,
 			 pci_dev->addr.domain,
 		 	 pci_dev->addr.bus,
@@ -5559,6 +5565,7 @@ static int hinic3_func_init_qpool(struct rte_eth_dev *eth_dev)
 	nic_dev->hwdev->port_id = eth_dev->data->port_id;
 	nic_dev->hwdev->qinfo_type = HINIC3_QINFO_TYPE_QPOOL;
 
+	hinic3_init_send_mode(eth_dev);
 	nic_dev->fd = hinic3_get_nic_fd(eth_dev);
 	if (nic_dev->fd < 0) {
 		PMD_DRV_LOG(ERR, "Qpool func init get nic fd failed, fd: %d", nic_dev->fd);
@@ -5730,22 +5737,7 @@ static int hinic3_dev_init(struct rte_eth_dev *eth_dev)
 {
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);;
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
-	char dev_file[PATH_MAX];
 	int err;
-
-	if (is_sp230_pci_dev(pci_dev)) {
-		snprintf(dev_file, sizeof(dev_file), "/sys/class/bifur_cdev/bifur_cdev!" PCI_PRI_FMT,
-		 pci_dev->addr.domain,
-		 pci_dev->addr.bus,
-		 pci_dev->addr.devid,
-		 pci_dev->addr.function);
-	} else {
-		snprintf(dev_file, sizeof(dev_file), "/sys/class/nic_cdev/nic_cdev!" PCI_PRI_FMT "/qinfo_mode",
-		 pci_dev->addr.domain,
-		 pci_dev->addr.bus,
-		 pci_dev->addr.devid,
-		 pci_dev->addr.function);
-	}
 
 	PMD_DRV_LOG(INFO, "Initializing %.4x:%.2x:%.2x.%x in %s process",
 		    pci_dev->addr.domain, pci_dev->addr.bus,
@@ -5755,7 +5747,7 @@ static int hinic3_dev_init(struct rte_eth_dev *eth_dev)
 
 	PMD_DRV_LOG(INFO, "Network Interface pmd driver version: %s", HINIC3_PMD_DRV_VERSION);
 
-	if (hinic3_qinfo_type_detect(dev_file, pci_dev) == HINIC3_QINFO_TYPE_QPOOL)
+	if (hinic3_qinfo_type_detect(pci_dev) == HINIC3_QINFO_TYPE_QPOOL)
  		err = hinic3_func_init_qpool(eth_dev);
 	else
 		err = hinic3_func_init(eth_dev);
@@ -5812,24 +5804,8 @@ static int hinic3_pci_probe(struct rte_pci_driver *pci_drv,
 			    struct rte_pci_device *pci_dev)
 {
 	struct rte_pci_device *work_pci_dev = pci_dev;
-	char dev_file[PATH_MAX];
 	int ret = 0;
-	int qinfo_type;
-	if (is_sp230_pci_dev(pci_dev)) {
-		snprintf(dev_file, sizeof(dev_file), "/sys/class/bifur_cdev/bifur_cdev!" PCI_PRI_FMT,
-		 pci_dev->addr.domain,
-		 pci_dev->addr.bus,
-		 pci_dev->addr.devid,
-		 pci_dev->addr.function);
-	} else {
-		snprintf(dev_file, sizeof(dev_file), "/sys/class/nic_cdev/nic_cdev!" PCI_PRI_FMT "/qinfo_mode",
-		 pci_dev->addr.domain,
-		 pci_dev->addr.bus,
-		 pci_dev->addr.devid,
-		 pci_dev->addr.function);
-	}
-
-	qinfo_type = hinic3_qinfo_type_detect(dev_file, pci_dev);
+	int qinfo_type = hinic3_qinfo_type_detect(pci_dev);
 
 	PMD_DRV_LOG(INFO, "The current loading mode of the PMD driver is %s mode.",
 		    qinfo_type == HINIC3_QINFO_TYPE_QPOOL ? "queue qpool" :
