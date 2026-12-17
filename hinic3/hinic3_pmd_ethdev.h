@@ -300,6 +300,7 @@ struct hinic3_nic_dev {
 	struct hinic3_ptype_table* ptype_tbl;
 
 	u8 hinic3_function_mode;
+	u8 send_mode;
 
 	struct hinic3_ets *ets;
 
