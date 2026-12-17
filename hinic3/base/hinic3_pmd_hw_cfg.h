@@ -28,7 +28,8 @@ enum intr_type {
 
 /* Service type relates define */
 enum cfg_svc_type_en {
-	CFG_SVC_NIC_BIT0 = 1
+	CFG_SVC_NIC_BIT0 = 1,
+	CFG_SVC_IPSEC_BIT4 = BIT(4),
 };
 
 struct nic_service_cap {
