@@ -952,6 +952,10 @@ static void hinic3_rx_queue_release_mbufs(struct hinic3_rxq *rxq)
 	struct hinic3_rx_info *rx_info;
 	volatile struct hinic3_rq_cqe *rx_cqe;
 
+	/*
+	 * Separate CQE ring: parse the payload according to the hardware
+	 * compact-CQE capability.
+	 */
 	sw_ci = hinic3_get_rq_local_ci(rxq);
 	rx_info = &rxq->rx_info[sw_ci];
 	rx_cqe = &rxq->rx_cqe[sw_ci];
@@ -965,13 +969,19 @@ static void hinic3_rx_queue_release_mbufs(struct hinic3_rxq *rxq)
 			/* flush continues jumbo rqe */
 			pkt_left_len = (pkt_left_len <= rx_buf_len) ? 0 :
 				       (pkt_left_len - rx_buf_len);
-		} else if (HINIC3_GET_RX_FLUSH(status)) {
+		} else if (!HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev) &&
+			   HINIC3_GET_RX_FLUSH(status)) {
 			/* flush one released rqe */
 			pkt_left_len = 0;
 		} else if (HINIC3_GET_RX_DONE(status)) {
 			/* flush single packet or  first jumbo rqe */
-			vlan_len = hinic3_hw_cpu32(rx_cqe->vlan_len);
-			pkt_len = HINIC3_GET_RX_PKT_LEN(vlan_len);
+			if (HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev)) {
+				/* compact CQE: no FLUSH bit, length in dw0[15:0] */
+				pkt_len = HINIC3_RQ_COMPACT_CQE_STATUS_GET(status, PKT_LEN);
+			} else {
+				vlan_len = hinic3_hw_cpu32(rx_cqe->vlan_len);
+				pkt_len = HINIC3_GET_RX_PKT_LEN(vlan_len);
+			}
 			pkt_left_len = (pkt_len <= rx_buf_len) ? 0 :
 				       (pkt_len - rx_buf_len);
 		} else {
@@ -1013,6 +1023,38 @@ static int hinic3_poll_rq_empty(struct hinic3_rxq *rxq)
 	} while (time_before(jiffies, timeout));
 
 	return err;
+}
+
+/*
+ * SP230 disables the RQ instead of flushing it, so descriptors that never
+ * got a packet are not returned as CQEs. Treat the queue as stopped after
+ * several rounds release nothing.
+ */
+#define HINIC3_RQ_QUIESCE_ROUNDS 32
+
+static int hinic3_poll_rq_quiesce(struct hinic3_rxq *rxq)
+{
+	unsigned long timeout;
+	u16 free_wqebb, last_free_wqebb;
+	u32 idle_rounds = 0;
+
+	last_free_wqebb = hinic3_get_rq_free_wqebb(rxq);
+	timeout = msecs_to_jiffies(HINIC3_FLUSH_QUEUE_TIMEOUT) + jiffies;
+	do {
+		hinic3_rx_queue_release_mbufs(rxq);
+
+		free_wqebb = hinic3_get_rq_free_wqebb(rxq);
+		if (free_wqebb != last_free_wqebb) {
+			last_free_wqebb = free_wqebb;
+			idle_rounds = 0;
+		} else if (++idle_rounds >= HINIC3_RQ_QUIESCE_ROUNDS) {
+			return 0;
+		}
+
+		rte_delay_us(1);
+	} while (time_before(jiffies, timeout));
+
+	return -EFAULT;
 }
 
 static int hinic3_poll_integrated_cqe_rq_empty(struct hinic3_rxq *rxq)
@@ -1078,19 +1120,24 @@ hinic3_dump_cqe_status(struct hinic3_rxq *rxq)
 		return;
 	}
 
+	/* Separate CQE ring, parsed according to the compact-CQE capability. */
 	sw_ci = hinic3_get_rq_local_ci(rxq);
 	rx_cqe = &rxq->rx_cqe[sw_ci];
 	status = rx_cqe->status;
-	head_done = HINIC3_GET_RX_DONE(status);
+	head_done = HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev) ?
+		HINIC3_RQ_COMPACT_CQE_STATUS_GET(status, RXDONE) :
+		HINIC3_GET_RX_DONE(status);
 	head_ci = sw_ci;
 
 	for (sw_ci = 0; sw_ci < rxq->q_depth; sw_ci++) {
 		rx_cqe = &rxq->rx_cqe[sw_ci];
 
-		/* test current ci is done */
+		/* compact CQE: no FLUSH bit, DONE is dw0 bit31 */
 		status = rx_cqe->status;
-		if (!HINIC3_GET_RX_DONE(status) ||
-		    !HINIC3_GET_RX_FLUSH(status)) {
+		if (HINIC3_SUPPORT_RX_HW_COMPACT_CQE(rxq->nic_dev) ?
+		    !HINIC3_RQ_COMPACT_CQE_STATUS_GET(status, RXDONE) :
+		    (!HINIC3_GET_RX_DONE(status) ||
+		     !HINIC3_GET_RX_FLUSH(status))) {
 			if (hit_done) {
 				cqe_hole++;
 				hit_done = 0;
@@ -1159,6 +1206,8 @@ int hinic3_stop_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 
 	if (nic_dev->config.rx_cqe_compact_en)
 		err = hinic3_poll_integrated_cqe_rq_empty(rxq);
+	else if (IS_SP230_NIC(nic_dev))
+		err = hinic3_poll_rq_quiesce(rxq);
 	else
 		err = hinic3_poll_rq_empty(rxq);
 
@@ -1208,7 +1257,13 @@ int hinic3_start_rq(struct rte_eth_dev *eth_dev, struct hinic3_rxq *rxq)
 			}
 		}
 	}
-	hinic3_rearm_rxq_mbuf(rxq);
+	/*
+	 * A rearm stops at the ring end; repeat until the ring is full or
+	 * the pool runs dry.
+	 */
+	while (hinic3_rearm_rxq_mbuf(rxq) == 0) {
+		/* refill */
+	}
 
 	if (rxq->nic_dev->num_rss == 1) {
 		err = hinic3_set_vport_enable(nic_dev->hwdev, true);
@@ -1479,6 +1534,7 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 	u8 cqe_len;
 	bool is_sp560 = rxq->is_sp560_nic;
 	bool is_scattered = rxq->is_scattered_rx;
+	bool is_sw_rss = nic_dev->config.rx_sw_rss != 0;
 	u32 rss_type = rxq->nic_dev->rss_type.val;
 	u16 checksum_err;
 #ifdef HINIC3_XSTAT_PROF_RX
@@ -1523,18 +1579,23 @@ u16 hinic3_recv_pkts_compact_cqe(void *rx_queue, struct rte_mbuf **rx_pkts, u16 
 		if (rxq->prefetch_flag == false) {
 			hw_ci = rxq->hw_cons_idx;
 			idx = sw_ci;
-			while(idx != hw_ci && nb_prefetch++ < nb_pkts) {
+			while (idx != hw_ci && nb_prefetch++ < nb_pkts) {
 				pos = idx & rxq->q_mask;
 				prefetch_mbuf = rxq->rx_info[pos].mbuf;
 				rte_prefetch0(prefetch_mbuf);
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-				rte_prefetch0(rte_mbuf_buf_addr((prefetch_mbuf), prefetch_mbuf->pool) + RTE_PKTMBUF_HEADROOM);
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
+				rte_prefetch0((char *)prefetch_mbuf->buf_addr + RTE_PKTMBUF_HEADROOM);
+				/*
+				 * Kunpeng 950 specific optimization: prefetch the first two
+				 * cache lines (packet header for VXLAN-GPE) for SW RSS.
+				 */
+				if (is_sw_rss) {
+					rte_prefetch0((char *)prefetch_mbuf->buf_addr +
+						      RTE_PKTMBUF_HEADROOM +
+						      HINIC3_RX_KUNPENG950_PREFETCH_OFFSET_64);
+					rte_prefetch0((char *)prefetch_mbuf->buf_addr +
+						      RTE_PKTMBUF_HEADROOM +
+						      HINIC3_RX_KUNPENG950_PREFETCH_OFFSET_128);
+				}
 				idx++;
 			}
 			rxq->prefetch_flag = true;
