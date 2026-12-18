@@ -568,13 +568,13 @@ int hinic3_sw_rss_init(struct hinic3_nic_dev *nic_dev)
     return 0;
 
 free_caches:
-    for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
+	for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
 		if (nic_dev->rxqs[q_id] &&
 		    !nic_dev->rxqs[q_id]->is_hairpin) {
-            rte_free(nic_dev->rxqs[q_id]->sw_rss_cache);
-            nic_dev->rxqs[q_id]->sw_rss_cache = NULL;
-        }
-    }
+			rte_free(nic_dev->rxqs[q_id]->sw_rss_cache);
+			nic_dev->rxqs[q_id]->sw_rss_cache = NULL;
+		}
+	}
 
 free_rings:
     for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
