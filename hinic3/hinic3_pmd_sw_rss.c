@@ -487,7 +487,15 @@ int hinic3_sw_rss_init(struct hinic3_nic_dev *nic_dev)
     /* MP/SC mode: multiple RX cores (multi-producer) enqueue and each ring is
      * dequeued by a single core; a larger ring is needed to absorb bursts,
      * typically q_depth 1024 */
-    ring_size = (uint32_t)nic_dev->rxqs[0]->q_depth * 4;
+	for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
+		if (nic_dev->rxqs[q_id] != NULL &&
+		    !nic_dev->rxqs[q_id]->is_hairpin)
+			break;
+	}
+	if (q_id == nic_dev->num_rqs)
+		return 0;
+
+	ring_size = (uint32_t)nic_dev->rxqs[q_id]->q_depth * 4;
 
     /* Precompute the fast target_q modulo mask: use & instead of an expensive
      * udiv when num_rqs is a power of 2 */
@@ -533,14 +541,16 @@ int hinic3_sw_rss_init(struct hinic3_nic_dev *nic_dev)
             goto free_rings;
         }
 
-        nic_dev->rxqs[q_id]->sw_rss_ring = nic_dev->sw_rss_rings[q_id];
+		if (nic_dev->rxqs[q_id] != NULL &&
+		    !nic_dev->rxqs[q_id]->is_hairpin)
+			nic_dev->rxqs[q_id]->sw_rss_ring = nic_dev->sw_rss_rings[q_id];
     }
 
     /* 3. Allocate the per-target-queue batch cache for each RX core (rxq) */
     for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
         struct hinic3_rxq *rxq = nic_dev->rxqs[q_id];
-        if (!rxq)
-            continue;
+		if (!rxq || rxq->is_hairpin)
+			continue;
         rxq->sw_rss_cache = rte_zmalloc_socket("sw_rss_cache",
             nic_dev->num_rqs * sizeof(struct hinic3_sw_rss_cache),
             RTE_CACHE_LINE_SIZE, rte_socket_id());
@@ -558,12 +568,13 @@ int hinic3_sw_rss_init(struct hinic3_nic_dev *nic_dev)
     return 0;
 
 free_caches:
-    for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
-        if (nic_dev->rxqs[q_id]) {
-            rte_free(nic_dev->rxqs[q_id]->sw_rss_cache);
-            nic_dev->rxqs[q_id]->sw_rss_cache = NULL;
-        }
-    }
+	for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
+		if (nic_dev->rxqs[q_id] &&
+		    !nic_dev->rxqs[q_id]->is_hairpin) {
+			rte_free(nic_dev->rxqs[q_id]->sw_rss_cache);
+			nic_dev->rxqs[q_id]->sw_rss_cache = NULL;
+		}
+	}
 
 free_rings:
     for (q_id = 0; q_id < nic_dev->num_rqs; q_id++) {
