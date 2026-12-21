@@ -198,7 +198,28 @@ hns5_stat_clear(uint64_t *counter)
  */
 #define HNS5_POOL_MB_MAX          4096u
 #define HNS5_QUEUE_RESERVE_BYTES  (4u * 1024u * 1024u)
-#define HNS5_BMU_BLOCKS           7u
+/* Bytes per MiB, as a shift: pool sizes are configured in MiB. */
+#define HNS5_MIB_SHIFT            20
+/* Physical address width the BMU can DMA to (48 bits). */
+#define HNS5_BMU_PA_BITS          48
+/* Physical/logical BMU pool the SEC segment pool occupies. Application pools
+ * start at 1 so they never collide with it (see drivers/mempool/hns5).
+ */
+#define HNS5_SEC_BMU_POOL_ID      0u
+/* SEC accelerator instance whose POE output-enable is reset at start. */
+#define HNS5_SEC_ACC_INDEX        0u
+/* BMU hands physical memory out in blocks of this size. */
+#define HNS5_BMU_BLOCK_BYTES      (4u * 1024u * 1024u)
+/* Hardware limit on the blocks one logical pool may occupy. */
+#define HNS5_BMU_BLOCK_MAX        512u
+/*
+ * Descriptor count the pool is sized for when pool_mb is not given, so an
+ * application only has to pass --desc-nb. The pool must be established at
+ * probe - before any queue pair reports its nb_descriptors - so it is sized
+ * for this target instead of the actual request; a request above it is still
+ * honoured down to the in-flight cap. pool_mb remains an explicit override.
+ */
+#define HNS5_SEC_TARGET_DESC      8192u
 #define HNS5_SEC_SEGMENT_BYTES    HNS5_SEC_MAX_PAYLOAD
 
 /*
@@ -261,13 +282,19 @@ hns5_stat_clear(uint64_t *counter)
  * until the driver refuses.
  */
 #define HNS5_SEC_MAX_INFLIGHT_PER_QP    128u
+/* Ring depth is a 16-bit field, so this is the largest representable value. */
+#define HNS5_QP_DEPTH_MAX              0xffffu
 /* Extra ring slots above the in-flight cap, so a burst can always be taken. */
 #define HNS5_QP_RING_SLACK             64u
+/* Segments left unallocated when sizing the pool, so a burst arriving with
+ * the cache already drained still finds a free one.
+ */
+#define HNS5_SEC_POOL_SLACK            8u
 /* Largest in-flight cap that still fits its own ring: queue depth is 16
  * bits and must hold cap + slack (+1 when the application's descriptor
  * count is honoured instead).
  */
-#define HNS5_SEC_CAP_LIMIT             (0xffffu - HNS5_QP_RING_SLACK - 1u)
+#define HNS5_SEC_CAP_LIMIT             (HNS5_QP_DEPTH_MAX - HNS5_QP_RING_SLACK - 1u)
 /*
  * Software backlog depth per queue pair (smooth mode). It only stores op
  * pointers (8 bytes each), so a deep backlog is cheap: 4096 entries = 32 KiB.
