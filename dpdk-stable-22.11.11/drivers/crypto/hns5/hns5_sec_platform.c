@@ -11,12 +11,32 @@
 #include <dlfcn.h>
 
 #include "hidrv_urm_common.h"
+#include "hidrv_udev.h"
+#include "hidrv_dev.h"
+#include "ndrv_sec_vf_api.h"
 
 #include "hns5_crypto_pmd_private.h"
 
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * BSP entry points looked up with dlsym(): the shipped library omits some of
+ * them, so every one is optional. Typed here once rather than at each call site.
+ */
+typedef handle (*hns5_vf_open_fn)(struct io_region *region);
+typedef unsigned int (*hns5_sec_vf_soft_reset_fn)(handle vf_handle,
+						  void *usr_data);
+typedef void *(*hns5_get_vf_handle_fn)(unsigned int dev_id);
+typedef int (*hns5_pf_soft_reset_fn)(unsigned int dev_id);
+typedef void *(*hns5_get_handle_fn)(int dev_id);
+typedef unsigned int (*hns5_set_u32_fn)(void *handle, unsigned int value);
+typedef handle (*hns5_open_vf_fn)(unsigned int dev_id);
+typedef handle (*hns5_get_vf_fn)(int acc_id, unsigned int dev_id);
+typedef unsigned int (*hns5_reset_acc_oe_fn)(handle pfhandle,
+					     enum ndrv_mod_id acc,
+					     unsigned int acc_index);
 
 #define POE_DEFAULT_BP_THRESHOLD 0x3fffffU
 #define POE_GROUP_LIMIT 64U
@@ -400,19 +420,78 @@ setup_poe(struct hns5_sec_runtime *p)
 #define HNS5_SEC_STALE_MSG_MAX 4096U
 
 /*
- * Discard completion messages left in the completion group by a previous run.
+ * Descriptors submitted by a killed process stay inside the SEC pipeline. They
+ * reference hugepages that died with it, so the engine can never complete them,
+ * and they are invisible to the POE queues the purge below drains. That is
+ * what makes the next run hang until the board is rebooted.
+ * ndrv_sec_vf_soft_reset() is the only primitive that clears that state, and it
+ * has to run before setup_sec() so it never fights hidrv's live queue config.
  *
- * hns5_sec_reap_completion() validates that the buffer address carried by the
- * message equals the address of the slot being reaped. Leftover messages carry
- * the physical address of the *previous* run's hugepage pool, so they can never
- * match: the reap returns -EIO, the dequeue path stops without freeing the SEC
- * buffer, and after 448 such slots the pool is exhausted, turning every packet
- * into a crypto error. That is why the second start after a process exit used
- * to fail while the first start after boot worked.
- *
- * Only this driver's own completion group is touched, so this cannot interfere
- * with the packet path of net/hns5.
+ * Returns 0 when the engine was reset, -1 otherwise.
  */
+static int
+sec_vf_soft_reset_engine(struct hns5_sec_runtime *p)
+{
+	struct hidrv_urm_dev_info info = { 0 };
+	struct hidrv_urm_res res = { 0 };
+	struct io_region region = { 0 };
+	union hidrv_dev_id id = { 0 };
+	hns5_vf_open_fn vf_open;
+	hns5_sec_vf_soft_reset_fn reset;
+	handle vf;
+	unsigned int rc;
+
+	vf_open = (hns5_vf_open_fn)(uintptr_t)
+		dlsym(RTLD_DEFAULT, "ndrv_sec_vf_open");
+	reset = (hns5_sec_vf_soft_reset_fn)(uintptr_t)
+		dlsym(RTLD_DEFAULT, "ndrv_sec_vf_soft_reset");
+	if (vf_open == NULL || reset == NULL) {
+		HNS5_LOG(WARNING, "BSP does not export the SEC VF reset "
+			 "primitives");
+		return -1;
+	}
+
+	id.dev_id = (uint32_t)p->sec_vf;
+	info.dev_base_name = "sec_vf";
+	info.die_id = id.die_id;
+	info.module_id = URM_SEC;
+	info.dev_type = HIDRV_URM_VF_DEV;
+	info.vf.pf_id = id.pf_id;
+	info.vf.vf_id = id.vf_id;
+
+	if (hidrv_udev_map_res(&info, "reg", &res) != 0 || res.vaddr == NULL) {
+		HNS5_LOG(WARNING, "cannot map the SEC VF registers to reset "
+			 "the engine");
+		return -1;
+	}
+	region.io_base = res.vaddr;
+	region.io_size = (unsigned int)res.size;
+
+	vf = vf_open(&region);
+	if (vf == NULL) {
+		HNS5_LOG(WARNING, "cannot open the SEC VF handle to reset the "
+			 "engine");
+		/* No handle was created, so nothing points at the mapping. */
+		hidrv_udev_unmap_res(&res);
+		return -1;
+	}
+
+	rc = reset(vf, NULL);
+	if (rc == 0U)
+		HNS5_LOG(NOTICE, "SEC VF soft reset done before setup: "
+			 "dropped descriptors left by a killed process");
+	else
+		HNS5_LOG(WARNING, "SEC VF soft reset failed: rc=%u", rc);
+
+	/*
+	 * The handle belongs to hidrv (one driver slot only) and points at this
+	 * mapping, so from here on neither may be released - not even when the
+	 * reset failed. setup_sec() performs the complete hidrv VF init right
+	 * after this call.
+	 */
+	return rc == 0U ? 0 : -1;
+}
+
 /*
  * A previous abnormal run (crash, or a refused submit left in the POE queue)
  * can leave packets inside the submit group. They are queued ahead of our first
@@ -498,12 +577,12 @@ purge_stale_poe_packets(struct hns5_sec_runtime *p)
 	 * BSP does not expose. Try anyway in case a future BSP exports it.
 	 */
 	{
-		typedef unsigned int (*soft_reset_fn)(void *handle, void *usr_data);
-		typedef void *(*get_vf_handle_fn)(unsigned int dev_id);
-		soft_reset_fn reset = (soft_reset_fn)(uintptr_t)dlsym(
-			RTLD_DEFAULT, "ndrv_sec_vf_soft_reset");
-		get_vf_handle_fn get_vf = (get_vf_handle_fn)(uintptr_t)dlsym(
-			RTLD_DEFAULT, "hidrv_sec_vf_get_ndrv_handle");
+		hns5_sec_vf_soft_reset_fn reset =
+			(hns5_sec_vf_soft_reset_fn)(uintptr_t)dlsym(
+				RTLD_DEFAULT, "ndrv_sec_vf_soft_reset");
+		hns5_get_vf_handle_fn get_vf =
+			(hns5_get_vf_handle_fn)(uintptr_t)dlsym(
+				RTLD_DEFAULT, "hidrv_sec_vf_get_ndrv_handle");
 		void *vf_handle = NULL;
 
 		if (get_vf != NULL)
@@ -526,6 +605,27 @@ purge_stale_poe_packets(struct hns5_sec_runtime *p)
 	HNS5_LOG(WARNING, "%u stale packet(s) still queued; resetting the POE VF",
 		 left);
 	if (ndrv_poe_vf_reset(p->poe_vf_handle) != 0U) {
+		/*
+		 * A VF reset cannot reach an ACC submit group, so the packets
+		 * stay stuck and the engine keeps waiting on a descriptor that
+		 * references a dead process. Reset the whole POE PF as a last
+		 * resort: after it, purge's caller re-runs setup_poe()/
+		 * setup_sec() which recreate the groups, so a fresh start works
+		 * without a board reboot. Only the shipped BSP exporting
+		 * hidrv_poe_pf_soft_reset() makes this possible.
+		 */
+		hns5_pf_soft_reset_fn pf_soft_reset =
+			(hns5_pf_soft_reset_fn)(uintptr_t)
+			dlsym(RTLD_DEFAULT, "hidrv_poe_pf_soft_reset");
+
+		if (pf_soft_reset != NULL && p->poe_pf >= 0) {
+			if (pf_soft_reset((unsigned int)p->poe_pf) == 0) {
+				HNS5_LOG(NOTICE, "POE PF soft reset done: recovered a "
+					 "stuck engine without a reboot");
+				return 1;
+			}
+			HNS5_LOG(WARNING, "POE PF soft reset failed");
+		}
 		HNS5_LOG(ERR, "%u stale packet(s) are stuck in the submit group and "
 			 "the SEC engine cannot be reset from the driver: the engine "
 			 "is hung. Reboot the board; afterwards this driver refuses "
@@ -536,6 +636,20 @@ purge_stale_poe_packets(struct hns5_sec_runtime *p)
 	return 1;
 }
 
+/*
+ * Discard completion messages left in the completion group by a previous run.
+ *
+ * hns5_sec_reap_completion() validates that the buffer address carried by the
+ * message equals the address of the slot being reaped. Leftover messages carry
+ * the physical address of the *previous* run's hugepage pool, so they can never
+ * match: the reap returns -EIO, the dequeue path stops without freeing the SEC
+ * buffer, and after 448 such slots the pool is exhausted, turning every packet
+ * into a crypto error. That is why the second start after a process exit used
+ * to fail while the first start after boot worked.
+ *
+ * Only this driver's own completion group is touched, so this cannot interfere
+ * with the packet path of net/hns5.
+ */
 static void
 drain_stale_completions(struct hns5_sec_runtime *p)
 {
@@ -573,11 +687,9 @@ drain_stale_completions(struct hns5_sec_runtime *p)
 static void
 hns5_sec_apply_vf_opts(struct hns5_sec_runtime *p)
 {
-	typedef void *(*get_handle_fn)(int dev_id);
-	typedef unsigned int (*set_u32_fn)(void *handle, unsigned int value);
-	get_handle_fn get_handle;
-	set_u32_fn set_skip;
-	set_u32_fn set_getpoe;
+	hns5_get_handle_fn get_handle;
+	hns5_set_u32_fn set_skip;
+	hns5_set_u32_fn set_getpoe;
 	void *vf_handle;
 	unsigned int rc;
 
@@ -592,30 +704,30 @@ hns5_sec_apply_vf_opts(struct hns5_sec_runtime *p)
 	 * options instead of failing to load the application.
 	 */
 	{
-		typedef handle (*open_vf_fn)(unsigned int dev_id);
-		typedef handle (*get_vf_fn)(int acc_id, unsigned int dev_id);
-		open_vf_fn open_vf;
-		get_vf_fn get_vf;
+		hns5_open_vf_fn open_vf;
+		hns5_get_vf_fn get_vf;
 
-		open_vf = (open_vf_fn)dlsym(RTLD_DEFAULT, "hidrv_sec_open_vf");
+		open_vf = (hns5_open_vf_fn)dlsym(RTLD_DEFAULT,
+			"hidrv_sec_open_vf");
 		if (open_vf != NULL) {
 			HNS5_LOG(NOTICE, "sec opts: using hidrv_sec_open_vf(%d)\n",
 				 p->sec_vf);
 			vf_handle = open_vf((unsigned int)p->sec_vf);
 			goto have_handle;
 		}
-		get_vf = (get_vf_fn)dlsym(RTLD_DEFAULT, "hidrv_get_vf_handle");
+		get_vf = (hns5_get_vf_fn)dlsym(RTLD_DEFAULT,
+			"hidrv_get_vf_handle");
 		if (get_vf != NULL) {
 			HNS5_LOG(NOTICE, "sec opts: using hidrv_get_vf_handle(URM_SEC=%d, %d)\n",
 				 (int)URM_SEC, p->sec_vf);
 			vf_handle = get_vf((int)URM_SEC, (unsigned int)p->sec_vf);
 			goto have_handle;
 		}
-		get_handle = (get_handle_fn)dlsym(RTLD_DEFAULT,
-						  "hidrv_sec_vf_get_ndrv_handle");
+		get_handle = (hns5_get_handle_fn)dlsym(RTLD_DEFAULT,
+			"hidrv_sec_vf_get_ndrv_handle");
 		if (get_handle == NULL)
-			get_handle = (get_handle_fn)dlsym(RTLD_DEFAULT,
-							  "hidrv_sec_vf_open_handle");
+			get_handle = (hns5_get_handle_fn)dlsym(RTLD_DEFAULT,
+				"hidrv_sec_vf_open_handle");
 		if (get_handle == NULL) {
 			HNS5_LOG(WARNING, "sec opts: no SEC VF handle helper found "
 				 "(hidrv_sec_open_vf / hidrv_get_vf_handle / "
@@ -633,8 +745,8 @@ have_handle:
 	}
 
 	if (p->req_skip_len != 0) {
-		set_skip = (set_u32_fn)dlsym(RTLD_DEFAULT,
-					     "ndrv_sec_vf_set_skip_length");
+		set_skip = (hns5_set_u32_fn)dlsym(RTLD_DEFAULT,
+			"ndrv_sec_vf_set_skip_length");
 		if (set_skip == NULL) {
 			HNS5_LOG(WARNING, "sec opts: ndrv_sec_vf_set_skip_length "
 				 "not exported; skipping\n");
@@ -649,8 +761,8 @@ have_handle:
 		}
 	}
 	if (p->req_get_poe != 0) {
-		set_getpoe = (set_u32_fn)dlsym(RTLD_DEFAULT,
-					       "ndrv_sec_vf_set_queue_get_poe_enable");
+		set_getpoe = (hns5_set_u32_fn)dlsym(RTLD_DEFAULT,
+			"ndrv_sec_vf_set_queue_get_poe_enable");
 		if (set_getpoe == NULL) {
 			HNS5_LOG(WARNING, "sec opts: "
 				 "ndrv_sec_vf_set_queue_get_poe_enable not "
@@ -756,6 +868,39 @@ hns5_sec_platform_start(struct hns5_sec_runtime *r)
 	 * by hns5_crypto_remove() -> hns5_crypto_teardown(), so every run starts
 	 * from a clean engine like the first run after boot does.
 	 */
+
+	/*
+	 * Clear SEC pipeline state left by a previous kill -9 / crash before
+	 * touching the POE groups and before hidrv initialises the VF. Failure
+	 * is not fatal: a clean boot has nothing to reset and some BSP builds
+	 * may not export the primitive, in which case the purge below still
+	 * handles the packets that are visible in the POE queues.
+	 */
+	(void)sec_vf_soft_reset_engine(r);
+	/*
+	 * Also drop the POE output-enable for the SEC accelerator. A killed
+	 * process can leave an AXI transaction from the ACC side wedged; the
+	 * SEC VF soft reset alone does not touch that path. This bit is
+	 * re-programmed by setup_sec() right after, so it is safe on a clean
+	 * boot as well.
+	 */
+	{
+		hns5_reset_acc_oe_fn reset_acc_oe =
+			(hns5_reset_acc_oe_fn)(uintptr_t)
+			dlsym(RTLD_DEFAULT, "ndrv_poe_pf_reset_acc_oe");
+
+		if (reset_acc_oe == NULL)
+			HNS5_LOG(WARNING, "ndrv_poe_pf_reset_acc_oe is not "
+				 "exported by the BSP: a wedged ACC path can only be "
+				 "cleared by rebooting");
+		else if (r->poe_pf_handle != NULL &&
+			 reset_acc_oe(r->poe_pf_handle, NDRV_SEC, HNS5_SEC_ACC_INDEX) == 0)
+			HNS5_LOG(NOTICE, "POE ACC(SEC) output-enable reset "
+				 "done");
+		else if (r->poe_pf_handle != NULL)
+			HNS5_LOG(WARNING, "POE ACC(SEC) output-enable reset "
+				 "failed");
+	}
 
 	if (setup_poe(r) || setup_sec(r)) {
 		hns5_bmu_poison(r->common, "SEC/POE partial initialization");
