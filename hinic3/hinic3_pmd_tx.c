@@ -731,6 +731,7 @@ static void hinic3_process_inner_cksums(void *l3_hdr, struct rte_mbuf *mbuf)
 	struct rte_tcp_hdr *tcp_hdr = NULL;
 	struct rte_ipv4_hdr *ipv4_hdr = NULL;
 	hinic3_ip_cs_handler_t *ip_handler = NULL;
+	uint64_t ol_flags = mbuf->ol_flags;
 	uint16_t inner_ip_total_len = 0;
 	uint16_t mbuf_data_len = 0;
 	bool is_inner_fragmented = false;
@@ -754,28 +755,38 @@ static void hinic3_process_inner_cksums(void *l3_hdr, struct rte_mbuf *mbuf)
 		mbuf_data_len = rte_pktmbuf_data_len(mbuf) -
 				((uint8_t *)l3_hdr - rte_pktmbuf_mtod(mbuf, uint8_t *));
 
-		/* If inner IP total length > mbuf data length, inner IP is fragmented */
 		if (inner_ip_total_len > mbuf_data_len) {
 			is_inner_fragmented = true;
 			PMD_DRV_LOG(DEBUG, "Inner IP is fragmented: total_len=%u, mbuf_len=%u",
 				    inner_ip_total_len, mbuf_data_len);
 		}
-
-		ipv4_hdr->hdr_checksum = 0;
-		ipv4_hdr->hdr_checksum = rte_ipv4_cksum(ipv4_hdr);
+		/* Calculate the inner IP header checksum only when the
+		 * application requests the IP checksum offload.
+		 */
+		if (ol_flags & HINIC3_PKT_TX_IP_CKSUM) {
+			ipv4_hdr->hdr_checksum = 0;
+			ipv4_hdr->hdr_checksum = rte_ipv4_cksum(ipv4_hdr);
+		}
+		/* Any inner IPv4 fragment (offset != 0 or MF set) carries only
+		 * part of the L4 payload, so its L4 checksum cannot be computed.
+		 */
+		if ((rte_be_to_cpu_16(ipv4_hdr->fragment_offset) &
+		     (RTE_IPV4_HDR_OFFSET_MASK | RTE_IPV4_HDR_MF_FLAG)) != 0)
+			return;
 	} else {
 		ip_handler->get_len_proto(l3_hdr, &(ip_handler->hdr_len), &l4_proto);
 	}
 
 	if (l4_proto == IPPROTO_UDP) {
 		udp_hdr = (struct rte_udp_hdr *)((char *)l3_hdr + ip_handler->hdr_len);
+		if (!(ol_flags & HINIC3_PKT_TX_UDP_CKSUM))
+			return;
 		udp_hdr->dgram_cksum = 0;
-		/* For fragmented inner IP (outer IP fragmented), rte_ipv4_udptcp_cksum
-		 * uses inner IP total_length field. However, if mbuf data is incomplete,
-		 * we need to temporarily adjust inner IP total_length to match mbuf
-		 * data length for correct checksum calculation.
+		/* If the payload in the mbuf is incomplete, rte_ipv4_udptcp_cksum
+		 * uses the inner IP total_length field, so temporarily adjust it
+		 * to the actual data length for a safe calculation.
 		 */
-		if (is_inner_fragmented && version == IPV4_VERSION) {
+		if (is_inner_fragmented) {
 			uint16_t saved_total_len = ipv4_hdr->total_length;
 			ipv4_hdr->total_length = rte_cpu_to_be_16(mbuf_data_len);
 			udp_hdr->dgram_cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, udp_hdr);
@@ -783,17 +794,12 @@ static void hinic3_process_inner_cksums(void *l3_hdr, struct rte_mbuf *mbuf)
 		} else {
 			udp_hdr->dgram_cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, udp_hdr);
 		}
-	} else if (l4_proto == IPPROTO_TCP){
+	} else if (l4_proto == IPPROTO_TCP) {
 		tcp_hdr = (struct rte_tcp_hdr *)((char *)l3_hdr + ip_handler->hdr_len);
+		if (!(ol_flags & HINIC3_PKT_TX_TCP_CKSUM))
+			return;
 		tcp_hdr->cksum = 0;
-		/* For fragmented inner IP (outer IP fragmented), rte_ipv4_udptcp_cksum
-		 * uses inner IP total_length field. However, if mbuf data is incomplete,
-		 * we need to temporarily adjust inner IP total_length to match mbuf
-		 * data length for correct checksum calculation.
-		 * This ensures TCP checksum is calculated based on actual data in mbuf,
-		 * not the full inner IP packet length.
-		 */
-		if (is_inner_fragmented && version == 4) {
+		if (is_inner_fragmented) {
 			uint16_t saved_total_len = ipv4_hdr->total_length;
 			ipv4_hdr->total_length = rte_cpu_to_be_16(mbuf_data_len);
 			tcp_hdr->cksum = hinic3_get_udptcp_checksum(mbuf, l3_hdr, tcp_hdr);
@@ -826,7 +832,6 @@ static int hinic3_ipinip_cksum(struct rte_mbuf *mbuf)
 	uint16_t offset = 0;
 	u8 proto;
 	uint16_t fragment_offset;
-	bool is_first_fragment = true;
 	struct rte_ipv4_hdr *ipv4_hdr = NULL;
 	uint8_t *pkt_data = rte_pktmbuf_mtod(mbuf, uint8_t *);
 
@@ -843,14 +848,10 @@ static int hinic3_ipinip_cksum(struct rte_mbuf *mbuf)
 		return -EINVAL;
 	}
 
-	/* Check if this is the first fragment (only for inner checksum calculation) */
+	/* Check whether the outer IPv4 packet is fragmented */
 	if (ip_handler == &g_ip_cs_handlers[IPV4_INDEX]) {
 		ipv4_hdr = (struct rte_ipv4_hdr *)ip_hdr;
 		fragment_offset = rte_be_to_cpu_16(ipv4_hdr->fragment_offset);
-		/* Check if this is the first fragment
-		 * IPv4 fragment_offset field: lower 13 bits are offset (in 8-byte units)
-		 */
-		is_first_fragment = ((fragment_offset & 0x1FFF) == 0);
 
 		/* Calculate outer IPv4 header checksum in software:
 		 * hinic3 IP-in-IP offload (OUT_L3_EN) does not fill the outer
@@ -870,13 +871,16 @@ static int hinic3_ipinip_cksum(struct rte_mbuf *mbuf)
 			mbuf->ol_flags &= ~HINIC3_PKT_TX_OUTER_IP_CKSUM;
 		}
 
-		/* If fragment_offset != 0, this is not the first fragment,
-		 * and inner IP header is not present in this fragment.
-		 * Skip inner checksum processing to avoid segmentation fault.
+		/* Any outer IPv4 fragment (offset != 0 or MF set) cannot be used
+		 * for the inner checksum: the non-first fragments carry no inner
+		 * IP header and the first fragment carries only part of the L4
+		 * payload. Skip the inner calculation.
 		 */
-		if (!is_first_fragment) {
+		if ((fragment_offset &
+		     (RTE_IPV4_HDR_OFFSET_MASK | RTE_IPV4_HDR_MF_FLAG)) != 0) {
 			PMD_DRV_LOG(INFO, "Outer IP fragment (offset=%u), skip inner checksum",
-				    fragment_offset & 0x1FFF);
+				    fragment_offset &
+				    (RTE_IPV4_HDR_OFFSET_MASK | RTE_IPV4_HDR_MF_FLAG));
 			return 0;
 		}
 	}
@@ -890,7 +894,7 @@ static int hinic3_ipinip_cksum(struct rte_mbuf *mbuf)
 		/* IPv6 outer header checksum is not needed (IPv6 has no header checksum) */
 	}
 
-	/* Process inner IP and L4 checksums (only for first fragment) */
+	/* Process inner IP and L4 checksums */
 	offset += ip_handler->hdr_len;
 	inner_ip_hdr = (uint8_t *)(pkt_data + offset);
 	hinic3_process_inner_cksums(inner_ip_hdr, mbuf);
