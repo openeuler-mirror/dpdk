@@ -207,6 +207,41 @@ hns5_qp_cache_flush(struct hns5_qp *qp)
 	}
 }
 
+/*
+ * Ops the driver rejects before submission are queued here and handed back
+ * by dequeue with their error status already set. A caller such as cperf's
+ * throughput test only advances ops_enqd_total on a non-zero enqueue count,
+ * so silently returning 0 for a permanently invalid op (e.g. a cipher length
+ * that is not a whole block) makes it spin forever.
+ *
+ * Every rejection must either land here or end the burst: enqueue_burst
+ * returns a count, so the accepted ops have to form a contiguous prefix.
+ * Skipping one and accepting a later op makes the caller re-submit an op the
+ * engine already owns, which is then completed - and freed - twice.
+ */
+static bool
+hns5_errq_push(struct hns5_qp *qp, struct rte_crypto_op *op)
+{
+	uint16_t tail;
+
+	if (qp->err_ops == NULL || qp->err_cnt >= qp->err_cap)
+		return false;
+	tail = (uint16_t)((qp->err_head + qp->err_cnt) % qp->err_cap);
+	qp->err_ops[tail] = op;
+	qp->err_cnt++;
+	return true;
+}
+
+static struct rte_crypto_op *
+hns5_errq_pop(struct hns5_qp *qp)
+{
+	struct rte_crypto_op *op = qp->err_ops[qp->err_head];
+
+	qp->err_head = (uint16_t)((qp->err_head + 1) % qp->err_cap);
+	qp->err_cnt--;
+	return op;
+}
+
 uint16_t
 hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_ops)
 {
@@ -239,23 +274,23 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 
 		if (op == NULL || op->sym == NULL ||
 		    op->sess_type != RTE_CRYPTO_OP_WITH_SESSION ||
-		    op->sym->session == NULL)  {
+		    op->sym->session == NULL) {
 			/* A SESSIONLESS op carries its xform inline and has no
 			 * session object: the private-area macro would turn the
 			 * NULL session into a small non-NULL pointer and the
-			 * first field read would fault. A NULL op/sym is a
-			 * caller contract violation; skip it the same way. */
-			if (op != NULL)
-				op->status = RTE_CRYPTO_OP_STATUS_INVALID_ARGS;
+			 * first field read would fault. */
 			hns5_stat_inc(&qp->stats.enqueue_err_count);
-			continue;
+			/* Handing a NULL op back would crash the caller. */
+			if (op == NULL)
+				break;
+			op->status = RTE_CRYPTO_OP_STATUS_INVALID_ARGS;
+			if (hns5_errq_push(qp, op)) {
+				enqueued++;
+				continue;
+			}
+			break;
 		}
 		sess = (struct hns5_session *)CRYPTODEV_GET_SYM_SESS_PRIV(op->sym->session);
-		if (sess == NULL) {
-			op->status = RTE_CRYPTO_OP_STATUS_INVALID_ARGS;
-			hns5_stat_inc(&qp->stats.enqueue_err_count);
-			continue;
-		}
 
 		/*
 		 * auth and chain must carry a digest pointer: GENERATE writes the
@@ -266,7 +301,11 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 		if (sess->op_type != HNS5_SEC_OP_CIPHER && op->sym->auth.digest.data == NULL) {
 			op->status = RTE_CRYPTO_OP_STATUS_INVALID_ARGS;
 			hns5_stat_inc(&qp->stats.enqueue_err_count);
-			continue;
+			if (hns5_errq_push(qp, op)) {
+				enqueued++;
+				continue;
+			}
+			break;
 		}
 
 		slot = &qp->ring[qp->prod_head];
@@ -307,11 +346,16 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 					(op->sym->auth.data.offset == off &&
 					 op->sym->auth.data.length == len);
 			uint32_t pkt_len = (m != NULL) ? hns5_pkt_len(m) : 0;
-			/* The PPE moves data in 64-byte units, so the descriptor
-			 * length must cover the whole last unit. This is independent
-			 * of cipher_len/auth_len, which stay at the real payload
-			 * length. Require room for the rounded span in the mbuf. */
-			uint32_t zc_span = (len + 63u) & ~63u;
+			/*
+			 * Gate on the real payload length: the mbuf has to hold
+			 * the payload, not the rounded DMA span. fill_bd rounds
+			 * ppe->data_length up to a 64-byte unit for the transfer,
+			 * and that tail lands in this buffer's own padding. Using
+			 * the rounded span here rejected sizes such as 64016 and
+			 * forced them onto the copy path, whose 15424 cap then
+			 * failed the op and blocked the queue.
+			 */
+			uint32_t zc_span = len;
 
 			if (m != NULL && hns5_sec_buf_is_bmu(m) &&
 			    (op->sym->m_dst == NULL || op->sym->m_dst == m) &&
@@ -362,7 +406,14 @@ hns5_enqueue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 		if (rc) {
 			sec_cache_put(qp, slot->seg.raw, slot->seg.pa);
 			op->status = RTE_CRYPTO_OP_STATUS_INVALID_ARGS;
-			continue;
+			hns5_stat_inc(&qp->stats.enqueue_err_count);
+			/* Never valid on a retry: hand it back, see hns5_errq_push(). */
+			if ((rc == -EINVAL || rc == -EMSGSIZE) &&
+			    hns5_errq_push(qp, op)) {
+				enqueued++;
+				continue;
+			}
+			break;
 		}
 
 		slot->op = op;
@@ -677,6 +728,9 @@ hns5_dequeue_impl(struct hns5_qp *qp, struct rte_crypto_op **ops, uint16_t nb_op
 		return 0;
 	t_begin = hns5_sec_stats_en ? hns5_tsc() : 0;
 
+	/* These ops never entered the ring; hand them back first. */
+	while (dequeued < nb_ops && qp->err_cnt > 0)
+		ops[dequeued++] = hns5_errq_pop(qp);
 
 	while (dequeued < nb_ops && qp->inflight > 0) {
 		struct hns5_inflight_op *slot = &qp->ring[qp->cons_tail];
