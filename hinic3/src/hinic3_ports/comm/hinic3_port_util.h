@@ -61,8 +61,6 @@ int hinic3_get_netdev_name(const char *port_name, char *netdev_name);
 int hinic3_eth_get_upcall_queue_map(uint16_t vport_id, uint8_t n_upcall_queue, uint16_t *upcall_queue_id);
 /* 从网卡驱动获取端口vport id到dpdk port id映射 */
 int hinic3_eth_get_dpdk_port_id(uint16_t vport_id, uint16_t *dpdk_port_id);
-/* 获取dpdk-dev设备索引 */
-int hinic3_get_port_index_by_dev(struct rte_eth_dev *dev, uint16_t *port_index);
 
 /* 获取upcall、reinject队列内堆积的报文数量 */
 int hinic3_port_get_tx_queue_count(uint16_t port_id, uint16_t queue_id);

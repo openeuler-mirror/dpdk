@@ -247,19 +247,6 @@ err:
     return ret;
 }
 
-int
-hinic3_get_port_index_by_dev(struct rte_eth_dev *dev, uint16_t *port_index)
-{
-    struct rte_device *device = dev->device;
-    const char *name = device->name;
-    int ret = rte_eth_dev_get_port_by_name(name, port_index);
-    if (ret != 0) {
-        HINIC3_LOG(ERR, VPORT, "rte_eth_dev_get_port_by_name error!");
-        return -1;
-    }
-    return 0;
-}
-
 int hinic3_port_get_tx_queue_count(uint16_t port_id, uint16_t queue_id)
 {
     struct rte_eth_dev *dev = hinic3_get_rte_eth_dev(port_id);

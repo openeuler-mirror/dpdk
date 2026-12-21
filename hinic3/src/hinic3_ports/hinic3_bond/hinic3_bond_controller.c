@@ -445,7 +445,7 @@ hinic3_bond_rx_queue_setup(struct rte_eth_dev *dev, uint16_t idx, uint16_t desc,
     struct hinic3_bond_dev *bond_dev = hinic3_ethdev_get_bond_private(dev);
     struct hinic3_queue *rxq = &bond_dev->upcall_queue.rx_queues[idx];
     uint16_t dpdk_index_id = 0;
-    ret = hinic3_get_port_index_by_dev(dev, &dpdk_index_id);
+    ret = hinic3_get_id_from_dev(dev, &dpdk_index_id);
     if (ret != 0) {
         HINIC3_LOG(ERR, VPORT, "bond rx queue setup, get port index by dev error!");
         return -EPERM;
@@ -541,7 +541,7 @@ hinic3_bond_tx_queue_setup(struct rte_eth_dev *dev, uint16_t idx, uint16_t desc,
     struct hinic3_bond_dev *bond_dev = hinic3_ethdev_get_bond_private(dev);
     struct hinic3_queue *txq = &bond_dev->reinject_queue.tx_queues[idx];
     uint16_t dpdk_index_id = 0;
-    ret = hinic3_get_port_index_by_dev(dev, &dpdk_index_id);
+    ret = hinic3_get_id_from_dev(dev, &dpdk_index_id);
     if (ret != 0) {
         HINIC3_LOG(ERR, VPORT, "bond tx queue setup, get port index by dev error!");
         return -EPERM;

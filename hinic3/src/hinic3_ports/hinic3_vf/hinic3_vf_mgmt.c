@@ -389,16 +389,19 @@ hinic3_get_pci_by_function_id(uint16_t func_id, struct rte_pci_addr *pci_addr)
     struct hovs_phy_dev_info dev = {0};
     union bdf_info_u bdf_info;
 
-    bdf_info.bs.bdf_type = BDF_TYPE_FAKE;
+    if (hinic3_query_bdf_type_get() == QUERY_BDF_TYPE_REAL)
+        bdf_info.bs.bdf_type = BDF_TYPE_REAL;
+    else
+        bdf_info.bs.bdf_type = BDF_TYPE_FAKE;
     bdf_info.bs.func_id_flag = 1;
 
     ret = hinic3_global_pcie_list_query(HINIC3_FRONT_BACK_FAKE_WITH_FUNC_ID, bdf_info.value, &dev);
     if (ret != 0) {
-        HINIC3_LOG(ERR, VPORT, "hinic3 get global pcie list err ");
+        HINIC3_LOG(ERR, VPORT, "hinic3 get global pcie list err");
         return -1;
     }
 
-    for (uint32_t i = 0; i < dev.phy_dev_num; i++) {
+    for (uint32_t i = 0; i < dev.phy_dev_num && i < MAX_PHY_DEV_NUM; i++) {
         struct hovs_pci_addr_info *info = &dev.pci_info[i];
         if (func_id == info->glb_func_inx) {
             memcpy(pci_addr, &info->pci_addr, sizeof(struct rte_pci_addr));
@@ -406,7 +409,7 @@ hinic3_get_pci_by_function_id(uint16_t func_id, struct rte_pci_addr *pci_addr)
         }
     }
 
-    return HINIC3_PORT_TYPE_NO_QOS;
+    return -1;
 }
 
 bool
