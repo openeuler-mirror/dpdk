@@ -131,4 +131,8 @@ static __rte_always_inline uint32_t hns5_get_lcore_id(void)
 
 void __rte_internal hns5_mp_clean_addr_trans_tbl(void);
 
+/* Process-wide BMU VF0 owner lock: first caller locks, last put unlocks. */
+int __rte_internal hns5_bmu_owner_get(void);
+void __rte_internal hns5_bmu_owner_put(void);
+
 #endif /* _HNS5_MEMPOOL_H_ */

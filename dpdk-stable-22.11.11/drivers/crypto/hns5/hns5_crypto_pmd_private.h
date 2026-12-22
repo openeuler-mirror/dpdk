@@ -338,11 +338,9 @@ struct hns5_pool {
 	uint64_t bytes;		/* pool size chosen at runtime */
 	uint64_t pa;
 	int file_fd;
-	int lock_fd;
 	int dir_fd;
 	char *path;
-	bool touched;
-	bool recovered;
+	bool owner_acquired;
 };
 
 struct hns5_bmu {
@@ -611,7 +609,6 @@ int hns5_bmu_lock(struct hns5_bmu *r, int *cancel_state);
 void hns5_bmu_unlock(struct hns5_bmu *r, int cancel_state);
 void *hns5_bmu_alloc(struct hns5_bmu *r, uint64_t *pa);
 int hns5_bmu_free(struct hns5_bmu *r, void *buffer);
-int hns5_pool_mark_hardware(struct hns5_pool *pool);
 int hns5_bmu_reset(void);
 
 /* hns5_sec_platform.c (SEC PF/VF + POE setup, mirrors sec_platform.c) */

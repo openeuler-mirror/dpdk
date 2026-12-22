@@ -1,6 +1,10 @@
 #include <unistd.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <sys/types.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -15,7 +19,6 @@
 #include <rte_dev.h>
 #include <rte_ethdev.h>
 #include <rte_mempool.h>
-#include <rte_cryptodev.h>
 #include <rte_common.h>
 #include "hns5_mempool.h"
 #include "hidrv_subctrl_api.h"
@@ -51,18 +54,18 @@
 #define HNS5_ENABLE 1
 #define MP_TOTAL_ELT_SIZE(mp) \
     ((size_t)(mp)->header_size + (mp)->elt_size + (mp)->trailer_size)
-/* Whether this process owns the BMU alone. A crypto/hns5 device shares the very
- * same BMU VF and performs the re-initialization itself (see its start_bmu()),
- * so doing it here as well would tear down the pool crypto just configured.
- * The vendor driver always did the init; it must be decided at runtime because
- * whether a crypto device is present is only known after probing. */
-static bool hns5_bmu_sole_owner(void);
 #define POOL_MAX 16
 #define BMU_QOS_NUM (9)
 #define BMU_MAX_BLOCK_NUM 512
 #define HNS5_BMU_ALIGN_SIZE 256
 /* BMU hardware logical-pool buffer_size maximum (16-bit field, 0x10000). */
 #define HNS5_BMU_MAX_BUFFER_SIZE 65536u
+/* Shared BMU VF0 owner lock; lock dir/file must be owned by root or euid with
+ * no group/other permissions so unprivileged users cannot split the lock. */
+#define HNS5_BMU_OWNER_LOCK_DIR "/run/hns5-bmu"
+#define HNS5_BMU_OWNER_LOCK_NAME "bmu0.owner"
+#define HNS5_BMU_OWNER_LOCK_PATH \
+    HNS5_BMU_OWNER_LOCK_DIR "/" HNS5_BMU_OWNER_LOCK_NAME
 
 struct hns5_bmu_addr_trans_info *g_hns5_bmu_addr_trans_tbl = NULL;
 
@@ -81,10 +84,21 @@ struct hns5_mp_bmu_dev {
     rte_spinlock_t vf_lock;
     rte_spinlock_t pf_lock;
     uint32_t bmu_block_size;
-    uint32_t bmu_module_inited;
 };
 
 struct hns5_mp_bmu_dev g_mp_bmu_dev = { 0 };
+
+/* Exclusive owner lock fd for g_mp_bmu_dev.vf_devid, -1 when not owned. */
+static int g_bmu_owner_lock_fd = -1;
+/* Reference count of in-process BMU users (crypto + net + mempool). */
+static unsigned int g_bmu_owner_lock_refs;
+static pthread_mutex_t g_bmu_owner_lock_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Whether this mempool module holds one process owner reference and has
+ * completed its one-time init block; released at RTE_FINI. */
+static bool g_mp_owner_ref_taken;
+/* BMU VF0 hardware was actually initialized in this process; cleared when the
+ * last owner reference is released. */
+static bool g_bmu_owner_hw_inited;
 
 struct hns5_bmu_qos_wl {
     uint32_t qos_high_wl[BMU_QOS_NUM];
@@ -343,37 +357,6 @@ static int32_t hns5_bmu_add_addr_trans(uint64_t virt, uint64_t phys, uint32_t si
     return 0;
 }
 
-static bool hns5_bmu_sole_owner(void)
-{
-    /*
-     * Does a crypto_hns5 device own the BMU? It sets up the same common
-     * BMU VF0 with its own PF re-init and VF reset, so the packet path
-     * must not repeat that behind its back.
-     *
-     * Counting cryptodevs was wrong in both directions: any other
-     * cryptodev (an openssl vdev, the scheduler) made this driver skip
-     * initialisation that nobody else would perform, and a crypto_hns5
-     * whose probe failed still counted as an owner. Ask for the driver
-     * id by name and match it per device instead.
-     */
-    struct rte_cryptodev_info info;
-    int ours;
-    uint8_t id;
-
-    /* The name must match HNS5_CRYPTO_DRIVER_NAME in the crypto PMD. */
-    ours = rte_cryptodev_driver_id_get("crypto_hns5");
-    if (ours < 0)
-        return true;
-    for (id = 0; id < RTE_CRYPTO_MAX_DEVS; id++) {
-        if (!rte_cryptodev_is_valid_dev(id))
-            continue;
-        rte_cryptodev_info_get(id, &info);
-        if ((int)info.driver_id == ours)
-            return false;
-    }
-    return true;
-}
-
 static int hns5_bmu_pf_init(struct hns5_mp_bmu_dev *dev)
 {
     int ret;
@@ -567,6 +550,217 @@ static int hns5_align_mp_size(struct rte_mempool *mp)
     return ret;
 }
 
+static int hns5_bmu_owner_lock_dir_open(void)
+{
+    struct stat st;
+    int dir_fd;
+    int err;
+
+    dir_fd = open(HNS5_BMU_OWNER_LOCK_DIR,
+                  O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir_fd < 0 && errno == ENOENT) {
+        if (mkdir(HNS5_BMU_OWNER_LOCK_DIR, 0700) != 0 && errno != EEXIST) {
+            err = errno;
+            RTE_LOG(ERR, PMD, "[hns5_bmu] create owner lock dir %s failed: %s\n",
+                    HNS5_BMU_OWNER_LOCK_DIR, strerror(err));
+            return -err;
+        }
+        dir_fd = open(HNS5_BMU_OWNER_LOCK_DIR,
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    }
+    if (dir_fd < 0) {
+        err = errno;
+        RTE_LOG(ERR, PMD, "[hns5_bmu] open owner lock dir %s failed: %s\n",
+                HNS5_BMU_OWNER_LOCK_DIR, strerror(err));
+        return -err;
+    }
+    if (fstat(dir_fd, &st) != 0) {
+        err = errno;
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] stat owner lock dir %s failed: %s\n",
+                HNS5_BMU_OWNER_LOCK_DIR, strerror(err));
+        return -err;
+    }
+    if (!S_ISDIR(st.st_mode) ||
+        (st.st_uid != 0 && st.st_uid != geteuid()) ||
+        (st.st_mode & 0077) != 0) {
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] owner lock dir %s is unsafe "
+                "(uid=%u mode=%04o, expect uid=0 or euid=%u and no group/other permissions)\n",
+                HNS5_BMU_OWNER_LOCK_DIR, (unsigned int)st.st_uid,
+                (unsigned int)(st.st_mode & 0777), (unsigned int)geteuid());
+        return -EACCES;
+    }
+    return dir_fd;
+}
+
+static int hns5_bmu_owner_lock_acquire_locked(void)
+{
+    struct stat st, named;
+    int dir_fd;
+    int fd;
+    int err;
+
+    dir_fd = hns5_bmu_owner_lock_dir_open();
+    if (dir_fd < 0)
+        return dir_fd;
+
+    fd = openat(dir_fd, HNS5_BMU_OWNER_LOCK_NAME,
+                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        err = errno;
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] open owner lock %s failed: %s\n",
+                HNS5_BMU_OWNER_LOCK_PATH, strerror(err));
+        return -err;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        err = errno;
+        (void)close(fd);
+        (void)close(dir_fd);
+        if (err == EWOULDBLOCK) {
+            RTE_LOG(ERR, PMD, "[hns5_bmu] BMU VF0 is already owned by "
+                    "another process (%s)\n", HNS5_BMU_OWNER_LOCK_PATH);
+            return -EBUSY;
+        }
+        RTE_LOG(ERR, PMD, "[hns5_bmu] lock %s failed: %s\n",
+                HNS5_BMU_OWNER_LOCK_PATH, strerror(err));
+        return -err;
+    }
+    if (fstat(fd, &st) != 0) {
+        err = errno;
+        (void)close(fd);
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] stat owner lock %s failed: %s\n",
+                HNS5_BMU_OWNER_LOCK_PATH, strerror(err));
+        return -err;
+    }
+    if (!S_ISREG(st.st_mode) ||
+        (st.st_uid != 0 && st.st_uid != geteuid()) ||
+        st.st_nlink != 1 ||
+        (st.st_mode & 0077) != 0) {
+        (void)close(fd);
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] owner lock %s has unsafe "
+                "owner/perms (uid=%u mode=%04o nlink=%lu, expect uid=0 or euid=%u and no group/other permissions)\n",
+                HNS5_BMU_OWNER_LOCK_PATH, (unsigned int)st.st_uid,
+                (unsigned int)(st.st_mode & 0777),
+                (unsigned long)st.st_nlink, (unsigned int)geteuid());
+        return -EACCES;
+    }
+    if (fstatat(dir_fd, HNS5_BMU_OWNER_LOCK_NAME, &named,
+                AT_SYMLINK_NOFOLLOW) != 0) {
+        err = errno;
+        (void)close(fd);
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] lstat owner lock %s failed: %s\n",
+                HNS5_BMU_OWNER_LOCK_PATH, strerror(err));
+        return -err;
+    }
+    if (!S_ISREG(named.st_mode) || named.st_dev != st.st_dev ||
+        named.st_ino != st.st_ino) {
+        (void)close(fd);
+        (void)close(dir_fd);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] owner lock %s was replaced while "
+                "acquiring it\n", HNS5_BMU_OWNER_LOCK_PATH);
+        return -EBUSY;
+    }
+    (void)close(dir_fd);
+
+    g_bmu_owner_lock_fd = fd;
+    RTE_LOG(INFO, PMD, "[hns5_bmu] acquired exclusive BMU VF0 lock %s "
+            "(pid %d)\n", HNS5_BMU_OWNER_LOCK_PATH, getpid());
+    return 0;
+}
+
+int __rte_internal hns5_bmu_owner_get(void)
+{
+    int ret = 0;
+
+    if (pthread_mutex_lock(&g_bmu_owner_lock_mutex) != 0)
+        return -EIO;
+    if (g_bmu_owner_lock_refs == 0) {
+        ret = hns5_bmu_owner_lock_acquire_locked();
+        if (ret != 0)
+            goto unlock;
+    }
+    if (g_bmu_owner_lock_refs == UINT_MAX) {
+        ret = -EOVERFLOW;
+        goto unlock;
+    }
+    g_bmu_owner_lock_refs++;
+unlock:
+    (void)pthread_mutex_unlock(&g_bmu_owner_lock_mutex);
+    return ret;
+}
+
+void __rte_internal hns5_bmu_owner_put(void)
+{
+    if (pthread_mutex_lock(&g_bmu_owner_lock_mutex) != 0)
+        return;
+    if (g_bmu_owner_lock_refs == 0) {
+        (void)pthread_mutex_unlock(&g_bmu_owner_lock_mutex);
+        RTE_LOG(ERR, PMD, "[hns5_bmu] BMU owner lock put without a held "
+                "reference (pid %d)\n", getpid());
+        return;
+    }
+    if (--g_bmu_owner_lock_refs == 0) {
+        g_bmu_owner_hw_inited = false;
+        if (g_bmu_owner_lock_fd >= 0) {
+            (void)close(g_bmu_owner_lock_fd);
+            g_bmu_owner_lock_fd = -1;
+            RTE_LOG(INFO, PMD, "[hns5_bmu] released exclusive BMU VF0 lock %s "
+                    "(pid %d)\n", HNS5_BMU_OWNER_LOCK_PATH, getpid());
+        }
+    }
+    (void)pthread_mutex_unlock(&g_bmu_owner_lock_mutex);
+}
+
+unsigned int __rte_internal hns5_bmu_owner_users(void)
+{
+    unsigned int users;
+
+    if (pthread_mutex_lock(&g_bmu_owner_lock_mutex) != 0)
+        return 0;
+    users = g_bmu_owner_lock_refs;
+    (void)pthread_mutex_unlock(&g_bmu_owner_lock_mutex);
+    return users;
+}
+
+int __rte_internal hns5_bmu_owner_hw_inited(void)
+{
+    int inited;
+
+    if (pthread_mutex_lock(&g_bmu_owner_lock_mutex) != 0)
+        return 0;
+    inited = g_bmu_owner_hw_inited;
+    (void)pthread_mutex_unlock(&g_bmu_owner_lock_mutex);
+    return inited;
+}
+
+void __rte_internal hns5_bmu_owner_mark_hw_inited(void)
+{
+    if (pthread_mutex_lock(&g_bmu_owner_lock_mutex) != 0)
+        return;
+    g_bmu_owner_hw_inited = true;
+    (void)pthread_mutex_unlock(&g_bmu_owner_lock_mutex);
+}
+
+static int hns5_bmu_owner_lock_fail(int err)
+{
+    g_mp_owner_ref_taken = false;
+    hns5_bmu_owner_put();
+    return err;
+}
+
+RTE_FINI(hns5_bmu_owner_lock_fini)
+{
+    if (!g_mp_owner_ref_taken)
+        return;
+    g_mp_owner_ref_taken = false;
+    hns5_bmu_owner_put();
+}
+
 static int hns5_bmu_create_pool(struct rte_mempool *mp)
 {
     int ret;
@@ -575,57 +769,56 @@ static int hns5_bmu_create_pool(struct rte_mempool *mp)
     int vf_devid;
     struct hns5_mp_bmu_dev *dev = &g_mp_bmu_dev;
 
-    if (dev->bmu_module_inited == 0) {
+    if (!g_mp_owner_ref_taken) {
+        ret = hns5_bmu_owner_get();
+        if (ret != 0)
+            return ret;
         pf_devid = hidrv_bmu_get_pf_devid(dev->id.die_id, dev->id.pf_id);
         if (pf_devid < 0) {
             RTE_LOG(ERR, PMD, "[hns5_bmu] hidrv_bmu_get_pf_devid fail %d\n", pf_devid);
-            return E_BMU_GET_DEV_ID_ERR;
+            return hns5_bmu_owner_lock_fail(E_BMU_GET_DEV_ID_ERR);
         }
         dev->pf_devid = pf_devid;
 
-        /*
-         * Re-initialize the BMU like the vendor driver does. Without it the
-         * buffers a previous run left behind (in the BMU free lists and in the
-         * PPE prefetch cache) are never released: the PPE keeps handing them
-         * out for the first packets of this run, and since their memory is
-         * gone every one of them is lost as "unmapped ppe rxd".
-         */
-        if (hns5_bmu_sole_owner()) {
-            ret = hns5_bmu_pf_init(dev);
-            if (ret != 0) {
-                RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_pf_init fail %d\n", ret);
-                return E_BMU_PF_INIT_FAIL;
-            }
-        }
         vf_devid = hidrv_bmu_get_vf_devid(dev->id.die_id, dev->id.pf_id, dev->id.vf_id);
         if (vf_devid < 0) {
             RTE_LOG(ERR, PMD, "[hns5_bmu] hidrv_bmu_get_vf_devid fail %d\n", vf_devid);
-            return E_BMU_GET_DEV_ID_ERR;
+            return hns5_bmu_owner_lock_fail(E_BMU_GET_DEV_ID_ERR);
         }
         dev->vf_devid = vf_devid;
 
-        if (hns5_bmu_sole_owner()) {
+        if (!hns5_bmu_owner_hw_inited()) {
             handle vfhandle;
 
-            /* Reset BMU VF to prevent last run's memory leak affecting this
-             * run (same step as the vendor driver). */
+            /* Re-init BMU like the vendor driver to drop stale buffers that
+             * would otherwise be handed to the PPE as "unmapped ppe rxd". */
+            ret = hns5_bmu_pf_init(dev);
+            if (ret != 0) {
+                RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_pf_init fail %d\n", ret);
+                return hns5_bmu_owner_lock_fail(E_BMU_PF_INIT_FAIL);
+            }
             vfhandle = hns5_mp_get_vf_handle(dev);
             if (vfhandle == NULL) {
                 RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_mp_get_vf_handle fail\n");
-                return E_BMU_GET_HANDLE_FAIL;
+                return hns5_bmu_owner_lock_fail(E_BMU_GET_HANDLE_FAIL);
             }
-            (void)ndrv_bmu_vf_reset(vfhandle);
+            ret = ndrv_bmu_vf_reset(vfhandle);
+            if (ret != 0) {
+                RTE_LOG(ERR, PMD, "[hns5_bmu] ndrv_bmu_vf_reset fail %d\n", ret);
+                return hns5_bmu_owner_lock_fail(E_BMU_VF_INIT_FAIL);
+            }
             ret = hns5_bmu_vf_init(vf_devid);
             if (ret != 0) {
                 RTE_LOG(ERR, PMD, "[hns5_bmu] hns5_bmu_vf_init fail %d\n", ret);
-                return E_BMU_VF_INIT_FAIL;
+                return hns5_bmu_owner_lock_fail(E_BMU_VF_INIT_FAIL);
             }
+            hns5_bmu_owner_mark_hw_inited();
         } else {
-            RTE_LOG(INFO, PMD, "[hns5_bmu] crypto PMD present: leaving BMU "
-                "re-initialization to it\n");
+            RTE_LOG(INFO, PMD, "[hns5_bmu] BMU already initialized in this "
+                "process; skipping PF/VF init\n");
         }
 
-        dev->bmu_module_inited = 1;
+        g_mp_owner_ref_taken = true;
     }
 
     ret = hns5_align_mp_size(mp);

@@ -101,6 +101,7 @@
 9. **xstats 统计口径**：xstats 目前统计的是 **MAC 层**的计数，非以太网端口级统计，数据口径与预期可能不一致。
 10. **非混杂模式下 MAC 地址随机生成**：非混杂模式下 MAC 地址为随机生成，每次启动都会变化，不固定。
 11. **Hairpin模式限制**：Hairpin功能目前仅支持mode 0，即本端口转发。
+12. **单进程互斥与 BMU 复位约束**：net/mempool/crypto 共用 `/run/hns5-bmu/bmu0.owner` 主锁，同一服务器同一时刻仅允许一个进程持有；每个新进程首次使用 BMU 前执行一次 PF/VF reset（crypto 先初始化则 net 建池跳过）。crypto 关闭时若同进程 net/mempool 仍在使用，`defer_reset` 会跳过关闭阶段 reset，推迟到下一个新进程启动时执行；同进程内 crypto 关闭后不能再次 acquire（返回 `-EBUSY`），运行期热插拔 crypto 与多线程并发初始化不属于支持范围。锁目录 `/run/hns5-bmu` 必须由 root 或管理员预创建并 chown 给运行用户、权限 0700，锁文件权限 0600；secondary 进程不参与该跨进程独占保证。
 
 ---
 
@@ -505,7 +506,7 @@ cd dpdk-stable-22.11.11
 ```bash
 ./dpdk-stable-22.11.11/usertools/hns5_clean.sh --status       # 查看 rtemap_* 残留与大页占用
 ./dpdk-stable-22.11.11/usertools/hns5_clean.sh --hugepages    # 只清 EAL 大页文件
-./dpdk-stable-22.11.11/usertools/hns5_clean.sh --full         # 清 lock + pool + DPDK runtime + 大页
+./dpdk-stable-22.11.11/usertools/hns5_clean.sh --full         # 校验锁文件 + 清 pool + DPDK runtime + 大页
 ```
 
 正确性验证材料放在仓库根 `test/`：`hns5_crypto_verify_guide.md` 为验证指南（用例、判据与

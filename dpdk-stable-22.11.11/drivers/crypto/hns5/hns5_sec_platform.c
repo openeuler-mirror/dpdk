@@ -4,8 +4,8 @@
  * SEC PF/VF + POE setup, adapted from the vendor reference sec_platform.c.
  * Brings up POE submit/completion groups, binds the reserved vCPU1 to the
  * completion group, sets the SEC PF/VF into POE mode, and verifies the POE
- * routing. Ownership markers in the common BMU state keep DMA memory from being
- * reused after an uncertain teardown.
+ * routing. The owner lock in the common BMU state serializes processes; each
+ * new owner resets the BMU VF before using it.
  */
 
 #include <dlfcn.h>

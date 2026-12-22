@@ -13,4 +13,6 @@ INTERNAL {
 
 	g_hns5_bmu_addr_trans_tbl;
 	hns5_mp_clean_addr_trans_tbl;
+	hns5_bmu_owner_get;
+	hns5_bmu_owner_put;
 };

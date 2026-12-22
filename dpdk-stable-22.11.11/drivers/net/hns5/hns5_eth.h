@@ -266,6 +266,8 @@ struct hns5_eth_priv {
     uint8_t crc_offload;        /* CRC offload enable: 0 off, 1 on */
     /* poe->ppe queue backpressure / per-queue watermark */
     uint8_t bp_grp;             /* claimed bp_ppe slot, HNS5_POE_BP_SLOT_INVALID if none */
+    /* Whether this port holds one reference to the BMU VF0 owner lock. */
+    uint8_t bmu_owner_ref;
 };
 
 static __rte_always_inline struct hns5_eth_priv *hns5_eth_priv_get(struct rte_eth_dev *dev)

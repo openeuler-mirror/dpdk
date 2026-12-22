@@ -2,9 +2,8 @@
 # Clean up residual hns5 SEC runtime state left by abnormal exits (Ctrl+C, crash).
 #
 # What this cleans:
-#   1. Owner lock files: the current one, plus the path used by the
-#      vendor OpenSSL engine reference (see LEGACY_LOCK below - it must
-#      match that engine verbatim or the cross-check stops working)
+#   1. Owner lock file: the lock file itself is never unlinked or modified;
+#      cleanup only checks that no live process holds its flock.
 #   2. HugeTLB pool files (default /mnt/huge32m/hns5-engine.pool, or HNS5_ENGINE_POOL_FILE)
 #   3. Optional: DPDK runtime state (--full flag: /var/run/dpdk/rte/*)
 #   4. Optional: EAL hugepage files (--hugepages flag, or via --full):
@@ -15,18 +14,16 @@
 # Usage:
 #   ./hns5_clean.sh              # show current state (READ-ONLY, the default)
 #   ./hns5_clean.sh --status     # same as above
-#   ./hns5_clean.sh --clean      # remove hns5 locks and the pool file
+#   ./hns5_clean.sh --clean      # remove the pool file (lock file kept)
 #   ./hns5_clean.sh --hugepages  # the above + EAL hugepage files (rtemap_*)
 #   ./hns5_clean.sh --full       # the above + DPDK runtime state
 #
-# Removing the pool file and the locks destroys the recovery marker that the
-# driver writes when a teardown did not complete, so it is never the default:
-# the marker is what stops a later process from reusing live DMA memory.
+# Removing the pool file forces a fresh pool next run, so it is never the default;
+# cleaning refuses while the owner lock is held and keeps the lock file inode.
 
 set -euo pipefail
 
-OWNER_LOCK="/run/lock/hns5-bmu0.owner"
-LEGACY_LOCK="/run/lock/hi1231-bmu0.owner"
+OWNER_LOCK="/run/hns5-bmu/bmu0.owner"
 DEFAULT_POOL="/mnt/huge32m/hns5-engine.pool"
 POOL_FILE="${HNS5_ENGINE_POOL_FILE:-$DEFAULT_POOL}"
 DPDK_RUNTIME="/var/run/dpdk/rte"
@@ -37,7 +34,7 @@ warn() { echo "[hns5-clean] WARNING: $*" >&2; }
 
 show_status() {
     log "=== current state ==="
-    for f in "$OWNER_LOCK" "$LEGACY_LOCK" "$POOL_FILE"; do
+    for f in "$OWNER_LOCK" "$POOL_FILE"; do
         if [ -e "$f" ]; then
             local sz
             sz=$(stat -c%s "$f" 2>/dev/null || echo "?")
@@ -73,19 +70,21 @@ show_status() {
 do_clean() {
     log "cleaning hns5 residual state..."
     local cleaned=0
-    local marker=""
+    local owner_locked=0
 
+    # Hold the flock for the whole cleanup so no driver starts during removal;
+    # the lock file stays on disk (unlinking it splits the lock across inodes).
     if [ -e "$OWNER_LOCK" ]; then
-        marker=$(head -c 64 "$OWNER_LOCK" 2>/dev/null || true)
-    fi
-
-    for f in "$OWNER_LOCK" "$LEGACY_LOCK"; do
-        if [ -e "$f" ]; then
-            rm -f "$f"
-            log "  removed $f"
-            cleaned=1
+        exec 9<>"$OWNER_LOCK"
+        if ! flock -n 9; then
+            warn "$OWNER_LOCK is held by a live process; refusing to clean"
+            warn "stop the running hns5 process first"
+            exec 9>&-
+            exit 1
         fi
-    done
+        owner_locked=1
+        log "  $OWNER_LOCK not held (lock file kept)"
+    fi
 
     # pool file
     local pool_dir
@@ -124,15 +123,9 @@ do_clean() {
         fi
     fi
 
-    case "$marker" in
-        *NEEDS_BSP_RESET*)
-            warn "the owner lock carried a NEEDS_BSP_RESET marker: the BMU was" \
-                 "left configured by an abnormal exit."
-            warn "deleting the lock does NOT reset the hardware. Run the BSP" \
-                 "reset flow (BMU unsetup/reset/setup) or reboot the board" \
-                 "before starting anything that touches the SEC/BMU again."
-            ;;
-    esac
+    if [ "$owner_locked" = 1 ]; then
+        exec 9>&-
+    fi
 
     if [ "$cleaned" = 1 ]; then
         log "done: residual state cleaned"

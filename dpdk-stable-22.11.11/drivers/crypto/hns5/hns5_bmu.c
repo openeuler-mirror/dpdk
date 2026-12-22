@@ -4,10 +4,8 @@
  * HugeTLB pool and BMU ownership, adapted from the vendor SEC reference engine. A
  * single process owns a 32 MiB file-backed HugeTLB pool (whose physical
  * address is read from /proc/self/pagemap) and drives the BMU VF that hands
- * out DMA buffers from it. Owner lock + recovery markers preserve DMA
- * ownership: once hardware has been touched, the pool is retained unless every
- * teardown and reset step completes, so a later process can never reuse live
- * DMA memory.
+ * out DMA buffers from it. The owner lock serializes processes; each new
+ * owner resets the BMU VF before using it.
  */
 
 #ifndef _GNU_SOURCE
@@ -25,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -34,7 +31,11 @@
 #include <unistd.h>
 
 #include <rte_common.h>
+#include <rte_memzone.h>
+#include <rte_mempool.h>
+#include <rte_rwlock.h>
 
+#include "hns5_mempool.h"
 #include "hidrv_bmu_vf_api.h"
 #include "hidrv_bmu_pf_api.h"
 #include "hidrv_udev.h"
@@ -44,15 +45,6 @@
 
 #define HNS5_POOL_ENV          "HNS5_ENGINE_POOL_FILE"
 #define HNS5_DEFAULT_POOL_FILE "/mnt/huge32m/hns5-engine.pool"
-#define HNS5_OWNER_LOCK_PATH   "/run/lock/hns5-bmu0.owner"
-/*
- * The vendor OpenSSL engine reference claims BMU ownership under a fixed lock
- * path whose name embeds its SoC. This string must stay verbatim:
- * legacy_owner_check() can only see that holder if it opens the very same
- * file, so renaming it silently drops mutual exclusion with the vendor engine.
- * Do not "clean up" this path.
- */
-#define HNS5_LEGACY_LOCK_PATH  "/run/lock/hi1231-bmu0.owner"
 #define HUGETLBFS_MAGIC        0x958458f6UL
 #define HUGE_DIR               "/sys/kernel/mm/hugepages/hugepages-32768kB"
 /*
@@ -622,22 +614,6 @@ fail:
 /* ---------------------------------------------------------------- pool */
 
 static int
-legacy_owner_check(void)
-{
-	struct stat st;
-	int fd = open(HNS5_LEGACY_LOCK_PATH, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-	int rc = 0;
-
-	if (fd < 0)
-		return (errno == ENOENT) ? 0 : -errno;
-	if (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &st) != 0 ||
-	    !S_ISREG(st.st_mode) || st.st_size != 0)
-		rc = -EBUSY;
-	(void)close(fd);
-	return rc;
-}
-
-static int
 system_failure(const char *stage)
 {
 	RTE_SET_USED(stage);
@@ -739,29 +715,9 @@ pool_file_identity(struct hns5_pool *pool)
 	return 0;
 }
 
-int
-hns5_pool_mark_hardware(struct hns5_pool *pool)
-{
-	static const char marker[] =
-		"NEEDS_BSP_RESET: COMMON BMU VF0 PP0/LP0; stages follow\n";
-	ssize_t count;
-	int rc = pool_file_identity(pool);
-
-	if (rc)
-		return rc;
-	count = pwrite(pool->lock_fd, marker, sizeof(marker) - 1, 0);
-	if (count != (ssize_t)(sizeof(marker) - 1))
-		return -EIO;
-	if (fsync(pool->lock_fd) != 0)
-		return system_failure("pool.marker.fsync");
-	pool->touched = true;
-	return 0;
-}
-
 static int
 hns5_pool_open(struct hns5_pool *pool, const char *path)
 {
-	struct stat lock_stat;
 	uint64_t bytes;
 	int rc;
 
@@ -773,48 +729,13 @@ hns5_pool_open(struct hns5_pool *pool, const char *path)
 	memset(pool, 0, sizeof(*pool));
 	pool->bytes = bytes;
 	pool->file_fd = -1;
-	pool->lock_fd = -1;
 	pool->dir_fd = -1;
 	if (path == NULL || *path == '\0')
 		return -EINVAL;
-	rc = legacy_owner_check();
+	rc = hns5_bmu_owner_get();
 	if (rc)
 		return rc;
-	pool->lock_fd = open(HNS5_OWNER_LOCK_PATH,
-			O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-	if (pool->lock_fd < 0)
-		return system_failure("pool.lock.open");
-	if (flock(pool->lock_fd, LOCK_EX | LOCK_NB) != 0) {
-		rc = system_failure("pool.lock.flock");
-		(void)close(pool->lock_fd);
-		pool->lock_fd = -1;
-		return rc;
-	}
-	if (fstat(pool->lock_fd, &lock_stat) != 0) {
-		rc = system_failure("pool.lock.stat");
-		goto fail;
-	}
-	if (!S_ISREG(lock_stat.st_mode)) {
-		rc = -EBUSY;
-		goto fail;
-	}
-	if (lock_stat.st_size != 0) {
-		/*
-		 * A previous run left the "needs BSP reset" marker behind because it
-		 * exited without releasing the BMU (SIGKILL, or an app that closes
-		 * the cryptodev without stopping it). We already hold the exclusive
-		 * lock, so nobody else owns the BMU, and start_bmu() resets the whole
-		 * BMU (VF unsetup + reset + setup) before any transfer. Recover here
-		 * instead of failing with EBUSY and requiring a manual
-		 * hns5_clean.sh run.
-		 */
-		HNS5_LOG(WARNING, "recovering stale BMU marker in %s",
-			 HNS5_OWNER_LOCK_PATH);
-		if (ftruncate(pool->lock_fd, 0) != 0 || fsync(pool->lock_fd) != 0) {
-			rc = system_failure("pool.marker.recover");
-			goto fail;
-		}
-	}
+	pool->owner_acquired = true;
 	/*
 	 * path comes from HNS5_ENGINE_POOL_FILE (or the built-in default). It has
 	 * to be validated before anything in this function touches the
@@ -823,7 +744,7 @@ hns5_pool_open(struct hns5_pool *pool, const char *path)
 	 */
 	rc = validate_pool_path(path);
 	if (rc != 0)
-		return rc;
+		goto fail;
 	pool->path = strdup(path);
 	if (pool->path == NULL) {
 		rc = -ENOMEM;
@@ -910,10 +831,6 @@ fail:
 		(void)close(pool->dir_fd);
 		pool->dir_fd = -1;
 	}
-	if (pool->lock_fd >= 0) {
-		(void)close(pool->lock_fd);
-		pool->lock_fd = -1;
-	}
 	return rc;
 }
 
@@ -922,10 +839,6 @@ hns5_pool_close(struct hns5_pool *pool)
 {
 	int rc = 0;
 
-	if (pool->touched && !pool->recovered) {
-		HNS5_LOG(ERR, "pool retained with recovery marker; BSP reset required");
-		return -EIO;
-	}
 	if (pool->va != NULL && munmap(pool->va, pool->bytes) != 0)
 		rc = system_failure("pool.munmap");
 	/*
@@ -942,20 +855,15 @@ hns5_pool_close(struct hns5_pool *pool)
 		rc = system_failure("pool.file.close");
 	if (pool->dir_fd >= 0 && close(pool->dir_fd) != 0 && !rc)
 		rc = system_failure("pool.directory.close");
-	if (rc == 0 && pool->recovered && pool->lock_fd >= 0) {
-		if (ftruncate(pool->lock_fd, 0) != 0)
-			rc = system_failure("pool.marker.clear");
-		else if (fsync(pool->lock_fd) != 0)
-			rc = system_failure("pool.marker.sync");
-	}
-	if (pool->lock_fd >= 0 && close(pool->lock_fd) != 0 && !rc)
-		rc = system_failure("pool.lock.close");
 	free(pool->path);
 	pool->path = NULL;
 	pool->va = NULL;
 	pool->file_fd = -1;
-	pool->lock_fd = -1;
 	pool->dir_fd = -1;
+	if (pool->owner_acquired) {
+		pool->owner_acquired = false;
+		hns5_bmu_owner_put();
+	}
 	return rc;
 }
 
@@ -1069,6 +977,12 @@ static int
 start_bmu(struct hns5_bmu *r)
 {
 	struct hidrv_bmu_vf_cfg cfg = { .endian = HIDRV_BMU_VF_ENDIAN_LITTLE };
+	/* Only run the global PF/VF reset while net/mempool has not inited BMU. */
+	if (hns5_bmu_owner_hw_inited()) {
+		HNS5_LOG(ERR, "start_bmu: hns5 BMU is already initialized in "
+			 "this process; refusing BMU VF0 reset\n");
+		return -EBUSY;
+	}
 	if (r->pool.bytes - HNS5_QUEUE_RESERVE_BYTES > UINT32_MAX) {
 		HNS5_LOG(ERR, "start_bmu: data region %llu B does not fit the "
 			 "u32 size field of hidrv_bmu_pp_cfg\n",
@@ -1162,10 +1076,6 @@ start_bmu(struct hns5_bmu *r)
 	r->bmu_vf = hidrv_bmu_get_vf_devid(0, 0, 0);
 	if (r->bmu_vf < 0) {
 		HNS5_LOG(ERR, "start_bmu: get_vf_devid failed (%d)\n", r->bmu_vf);
-		return -EIO;
-	}
-	if (hns5_pool_mark_hardware(&r->pool)) {
-		HNS5_LOG(ERR, "start_bmu: mark_hardware failed\n");
 		return -EIO;
 	}
 	if (hidrv_bmu_vf_unsetup((unsigned)r->bmu_vf)) {
@@ -1270,6 +1180,7 @@ start_bmu(struct hns5_bmu *r)
 			 "disagrees with the registered physical address\n");
 		return -EIO;
 	}
+	hns5_bmu_owner_mark_hw_inited();
 	return 0;
 }
 
@@ -1296,6 +1207,13 @@ hns5_bmu_acquire(struct hns5_bmu **out, const char *path,
 		}
 		goto done;
 	}
+	/* Refuse to join a BMU that net/mempool has already initialized. */
+	if (hns5_bmu_owner_hw_inited()) {
+		HNS5_LOG(ERR, "BMU VF0 is already initialized in this process; "
+			 "refusing crypto initialization\n");
+		rc = -EBUSY;
+		goto done;
+	}
 	rc = hns5_config_pool(configured, sizeof(configured));
 	if (rc)
 		goto done;
@@ -1316,30 +1234,16 @@ hns5_bmu_acquire(struct hns5_bmu **out, const char *path,
 	r->pool.bytes = pool_bytes ? pool_bytes : HNS5_POOL_BYTES_DEFAULT;
 	rc = hns5_pool_open(&r->pool, path);
 	if (rc) {
-		if (r->pool.touched) {
-			hns5_bmu_poison(r, "partial common initialization");
-			hns5_pool_close(&r->pool);
-			shared = r;
-			process_pid = getpid();
-		} else {
-			hns5_pool_close(&r->pool);
-			pthread_mutex_destroy(&r->queue_lock);
-			free(r);
-		}
+		hns5_pool_close(&r->pool);
+		pthread_mutex_destroy(&r->queue_lock);
+		free(r);
 		goto done;
 	}
 	rc = start_bmu(r);
 	if (rc) {
-		if (r->pool.touched) {
-			hns5_bmu_poison(r, "partial common initialization");
-			hns5_pool_close(&r->pool);
-			shared = r;
-			process_pid = getpid();
-		} else {
-			hns5_pool_close(&r->pool);
-			pthread_mutex_destroy(&r->queue_lock);
-			free(r);
-		}
+		hns5_pool_close(&r->pool);
+		pthread_mutex_destroy(&r->queue_lock);
+		free(r);
 		goto done;
 	}
 	shared = r;
@@ -1354,6 +1258,7 @@ done:
 int
 hns5_bmu_release(struct hns5_bmu *r)
 {
+	bool defer_reset = false;
 	int rc = 0;
 
 	/* Only the pointer comparison happens outside the lock: callers may hold
@@ -1382,14 +1287,21 @@ hns5_bmu_release(struct hns5_bmu *r)
 	}
 	if (HNS5_BMU_POISONED(r))
 		rc = -EIO;
-	if (!rc && hidrv_bmu_vf_unsetup((unsigned)r->bmu_vf))
-		rc = -EIO;
-	if (!rc)
-		rc = hns5_bmu_reset();
-	if (!rc)
-		r->pool.recovered = true;
-	else
-		hns5_bmu_poison(r, "common close/reset incomplete");
+	if (rc == 0 && hns5_bmu_owner_users() > 1) {
+		/* net/mempool still uses BMU VF0: defer reset to the next process
+		 * start and keep hw_inited so crypto cannot be re-acquired here. */
+		HNS5_LOG(WARNING, "deferring BMU VF0 reset: other in-process "
+			 "BMU users are active; reset will run on next process start");
+		defer_reset = true;
+	}
+	if (!defer_reset) {
+		if (!rc && hidrv_bmu_vf_unsetup((unsigned)r->bmu_vf))
+			rc = -EIO;
+		if (!rc)
+			rc = hns5_bmu_reset();
+		if (rc)
+			hns5_bmu_poison(r, "common close/reset incomplete");
+	}
 	if (hns5_pool_close(&r->pool) != 0)
 		rc = -EIO;
 	pthread_mutex_unlock(&r->queue_lock);
@@ -1410,10 +1322,8 @@ done:
  * Apps such as examples/l2fwd-crypto call rte_cryptodev_close() on a device
  * that was never stopped; libcryptodev rejects that ("Device must be stopped
  * before closing"), so hns5_dev_close() - and therefore
- * hns5_bmu_release() - never run. The BMU pool file and the "needs BSP
- * reset" marker then survive the process, and the next start used to need a
- * manual hns5_clean.sh. Release whatever is still held here so that a normal
- * exit leaves nothing behind.
+ * hns5_bmu_release() - never run. Release what is still held at exit so the
+ * lock is released before the next start.
  */
 RTE_FINI(hns5_bmu_exit_release)
 {
