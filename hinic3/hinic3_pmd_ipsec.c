@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <rte_bus_pci.h>
+#include <rte_byteorder.h>
 #include <rte_common.h>
 #include <rte_crypto_sym.h>
 #include <rte_eal.h>
@@ -34,8 +35,10 @@
 #include "hinic3_pmd_ethdev.h"
 #include "hinic3_pmd_ipsec.h"
 
-/* hisec only supports transport mode with a 64 bit ICV. */
-#define HINIC3_IPSEC_DEFAULT_ICV_BITS	64
+/* Supported ICV (-z) digest lengths in bytes (64/96/128 bits). */
+#define HINIC3_IPSEC_ICV_BYTES_64	8
+#define HINIC3_IPSEC_ICV_BYTES_96	12
+#define HINIC3_IPSEC_ICV_BYTES_128	16
 
 static inline uint16_t
 hinic3_ipsec_bit_len(uint16_t byte_len)
@@ -61,6 +64,8 @@ static int
 hinic3_ipsec_fill_aead(struct hinic3_ipsec_enc_info *enc,
 		       const struct rte_crypto_aead_xform *aead)
 {
+	uint16_t icv_bits;
+
 	switch (aead->algo) {
 	case RTE_CRYPTO_AEAD_AES_GCM:
 		enc->alg_standard = HINIC3_IPSEC_ALG_STANDARD_AES;
@@ -87,20 +92,24 @@ hinic3_ipsec_fill_aead(struct hinic3_ipsec_enc_info *enc,
 	hinic3_ipsec_copy_key(enc->cipher_key, sizeof(enc->cipher_key),
 			      aead->key.data, aead->key.length);
 	/*
-	 * hisec defaults to a 64 bit ICV (hinicadmdfx5 ipsec -z 64) and the
-	 * hardware only supports this value.  Reject any other digest length
-	 * instead of silently replacing the application's configuration.
+	 * ICV length comes from the AEAD digest length, i.e. the -z parameter
+	 * of hinicadmdfx5.  Only 64/96/128 bit ICVs are supported.
+	 * Validate the byte length before converting to bits so oversized
+	 * values cannot be truncated by hinic3_ipsec_bit_len().
 	 */
-	if (aead->digest_length != HINIC3_IPSEC_DEFAULT_ICV_BITS / 8) {
+	if (aead->digest_length != HINIC3_IPSEC_ICV_BYTES_64 &&
+	    aead->digest_length != HINIC3_IPSEC_ICV_BYTES_96 &&
+	    aead->digest_length != HINIC3_IPSEC_ICV_BYTES_128) {
 		PMD_DRV_LOG(ERR,
-			    "Unsupported ICV length: %u bytes, only %u bits are supported",
-			    (unsigned)aead->digest_length,
-			    HINIC3_IPSEC_DEFAULT_ICV_BITS);
+			    "Unsupported ICV length: %u bytes, only 8/12/16 bytes are supported",
+			    aead->digest_length);
 		return -ENOTSUP;
 	}
 
-	enc->auth_trunc_len = HINIC3_IPSEC_DEFAULT_ICV_BITS;
-	enc->icv_mac_len = HINIC3_IPSEC_DEFAULT_ICV_BITS;
+	icv_bits = hinic3_ipsec_bit_len(aead->digest_length);
+
+	enc->auth_trunc_len = icv_bits;
+	enc->icv_mac_len = icv_bits;
 
 	return 0;
 }
@@ -206,7 +215,16 @@ hinic3_ipsec_build_sa_cmd(struct hinic3_ipsec_sa_cmd *sa,
 	enc->flag = ipsec->options.esn ? 1 : 0;
 	enc->replaywindow = (uint16_t)ipsec->replay_win_sz;
 	enc->out_ip_type = sa->iptype;
-	enc->salt = ipsec->salt;
+	/*
+	 * The hinicadmdfx5 tool parses -s as a big-endian hex byte string, so
+	 * the value stored in the command struct is the byte-swapped form of
+	 * the salt the application sees (e.g. real 0x117e050a -> 0x0a057e11).
+	 * The kernel then converts the field with cpu_to_be32() before the
+	 * hardware command is emitted.  Reproduce that here, otherwise the
+	 * salt that reaches the NIC is the byte reverse of the tool's and an
+	 * SA installed from DPDK cannot interoperate with the kernel tool.
+	 */
+	enc->salt = rte_cpu_to_be_32(ipsec->salt);
 	enc->hard_antireplay_en = 0;
 
 	ret = hinic3_ipsec_fill_crypto(enc, conf->crypto_xform);

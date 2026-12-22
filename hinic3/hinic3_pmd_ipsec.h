@@ -70,7 +70,8 @@ enum hinic3_ipsec_alg_type {
 /* enum algo_name_type */
 enum hinic3_ipsec_algo_name {
 	HINIC3_IPSEC_ALG_RFC4106_GCM_AES = 0,
-	HINIC3_IPSEC_ALG_SM4_GCM,
+	HINIC3_IPSEC_ALG_SM4_GCM = 8,
+	ALG_TYPE_MAX,
 };
 
 /* enum alg_standard_type */
