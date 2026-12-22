@@ -1016,16 +1016,22 @@ hns5_sec_qp_counters_dump(struct hns5_sec_runtime *r)
 		return;
 	for (i = 0; i < priv->nb_used_qps; i++) {
 		struct hns5_qp *qp = priv->qps[i];
+		uint64_t enq_err, deq_err;
 
 		if (qp == NULL || qp->sec != r)
 			continue;
-		if (qp->cache_hits == 0 && qp->cap_hits == 0)
+		enq_err = hns5_stat_load(&qp->stats.enqueue_err_count);
+		deq_err = hns5_stat_load(&qp->stats.dequeue_err_count);
+		/* A rejection before the cache is touched leaves both hit
+		 * counters at zero, so the errors must keep the line alive. */
+		if (qp->cache_hits == 0 && qp->cap_hits == 0 &&
+		    enq_err == 0 && deq_err == 0)
 			continue;
 		HNS5_LOG(NOTICE, "qp %u (channel %u): cache hits=%" PRIu64
 			 ", in-flight cap reached=%" PRIu64 " time(s)"
-			 ", dequeue errors=%" PRIu64 "\n",
+			 ", enqueue errors=%" PRIu64 ", dequeue errors=%" PRIu64 "\n",
 			 i, r->chan_index, qp->cache_hits, qp->cap_hits,
-			 hns5_stat_load(&qp->stats.dequeue_err_count));
+			 enq_err, deq_err);
 	}
 }
 

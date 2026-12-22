@@ -548,6 +548,13 @@ struct hns5_qp {
 	 */
 	uint64_t cache_hits;	/* segment served from the local cache */
 	uint64_t cap_hits;	/* enqueue stopped because in-flight cap */
+	/* Ops rejected before submission (invalid length and the like).
+	 * dequeue reports them as completed so a burst-oriented caller that
+	 * only advances on a non-zero enqueue count does not spin forever. */
+	struct rte_crypto_op **err_ops;
+	uint16_t err_cap;
+	uint16_t err_head;
+	uint16_t err_cnt;
 	bool in_use;		/* this queue pair has work in flight */
 	char name[RTE_CRYPTODEV_NAME_MAX_LEN];
 };

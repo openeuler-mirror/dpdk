@@ -141,6 +141,7 @@ hns5_crypto_free_priv(struct rte_cryptodev *dev)
 			 * while it was still ours.
 			 */
 			rte_free(qp->bl);
+			rte_free(qp->err_ops);
 			rte_free(qp->ring);
 			rte_free(qp);
 			priv->qps[i] = NULL;
@@ -282,6 +283,16 @@ hns5_qp_setup(struct rte_cryptodev *dev, uint16_t qp_id,
 		rte_free(qp);
 		return -ENOMEM;
 	}
+	qp->err_cap = qp->depth > HNS5_SEC_BACKLOG ?
+		      qp->depth : HNS5_SEC_BACKLOG;
+	qp->err_ops = rte_zmalloc_socket("hns5 err ops",
+					 sizeof(*qp->err_ops) * qp->err_cap,
+					 0, socket_id);
+	if (qp->err_ops == NULL) {
+		rte_free(qp->ring);
+		rte_free(qp);
+		return -ENOMEM;
+	}
 
 	qp->id = qp_id;
 	/* qp->max_inflight is set above from desc-nb / pool cap. */
@@ -299,6 +310,7 @@ hns5_qp_setup(struct rte_cryptodev *dev, uint16_t qp_id,
 			HNS5_LOG(ERR, "qp %u: cannot allocate the backlog",
 				 qp_id);
 			rte_free(qp->ring);
+			rte_free(qp->err_ops);
 			rte_free(qp);
 			return -ENOMEM;
 		}
@@ -334,6 +346,8 @@ hns5_qp_release(struct rte_cryptodev *dev, uint16_t qp_id)
 	 */
 	rte_free(qp->bl);
 	qp->bl = NULL;
+	rte_free(qp->err_ops);
+	qp->err_ops = NULL;
 	rte_free(qp->ring);
 	rte_free(qp);
 	priv->qps[qp_id] = NULL;
