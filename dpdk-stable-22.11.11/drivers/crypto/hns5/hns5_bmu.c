@@ -38,6 +38,7 @@
 #include "hidrv_bmu_vf_api.h"
 #include "hidrv_bmu_pf_api.h"
 #include "hidrv_udev.h"
+#include "hidrv_dev.h"
 #include "hidrv_eth_api.h"
 #include "ndrv_bmu_vf_api.h"
 
@@ -54,6 +55,16 @@
 #define HNS5_LEGACY_LOCK_PATH  "/run/lock/hi1231-bmu0.owner"
 #define HUGETLBFS_MAGIC        0x958458f6UL
 #define HUGE_DIR               "/sys/kernel/mm/hugepages/hugepages-32768kB"
+/*
+ * /proc/self/pagemap entry layout (kernel Documentation/admin-guide/mm/pagemap.rst
+ * and fs/proc/task_mmu.c): bits 0-54 hold the page frame number when present,
+ * bit 61 marks a file-page or shared-anon page, bit 62 marks a swapped-out page,
+ * bit 63 marks the page present. Only the PFN and the present bit are used here:
+ * a present page is never swapped, and hugetlbfs is file-backed so bit 61 is set
+ * for the pool itself and cannot serve as a filter.
+ */
+#define HNS5_PAGEMAP_PFN_MASK    ((UINT64_C(1) << 55) - 1)
+#define HNS5_PAGEMAP_PRESENT     (UINT64_C(1) << 63)
 
 /* ---------------------------------------------------------------- config */
 
@@ -162,7 +173,7 @@ read_availability(int directory, uint64_t *total, uint64_t *free_pages,
 }
 
 static int
-hns5_hugepage_reserve(void)
+hns5_hugepage_reserve(uint64_t need_pages)
 {
 	uint64_t total = 0, free_pages = 0, reserved = 0;
 	int directory = open(HUGE_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -171,13 +182,20 @@ hns5_hugepage_reserve(void)
 	if (directory < 0)
 		return prep_error("hugepages.support", HUGE_DIR);
 	rc = read_availability(directory, &total, &free_pages, &reserved);
-	if (rc || free_pages > reserved)
+	if (rc)
 		goto out;
-	if (total == UINT64_MAX) {
+	/* Reserved pages are already promised to other mappings. */
+	uint64_t available = (free_pages > reserved) ? free_pages - reserved : 0;
+
+	if (available >= need_pages)
+		goto out;
+	uint64_t missing = need_pages - available;
+
+	if (total > UINT64_MAX - missing) {
 		rc = -EOVERFLOW;
 		goto out;
 	}
-	uint64_t target = total + 1;
+	uint64_t target = total + missing;
 	char text[32];
 	int length = snprintf(text, sizeof(text), "%" PRIu64 "\n", target);
 	int fd;
@@ -657,7 +675,9 @@ map_pool(struct hns5_pool *pool, bool reuse)
 	 * file (that is exactly the point of reusing it).
 	 */
 	if (!reuse) {
-		if (hns5_hugepage_reserve())
+		if (hns5_hugepage_reserve((pool->bytes +
+					  HNS5_HUGE_BLOCK_BYTES - 1U) /
+					 HNS5_HUGE_BLOCK_BYTES))
 			return -EIO;
 		if (fallocate(pool->file_fd, 0, 0, (off_t)pool->bytes) != 0)
 			return system_failure("pool.fallocate");
@@ -682,16 +702,22 @@ map_pool(struct hns5_pool *pool, bool reuse)
 	(void)close(pagemap_fd);
 	if (count != (ssize_t)sizeof(pagemap_entry))
 		return (count < 0) ? -saved_errno : -EIO;
-	pfn = pagemap_entry & ((UINT64_C(1) << 55) - 1);
-	if ((pagemap_entry & (UINT64_C(1) << 63)) == 0 ||
-	    (pagemap_entry & (UINT64_C(1) << 62)) != 0 || pfn == 0)
+	/*
+	 * The mapping was verified to be hugetlbfs above (HUGETLBFS_MAGIC), so
+	 * the PFN describes a huge page the BMU can consume. Only the present
+	 * bit and a non-zero PFN are checked: a present page is never swapped,
+	 * and the file-page bit is set for hugetlbfs too, so neither of the
+	 * upper bits can distinguish a foreign mapping here.
+	 */
+	pfn = pagemap_entry & HNS5_PAGEMAP_PFN_MASK;
+	if ((pagemap_entry & HNS5_PAGEMAP_PRESENT) == 0 || pfn == 0)
 		return -EACCES;
 	if (pfn > UINT64_MAX / (uint64_t)page_size)
 		return -EOVERFLOW;
 	pool->pa = pfn * (uint64_t)page_size +
 		   (uintptr_t)pool->va % (uint64_t)page_size;
 	if (pool->pa % HNS5_HUGE_BLOCK_BYTES != 0 ||
-	    pool->pa > (UINT64_C(1) << 48) - pool->bytes)
+	    pool->pa > (UINT64_C(1) << HNS5_BMU_PA_BITS) - pool->bytes)
 		return -EINVAL;
 	return 0;
 }
@@ -999,6 +1025,46 @@ hns5_bmu_poison(struct hns5_bmu *r, const char *reason)
 	HNS5_BMU_SET_POISONED(r);
 }
 
+/*
+ * Translate a VA inside the pool mapping to its physical address. The range is
+ * checked against the mapping the caller registered: pagemap alone cannot tell
+ * a huge page from any other present page, so translating an address outside
+ * the pool would hand the BMU a physical address it must not DMA to.
+ */
+static int
+hns5_va_to_pa(uint64_t va, uint64_t base, uint64_t bytes, uint64_t *pa)
+{
+	long page_size = sysconf(_SC_PAGESIZE);
+	uint64_t entry = 0;
+	uint64_t off;
+	uint64_t pfn;
+	int fd;
+	ssize_t n;
+	int saved;
+
+	if (page_size <= 0 || pa == NULL)
+		return -EINVAL;
+	if (va < base || va - base >= bytes)
+		return -EINVAL;
+	off = (va / (uint64_t)page_size) * sizeof(entry);
+	fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	n = pread(fd, &entry, sizeof(entry), (off_t)off);
+	saved = errno;
+	(void)close(fd);
+	if (n != (ssize_t)sizeof(entry))
+		return (n < 0) ? -saved : -EIO;
+	/* See map_pool(): only the present bit and the PFN are meaningful here. */
+	pfn = entry & HNS5_PAGEMAP_PFN_MASK;
+	if ((entry & HNS5_PAGEMAP_PRESENT) == 0 || pfn == 0)
+		return -EACCES;
+	if (pfn > UINT64_MAX / (uint64_t)page_size)
+		return -EOVERFLOW;
+	*pa = pfn * (uint64_t)page_size + (va % (uint64_t)page_size);
+	return 0;
+}
+
 static int
 start_bmu(struct hns5_bmu *r)
 {
@@ -1015,12 +1081,26 @@ start_bmu(struct hns5_bmu *r)
 		.addr = (unsigned char *)r->pool.va + HNS5_QUEUE_RESERVE_BYTES,
 		.size = (uint32_t)(r->pool.bytes - HNS5_QUEUE_RESERVE_BYTES)
 	};
+	/*
+	 * The logical pool may only occupy the blocks the data region actually
+	 * spans. Deriving this keeps min/max in step with pp.size above: a fixed
+	 * count would either leave a larger pool_mb unusable or demand blocks a
+	 * smaller pool does not have.
+	 */
+	uint32_t blocks = (uint32_t)((r->pool.bytes - HNS5_QUEUE_RESERVE_BYTES) /
+				     HNS5_BMU_BLOCK_BYTES);
+
+	if (blocks == 0U || blocks > HNS5_BMU_BLOCK_MAX) {
+		HNS5_LOG(ERR, "start_bmu: data region spans %u blocks, outside "
+			 "1..%u - adjust pool_mb", blocks, HNS5_BMU_BLOCK_MAX);
+		return -EINVAL;
+	}
 	struct hidrv_bmu_hard_mng_lp_cfg lp = {
 		.buffer_size = HNS5_BUFFER_BYTES,
 		.buffer_max = 0xffffff,
 		.buffer_min = 0xffffff,
-		.max_block_num = HNS5_BMU_BLOCKS,
-		.min_block_num = HNS5_BMU_BLOCKS
+		.max_block_num = blocks,
+		.min_block_num = blocks
 	};
 	int eth = hidrv_eth_get_devid(0, 0);
 	int pf_devid;
@@ -1031,9 +1111,9 @@ start_bmu(struct hns5_bmu *r)
 	 * design and publishing it would describe this board's memory map. */
 	HNS5_LOG(NOTICE, "SEC pool: size=%uMB (buffers %uMB, "
 		 "queue reserve %uMB, buffer %uB)\n",
-		 (unsigned int)(r->pool.bytes >> 20),
-		 (unsigned int)((r->pool.bytes - HNS5_QUEUE_RESERVE_BYTES) >> 20),
-		 HNS5_QUEUE_RESERVE_BYTES >> 20, HNS5_BUFFER_BYTES);
+		 (unsigned int)(r->pool.bytes >> HNS5_MIB_SHIFT),
+		 (unsigned int)((r->pool.bytes - HNS5_QUEUE_RESERVE_BYTES) >> HNS5_MIB_SHIFT),
+		 HNS5_QUEUE_RESERVE_BYTES >> HNS5_MIB_SHIFT, HNS5_BUFFER_BYTES);
 
 	if (eth < 0 ||
 	    hidrv_eth_set_init_mode((unsigned)eth, HIDRV_INIT_HARD_MODE, 0))
@@ -1107,12 +1187,82 @@ start_bmu(struct hns5_bmu *r)
 		HNS5_LOG(ERR, "start_bmu: hidrv_bmu_vf_setup failed\n");
 		return -EIO;
 	}
-	if (hidrv_bmu_init_pp((unsigned)r->bmu_vf, 0, &pp)) {
-		HNS5_LOG(ERR, "start_bmu: init_pp(0) failed (size=%u)\n", pp.size);
-		return -EIO;
+	/*
+	 * Register the pool in 32 MiB chunks. A single init_pp() over the
+	 * whole region assumes the hugetlbfs pages are physically
+	 * contiguous, which is not guaranteed: a large pool then fails
+	 * (rc -18) and the whole PMD cannot start. init_pp() replaces the
+	 * block list with the first chunk, add_vpp_blk() appends the rest,
+	 * so each chunk only has to be contiguous within one hugepage.
+	 * Base the chunk boundaries on the hugepage base, not on the data
+	 * start (data begins HNS5_QUEUE_RESERVE_BYTES into the first page).
+	 */
+	{
+		struct hidrv_urm_dev_info vfinfo = { 0 };
+		struct hidrv_urm_res vfreg = { 0 };
+		struct ndrv_bmu_vf_open_cfg open_cfg = { 0 };
+		union hidrv_dev_id vid = { .dev_id = (uint32_t)r->bmu_vf };
+		uint64_t pool_va = (uint64_t)(uintptr_t)r->pool.va;
+		uint64_t data_end = r->pool.bytes;
+		uint64_t cur = HNS5_QUEUE_RESERVE_BYTES;
+		handle vfhandle;
+		bool first = true;
+
+		vfinfo.dev_base_name = "bmu_vf";
+		vfinfo.module_id = URM_BMU;
+		vfinfo.dev_type = HIDRV_URM_VF_DEV;
+		vfinfo.die_id = vid.die_id;
+		vfinfo.vf.pf_id = vid.pf_id;
+		vfinfo.vf.vf_id = vid.vf_id;
+		if (hidrv_udev_map_res(&vfinfo, "reg", &vfreg) != 0 ||
+		    vfreg.vaddr == NULL) {
+			HNS5_LOG(ERR, "start_bmu: cannot map BMU VF registers\n");
+			return -EIO;
+		}
+		open_cfg.reg.io_base = vfreg.vaddr;
+		open_cfg.reg.io_size = (uint32_t)vfreg.size;
+		vfhandle = ndrv_bmu_vf_open(&open_cfg);
+		if (vfhandle == NULL) {
+			HNS5_LOG(ERR, "start_bmu: cannot open BMU VF handle\n");
+			return -EIO;
+		}
+		/* bmudrv_open_vf reuses the driver by io_base, so the mempool
+		 * gets the same handle later. Never close it here. */
+
+		while (cur < data_end) {
+			uint64_t page_end = ((cur / HNS5_HUGE_BLOCK_BYTES) + 1U) *
+					    (uint64_t)HNS5_HUGE_BLOCK_BYTES;
+			uint64_t end = (page_end < data_end) ? page_end : data_end;
+			uint32_t size = (uint32_t)(end - cur);
+			uint64_t pa = 0;
+
+			if (hns5_va_to_pa(pool_va + cur, pool_va, data_end, &pa) != 0) {
+				HNS5_LOG(ERR, "start_bmu: cannot resolve PA at +%llu\n",
+					 (unsigned long long)cur);
+				return -EIO;
+			}
+			if (first) {
+				pp.phys_addr = pa;
+				pp.addr = (unsigned char *)(uintptr_t)(pool_va + cur);
+				pp.size = size;
+				if (hidrv_bmu_init_pp((unsigned)r->bmu_vf, HNS5_SEC_BMU_POOL_ID, &pp)) {
+					HNS5_LOG(ERR, "start_bmu: init_pp(%u) failed "
+						 "(size=%u)\n",
+						 HNS5_SEC_BMU_POOL_ID, pp.size);
+					return -EIO;
+				}
+				first = false;
+			} else if (ndrv_bmu_vf_add_vpp_blk(vfhandle, HNS5_SEC_BMU_POOL_ID, pa, size) != 0) {
+				HNS5_LOG(ERR, "start_bmu: add_vpp_blk failed at +%llu "
+					 "(size=%u)\n", (unsigned long long)cur, size);
+				return -EIO;
+			}
+			cur = end;
+		}
 	}
-	if (hidrv_bmu_init_hard_mng_lp((unsigned)r->bmu_vf, 0, &lp)) {
-		HNS5_LOG(ERR, "start_bmu: init_hard_mng_lp(0) failed\n");
+	if (hidrv_bmu_init_hard_mng_lp((unsigned)r->bmu_vf, HNS5_SEC_BMU_POOL_ID, &lp)) {
+		HNS5_LOG(ERR, "start_bmu: init_hard_mng_lp(%u) failed\n",
+			 HNS5_SEC_BMU_POOL_ID);
 		return -EIO;
 	}
 	if (hidrv_bmu_virt2phys((unsigned)r->bmu_vf, pp.addr) != pp.phys_addr) {

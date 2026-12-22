@@ -243,22 +243,37 @@ hns5_qp_setup(struct rte_cryptodev *dev, uint16_t qp_id,
 	 */
 	{
 		uint32_t cap = priv->inflight_cap;
-		uint32_t want = cap + HNS5_QP_RING_SLACK;
 		uint32_t hint = qp_conf->nb_descriptors;
+		uint32_t want;
+		const char *note;
 
-		/* Honour a smaller hint, but never below cap + 1: the ring must be
-		 * able to hold everything the cap allows. */
-		if (hint <= cap) {
+		/*
+		 * --desc-nb must actually bound this queue pair's in-flight
+		 * depth, otherwise the ring has to stay cap+1 deep and the
+		 * request has no effect. Shrink the in-flight cap to a smaller
+		 * request; a larger one can only use what the pool provides.
+		 */
+		if (hint != 0U && hint < cap) {
+			cap = hint;
 			want = cap + 1U;
-			HNS5_LOG(DEBUG, "qp %u: nb_descriptors=%u is not above the "
-				 "in-flight cap %u, using an internal ring of %u",
-				 qp_id, hint, cap, want);
-		} else if (hint < want) {
-			want = hint;
+			note = "honoured: in-flight cap shrunk to desc-nb";
+		} else if (hint <= cap + HNS5_QP_RING_SLACK) {
+			want = (hint > cap) ? hint : cap + 1U;
+			note = "accepted";
+		} else {
+			want = cap + HNS5_QP_RING_SLACK;
+			note = "above cap+slack, ring pinned to cap+slack";
 		}
-		if (want > 0xffffU)	/* depth is 16 bits */
-			want = 0xffffU;
+		if (want > HNS5_QP_DEPTH_MAX) {
+			want = HNS5_QP_DEPTH_MAX;
+			note = "above the 16-bit depth limit, ring pinned to 65535";
+		}
 		qp->depth = (uint16_t)want;
+		qp->max_inflight = cap;
+		HNS5_LOG(NOTICE, "qp %u: desc-nb requested=%u, effective ring "
+			 "depth=%u, max in-flight=%u (pool cap=%u, %s)",
+			 qp_id, hint, qp->depth, cap,
+			 priv->inflight_cap, note);
 	}
 	qp->ring = rte_zmalloc_socket("hns5 inflight",
 				      sizeof(struct hns5_inflight_op) * qp->depth,
@@ -269,7 +284,7 @@ hns5_qp_setup(struct rte_cryptodev *dev, uint16_t qp_id,
 	}
 
 	qp->id = qp_id;
-	qp->max_inflight = priv->inflight_cap;
+	/* qp->max_inflight is set above from desc-nb / pool cap. */
 	/* Multi-QP shares 448 buffers: a smaller per-QP cache leaves more for
 	 * in-flight requests, which removes the residual partial enqueues. */
 	qp->cache.limit = priv->buf_cache;
@@ -643,14 +658,14 @@ static void hns5_crypto_parse_poe(struct hns5_dev_private *priv, const char *arg
 	 * for explicitly during BSP experiments.
 	 */
 	if (hns5_arg_num(kvlist, HNS5_DEVARG_POOL_MB,
-			 (unsigned int)(HNS5_HUGE_BLOCK_BYTES >> 20),
+			 (unsigned int)(HNS5_HUGE_BLOCK_BYTES >> HNS5_MIB_SHIFT),
 			 HNS5_POOL_MB_MAX, &val) == 1) {
-		if ((val % (HNS5_QUEUE_RESERVE_BYTES >> 20)) != 0)
+		if ((val % (HNS5_QUEUE_RESERVE_BYTES >> HNS5_MIB_SHIFT)) != 0)
 			HNS5_LOG(ERR, "pool_mb=%u must be a multiple of %u MiB, "
 				 "keeping the default", val,
-				 (unsigned)(HNS5_QUEUE_RESERVE_BYTES >> 20));
+				 (unsigned)(HNS5_QUEUE_RESERVE_BYTES >> HNS5_MIB_SHIFT));
 		else
-			priv->sec.pool_bytes = (uint64_t)val << 20;
+			priv->sec.pool_bytes = (uint64_t)val << HNS5_MIB_SHIFT;
 	}
 	if (hns5_arg_num(kvlist, HNS5_DEVARG_REAP_BATCH, 1u, 4096u, &val) == 1)
 		priv->sec.reap_batch = val;
@@ -945,6 +960,34 @@ hns5_crypto_probe(struct rte_vdev_device *vdev)
 		}
 	}
 
+	/*
+	 * Size the pool for the descriptor count an application is expected to
+	 * ask for, so --desc-nb works without also tuning pool_mb. Every op in
+	 * flight holds one SEC segment (zero copy included: key/IV/MAC live
+	 * there), so the segment count is the real concurrency ceiling. Multiple
+	 * queue pairs are capped per pair further down, so they need far less.
+	 */
+	if (priv->sec.pool_bytes == 0) {
+		uint64_t slots = (req_qps <= 1U) ?
+			(uint64_t)HNS5_SEC_TARGET_DESC + priv->buf_cache + HNS5_SEC_POOL_SLACK :
+			(uint64_t)req_qps *
+			(HNS5_SEC_MAX_INFLIGHT_PER_QP + priv->buf_cache) + HNS5_SEC_POOL_SLACK;
+		uint64_t bytes = slots * HNS5_BUFFER_BYTES +
+				 HNS5_QUEUE_RESERVE_BYTES;
+		uint64_t max_bytes = (uint64_t)HNS5_POOL_MB_MAX << HNS5_MIB_SHIFT;
+
+		/* hugetlbfs backs the file in whole 32 MiB pages. */
+		bytes = (bytes + HNS5_HUGE_BLOCK_BYTES - 1U) &
+			~((uint64_t)HNS5_HUGE_BLOCK_BYTES - 1U);
+		if (bytes > max_bytes)
+			bytes = max_bytes;
+		priv->sec.pool_bytes = bytes;
+		HNS5_LOG(NOTICE, "pool auto-sized to %u MiB for %u descriptors "
+			 "per queue pair (%u qps); pool_mb overrides this",
+			 (unsigned int)(bytes >> HNS5_MIB_SHIFT),
+			 (unsigned int)HNS5_SEC_TARGET_DESC, req_qps);
+	}
+
 	rc = hns5_bmu_acquire(&priv->sec.common, pool,
 				  priv->sec.pool_bytes);
 	if (rc) {
@@ -1002,7 +1045,7 @@ hns5_crypto_probe(struct rte_vdev_device *vdev)
 			 * flight, and leave the rest as allocation headroom. */
 			if (per_qp > HNS5_SEC_MAX_INFLIGHT_PER_QP)
 				per_qp = HNS5_SEC_MAX_INFLIGHT_PER_QP;
-		} else if (per_qp > cache + 8U) {
+		} else if (per_qp > cache + HNS5_SEC_POOL_SLACK) {
 			per_qp -= cache;
 			if (per_qp > 16U)
 				per_qp -= 8U;
@@ -1058,11 +1101,11 @@ hns5_crypto_probe(struct rte_vdev_device *vdev)
 		 priv->sec.zero_copy, priv->sec.smooth, priv->sec.reap_fair,
 		 hns5_sec_stats_en,
 		 (unsigned long)((priv->sec.pool_bytes ?
-				  priv->sec.pool_bytes : HNS5_POOL_BYTES_DEFAULT) >> 20),
+				  priv->sec.pool_bytes : HNS5_POOL_BYTES_DEFAULT) >> HNS5_MIB_SHIFT),
 		 (unsigned)HNS5_BUFFER_BYTES);
 
 	HNS5_LOG(NOTICE, "pool size=%lu MiB, completion slots: count=%u",
-		 (unsigned long)(priv->sec.common->pool.bytes >> 20),
+		 (unsigned long)(priv->sec.common->pool.bytes >> HNS5_MIB_SHIFT),
 		 priv->slot_count);
 
 	rc = hns5_sec_platform_inspect(&priv->sec);
