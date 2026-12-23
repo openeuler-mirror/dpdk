@@ -28,5 +28,6 @@ struct rte_flow *hinic3_ufid_hmap_get(const struct hmap *ufid_hmap,
 void hinic3_ufid_hmap_clear(struct hmap *ufid_hmap, HINIC3_UFID_MAP_TYPE type);
 int hinic3_ufid_hmap_del_by_key(struct hmap *ufid_hmap, const struct hinic3_conntrack_full_key *full_key, uint32_t hash,
     HINIC3_UFID_MAP_TYPE type);
-int hinic3_ufid_hmap_del_by_ufid(struct hmap *ufid_hmap, uint64_t hw_ufid, HINIC3_UFID_MAP_TYPE type);
+int hinic3_ufid_hmap_del_by_ufid(struct hmap *ufid_hmap, uint64_t hw_ufid, HINIC3_UFID_MAP_TYPE type,
+    struct rte_flow **deleted_flow);
 #endif

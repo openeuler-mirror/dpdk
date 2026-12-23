@@ -272,7 +272,7 @@ static int hinic3_parse_mirror_vxlan_gpe_shim_item(struct hinic3_mirror_session_
     copy_len = (session_info->key.tunnel.vxlan_gpe_shim.shim_len < sizeof(session_info->key.tunnel.vxlan_gpe_shim.data)) ?
         session_info->key.tunnel.vxlan_gpe_shim.shim_len : sizeof(session_info->key.tunnel.vxlan_gpe_shim.data);
     if (copy_len > sizeof(struct hinic3_shim_info))
-            copy_len = sizeof(struct hinic3_shim_info);
+        copy_len = sizeof(struct hinic3_shim_info);
     memcpy(session_info->key.tunnel.vxlan_gpe_shim.data, shim, copy_len);
     session_info->ip_type_flag |= HINIC3_FLG_MIRROR_SHIM;
 

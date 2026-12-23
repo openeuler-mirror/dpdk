@@ -113,12 +113,16 @@ pcap_pkt_file_save(struct pcap_task_t *cap_task, uint64_t remain_cnt, struct pca
     uint32_t pkt_to_write = count;
 
     if (cap_task->filenum > 1 &&
-        cap_task->file_pkt_cnt + count > cap_task->count_per_file &&
+        cap_task->file_pkt_cnt <= cap_task->count_per_file &&
+        count > cap_task->count_per_file - cap_task->file_pkt_cnt &&
         cap_task->file_index + 1 < cap_task->filenum) {
         first_file_pkt_cnt = cap_task->count_per_file - cap_task->file_pkt_cnt;
     } else {
         first_file_pkt_cnt = count;
     }
+
+    if (first_file_pkt_cnt > count)
+        first_file_pkt_cnt = count;
 
     gettimeofday(&tv, NULL);
     for (i = 0; i < first_file_pkt_cnt; i++) {
@@ -229,12 +233,16 @@ pcap_epoll_event_process(uint32_t pcap_id)
 
     uint32_t first_file_pkt_cnt;
     if (cap_task->filenum > 1 &&
-        cap_task->file_pkt_cnt + save_cnt > cap_task->count_per_file &&
+        cap_task->file_pkt_cnt <= cap_task->count_per_file &&
+        save_cnt > cap_task->count_per_file - cap_task->file_pkt_cnt &&
         cap_task->file_index + 1 < cap_task->filenum) {
         first_file_pkt_cnt = cap_task->count_per_file - cap_task->file_pkt_cnt;
     } else {
         first_file_pkt_cnt = save_cnt;
     }
+
+    if (first_file_pkt_cnt > save_cnt)
+        first_file_pkt_cnt = save_cnt;
 
     memset(&save_stats, 0, sizeof(save_stats));
     pcap_pkt_file_write(cap_task, iov, first_file_pkt_cnt, &save_stats);
