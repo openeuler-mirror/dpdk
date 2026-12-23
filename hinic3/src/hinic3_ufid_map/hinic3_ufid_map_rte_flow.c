@@ -711,6 +711,14 @@ int hinic3_flow_destroy_in_hmap_by_ufid(uint64_t hw_ufid)
         if (ret == 0)
         {
             rte_atomic32_dec(&hinic3_mpool_mgmt.count);
+            if (flow->flags.is_aged != 0 && hinic3_support_hardware_flow_age_set())
+            {
+                struct rte_eth_dev *dev = (struct rte_eth_dev *)hinic3_get_rte_eth_dev(flow->port_id);
+                if (dev != NULL)
+                {
+                    (void)hinic3_remove_aged_flow_ele(dev, flow);
+                }
+            }       
             hinic3_rte_or_fuzzy_flow_dealloc(flow);
         }
         hinic3_spinlock_unlock(&bucket->spinlock);

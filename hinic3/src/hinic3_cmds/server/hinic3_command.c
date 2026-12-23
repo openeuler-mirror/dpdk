@@ -225,7 +225,7 @@ hinic3_cmd_param_check(const char *command_str, int argc)
 static int
 dispatch_command(struct unixctl_conn *conn, int argc, const char *argv[])
 {
-    if (argc == 0)
+    if (argc <= 0 || argv == NULL || argv[0] == NULL)
         return -1;
     int ret = 0;
     unixctl_cb_func *cmd_func = get_cmd_func(argv[0]);
@@ -525,6 +525,12 @@ proc_conn(int data_socket)
     int argc = 0;
     if (parse_args(&conn, command, &argc, argv) != 0) {
         fclose(conn.sock_file);
+        return -1;
+    }
+
+    if (argc < ARGC_MIN_FOR_LOG) {
+        HINIC3_LOG(ERR, AGENT, HINIC3_UI_ERROR_INCOMPLETE_COMMAND);
+        (void)fclose(conn.sock_file);
         return -1;
     }
 
