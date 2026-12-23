@@ -718,7 +718,7 @@ int hinic3_flow_destroy_in_hmap_by_ufid(uint64_t hw_ufid)
                 {
                     (void)hinic3_remove_aged_flow_ele(dev, flow);
                 }
-            }       
+            }
             hinic3_rte_or_fuzzy_flow_dealloc(flow);
         }
         hinic3_spinlock_unlock(&bucket->spinlock);
