@@ -29,6 +29,7 @@
 
 #define HINIC3_COMMAND_HASH_BUCKET_NUM 5
 #define MAX_COMMAND_ARG_NUM 50
+#define ARGC_MIN_FOR_LOG 2
 #define HINIC3_COMMAND_NUM 30
 #define HINIC3_LISTEN_THREAD_TIMEOUT (20 * 1000)
 #define SOCKET_PATH "/opt/dpak/dpak_ovs_command.ctl"
@@ -262,7 +263,7 @@ parse_args(struct unixctl_conn *conn, char *command, int *argc_ptr, const char *
     *argc_ptr = 0;
 
     cursor = command;
-    while (strchr(delimiters, *cursor) != NULL) {
+    while (cursor < str_end && strchr(delimiters, *cursor) != NULL) {
         cursor++;
     }
 
@@ -276,7 +277,7 @@ parse_args(struct unixctl_conn *conn, char *command, int *argc_ptr, const char *
         if (cursor == NULL)
             break;
 
-        while (strchr(delimiters, *cursor) != NULL) {
+        while (cursor < str_end && strchr(delimiters, *cursor) != NULL) {
             cursor++;
         }
 
@@ -520,7 +521,7 @@ proc_conn(int data_socket)
         return -1;
     }
 
-    const char *argv[MAX_COMMAND_ARG_NUM];
+    const char *argv[MAX_COMMAND_ARG_NUM] = { 0 };
     int argc = 0;
     if (parse_args(&conn, command, &argc, argv) != 0) {
         fclose(conn.sock_file);
@@ -530,7 +531,8 @@ proc_conn(int data_socket)
     ret = dispatch_command(&conn, argc - 1, argv + 1); // argv参数的第一个为uid
     char usr_name[HINIC3_COMMAND_STR_MAX_LEN] = { 0 };
     hinic3_get_peer_usr_name(conn.sock_fd, usr_name, sizeof(usr_name));
-    (void)hinic3_set_cmd_info_to_log(usr_name, argv[1], ret);
+    if (argc >= ARGC_MIN_FOR_LOG)
+        (void)hinic3_set_cmd_info_to_log(usr_name, argv[1], ret);
 
     (void)fclose(conn.sock_file);
     return 0;

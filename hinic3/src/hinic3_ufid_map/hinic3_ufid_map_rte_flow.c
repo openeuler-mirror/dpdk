@@ -703,10 +703,17 @@ int hinic3_flow_destroy_in_hmap_by_ufid(uint64_t hw_ufid)
 
     for (uint32_t i = 0; i < OFFLOAD_FLOW_BUCKETS; i++)
     {
-        if (&hinic3_mpool_mgmt.hash_table_array[i] != NULL)
+        struct hash_table_node *bucket = &hinic3_mpool_mgmt.hash_table_array[i];
+        struct rte_flow *flow = NULL;
+
+        hinic3_spinlock_lock(&bucket->spinlock);
+        ret = hinic3_ufid_hmap_del_by_ufid(&bucket->key_hmap, hw_ufid, EMC_UFID_MAP, &flow);
+        if (ret == 0)
         {
-            ret = hinic3_ufid_hmap_del_by_ufid(&hinic3_mpool_mgmt.hash_table_array[i].key_hmap, hw_ufid, EMC_UFID_MAP);
+            rte_atomic32_dec(&hinic3_mpool_mgmt.count);
+            hinic3_rte_or_fuzzy_flow_dealloc(flow);
         }
+        hinic3_spinlock_unlock(&bucket->spinlock);
         if (ret == 0)
         {
             return ret;

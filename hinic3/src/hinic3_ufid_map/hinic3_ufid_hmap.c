@@ -217,7 +217,8 @@ static struct hinic3_ufid_hmap_node *hinic3_ufid_hmap_get_node_by_ufid(struct hm
     return NULL;
 }
 
-int hinic3_ufid_hmap_del_by_ufid(struct hmap *ufid_hmap, uint64_t hw_ufid, HINIC3_UFID_MAP_TYPE type)
+int hinic3_ufid_hmap_del_by_ufid(struct hmap *ufid_hmap, uint64_t hw_ufid, HINIC3_UFID_MAP_TYPE type,
+    struct rte_flow **deleted_flow)
 {
     struct hinic3_ufid_hmap_node *ufid_hmap_node = NULL;
 
@@ -226,6 +227,10 @@ int hinic3_ufid_hmap_del_by_ufid(struct hmap *ufid_hmap, uint64_t hw_ufid, HINIC
     {
         HINIC3_LOG(ERR, FLOW, "Get ufid hmap node by ufid failed, ufid is %" PRIu64 "!", hw_ufid);
         return -1;
+    }
+    if (deleted_flow != NULL)
+    {
+        *deleted_flow = ufid_hmap_node->key;
     }
     hinic3_ufid_hmap_remove_node(ufid_hmap, ufid_hmap_node, type);
     return 0;
