@@ -571,6 +571,16 @@ static int hns5_eth_dev_stop(struct rte_eth_dev *dev)
     return 0;
 }
 
+static void hns5_eth_bmu_owner_put(struct rte_eth_dev *dev)
+{
+    struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
+
+    if (priv == NULL || priv->bmu_owner_ref == 0)
+        return;
+    priv->bmu_owner_ref = 0;
+    hns5_bmu_owner_put();
+}
+
 static int hns5_eth_dev_close(struct rte_eth_dev *dev)
 {
     struct hns5_eth_priv *priv = hns5_eth_priv_get(dev);
@@ -626,6 +636,7 @@ static int hns5_eth_dev_close(struct rte_eth_dev *dev)
     dev->data->mac_addrs = NULL;
     hns5_mp_uninit(dev);
     hns5_info(dev, "port:%u succeed to close\n", dev->data->port_id);
+    hns5_eth_bmu_owner_put(dev);
     return 0;
 }
 
@@ -2027,9 +2038,19 @@ static int hns5_eth_dev_init_primary(struct rte_vdev_device *vdev)
     struct rte_eth_dev *dev;
     int ret;
 
+    /* Take the BMU owner lock before touching any shared hardware. */
+    ret = hns5_bmu_owner_get();
+    if (ret != 0) {
+        hns5_log_error("failed to acquire BMU owner lock (another primary "
+                       "process may be running), ret:%d\n", ret);
+        return ret;
+    }
     dev = hns5_eth_dev_create(vdev);
-    if (dev == NULL)
+    if (dev == NULL) {
+        hns5_bmu_owner_put();
         return -EINVAL;
+    }
+    hns5_eth_priv_get(dev)->bmu_owner_ref = 1;
     ret = hns5_eth_params_parse(vdev, dev);
     if (ret != 0) {
         hns5_err(dev, "failed to hns5_eth_params_parse\n");
@@ -2094,6 +2115,7 @@ err_free_dev:
      * mac_addrs aliases priv->address, detach it so release_port() does not
      * free it separately from dev_private.
      */
+    hns5_eth_bmu_owner_put(dev);
     dev->data->mac_addrs = NULL;
     rte_eth_dev_release_port(dev);
     return ret;

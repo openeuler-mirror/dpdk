@@ -127,6 +127,15 @@ static __rte_always_inline uint32_t hns5_get_lcore_id(void)
 
 void __rte_internal hns5_mp_clean_addr_trans_tbl(void);
 
+/* Process-wide BMU VF0 owner lock: first caller locks, last put unlocks. */
+int __rte_internal hns5_bmu_owner_get(void);
+void __rte_internal hns5_bmu_owner_put(void);
+unsigned int __rte_internal hns5_bmu_owner_users(void);
+/* True when BMU VF0 hardware was actually initialized in this process. */
+int __rte_internal hns5_bmu_owner_hw_inited(void);
+/* Mark the hardware-initialized state from the module that did the init. */
+void __rte_internal hns5_bmu_owner_mark_hw_inited(void);
+
 /**
  * @brief Re-initialize the BMU hardware (PF + VF), dropping all pool state
  *

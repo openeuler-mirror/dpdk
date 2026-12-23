@@ -16,4 +16,9 @@ INTERNAL {
 	hns5_bmu_dump_addr_trans;
 	hns5_bmu_get_first_blk;
 	hns5_bmu_hw_reset;
+	hns5_bmu_owner_get;
+	hns5_bmu_owner_hw_inited;
+	hns5_bmu_owner_mark_hw_inited;
+	hns5_bmu_owner_put;
+	hns5_bmu_owner_users;
 };
