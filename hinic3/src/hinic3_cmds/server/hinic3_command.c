@@ -490,7 +490,7 @@ hinic3_get_peer_usr_name(int sock_fd, char *usr_name, size_t len)
     pw = getpwuid(cred.uid);
     if (pw != NULL)
         snprintf(usr_name, len, "%s", pw->pw_name);
-    else 
+    else
         snprintf(usr_name, len, "%u", (unsigned int)cred.uid);
 }
 
@@ -735,12 +735,12 @@ hinic3_command_mgr_uninit(void)
 
     if (!hinic3_command_mgr_init_flag)
         return;
-             
+        
     if (g_command_mgr.thread_started) {
         (void)pthread_join(g_command_mgr.thread, NULL);
         g_command_mgr.thread_started = false;
     }
-                 
+        
     hinic3_shash_destroy_free_data(&g_command_mgr.command_map);
     hinic3_command_mgr_init_flag = false;
 }
