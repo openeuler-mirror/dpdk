@@ -12,6 +12,7 @@
 #include "hinic3_qos.h"
 #include "hinic3_set_userdata.h"
 #include "hinic3_parse_agent_config.h"
+#include "hinic3_vf_mgmt.h"
 #include "hinic3_vdev.h"
 
 #define MAX_NAME                        32
@@ -733,37 +734,6 @@ hinic3_vf_dev_init(struct rte_eth_dev *eth_dev, struct rte_ether_addr *mac_addr)
 }
 
 static int
-hinic3_vf_pci_by_function_id(uint16_t *function_id, struct rte_pci_addr *pci_addr)
-{
-    int ret = 0;
-    struct hovs_phy_dev_info dev = { 0 };
-    struct hovs_pci_addr_info *info = NULL;
-    union bdf_info_u bdf_info;
-
-    if (hinic3_query_bdf_type_get() == QUERY_BDF_TYPE_REAL)
-        bdf_info.bs.bdf_type = BDF_TYPE_REAL;
-    else
-        bdf_info.bs.bdf_type = BDF_TYPE_FAKE;
-
-    bdf_info.bs.func_id_flag = 1;
-
-    ret = hinic3_global_pcie_list_query(1, bdf_info.value, &dev);
-    if (ret != 0) {
-        HINIC3_LOG(ERR, VPORT, "hinic3 get global pcie list err");
-        return -1;
-    }
-
-    for (uint32_t i = 0; i < dev.phy_dev_num && i < MAX_PHY_DEV_NUM; i++) {
-        info = &dev.pci_info[i];
-        if (*function_id == info->glb_func_inx) {
-            memcpy(pci_addr, (struct rte_pci_addr *)&info->pci_addr, sizeof(struct rte_pci_addr));
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static int
 hinic3_vf_parse_representor_id(
     struct rte_kvargs *kvlist, struct rte_pci_addr *pci_addr, uint16_t *function_id, struct rte_eth_dev_data *data)
 {
@@ -775,9 +745,9 @@ hinic3_vf_parse_representor_id(
         return -1;
     }
 
-    ret = hinic3_vf_pci_by_function_id(function_id, pci_addr);
+    ret = hinic3_get_pci_by_function_id(*function_id, pci_addr);
     if (ret != 0) {
-        HINIC3_LOG(ERR, VPORT, "hinic3_vf_pci_by_function_id error!");
+        HINIC3_LOG(ERR, VPORT, "hinic3_get_pci_by_function_id error!");
         return -1;
     }
 
