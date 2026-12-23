@@ -180,7 +180,7 @@ int hinic3_flow_put(const struct hinic3_dpif_flow *put, const struct hinic3_nlat
     hovs_put.action_len = put->action_len;
     hovs_put.mask_present = put->mask_present;
     hovs_put.hw_ufid = put->hw_ufid;
-    if (table_id == 0)
+    if (hinic3_card_mod_get() == STANDARD_MODE)
     {
         HINIC3_FUNC_PTR_OR_ERR_RET(ops->hovs_flow_mgmt_put, HINIC3_DRV_FUNC_NO_PTR);
         HINIC3_LOG_HINIC_FLOW_API_LOG_NO_LOG(ret, HINIC3_FLOW_AGENT_PUT,
@@ -246,7 +246,7 @@ int hinic3_flow_get_by_ufid(uint64_t ufid, struct hinic3_dpif_flow_for_get *get,
         return -EINVAL;
     }
     ops = hinic3_get_drv_ops();
-    if (table_id == 0)
+    if (hinic3_card_mod_get() == STANDARD_MODE)
     {
         struct hovs_dpif_flow_for_get hovs_get;
         memset(&hovs_get, 0, sizeof(hovs_get));
@@ -303,7 +303,7 @@ int hinic3_flow_del_by_ufid(uint64_t ufid, uint8_t table_id)
     int ret;
     struct hinic3_drv_ops *ops = NULL;
     ops = hinic3_get_drv_ops();
-    if (table_id == 0)
+    if (hinic3_card_mod_get() == STANDARD_MODE)
     {
         HINIC3_FUNC_PTR_OR_ERR_RET(ops->hovs_flow_mgmt_del_by_ufid, HINIC3_DRV_FUNC_NO_PTR);
         HINIC3_LOG_HINIC_FLOW_API_LOG_NO_LOG(ret, HINIC3_FLOW_AGENT_DEL_BY_UFID, ops->hovs_flow_mgmt_del_by_ufid(ufid));
@@ -557,7 +557,7 @@ int hinic3_statistics_flow_get_by_ufid(const uint64_t *ufid, const size_t cnt, s
     int ret;
     struct hinic3_drv_ops *ops = NULL;
     ops = hinic3_get_drv_ops();
-    if (table_id == 0)
+    if (hinic3_card_mod_get() == STANDARD_MODE)
     {
         HINIC3_FUNC_PTR_OR_ERR_RET(ops->hovs_statistics_flow_get_by_ufid, HINIC3_DRV_FUNC_NO_PTR);
         HINIC3_LOG_HINIC_FLOW_API_LOG_NO_LOG(ret, HINIC3_STATISTICS_FLOW_GET_BY_UFID,
