@@ -288,7 +288,7 @@ int hinic3_set_ufid_in_rte_flow(uint32_t table_id, struct hinic3_flow_callback_i
     struct hinic3_conntrack_full_key *key = &callback_info->no_ct_key;
     uint32_t flow_hash = callback_info->flow_hash;
 
-    if (table_id == 0) {
+    if (hinic3_card_mod_get() == STANDARD_MODE) {
         rte_bucket = hinic3_get_flow_bucket(flow_hash);
     } else {
         rte_bucket = hinic3_flexda_get_table_flow_bucket(table_id, flow_hash);

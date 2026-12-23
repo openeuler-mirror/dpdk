@@ -1146,7 +1146,7 @@ static void hinic3_proces_put_args(struct hinic3_flow_offload_param *param, cons
 
 struct hash_table_node *hinic3_get_offload_flow_bucket(uint32_t flow_hash, uint32_t table_id)
 {
-    if (table_id == 0) {
+    if (hinic3_card_mod_get() == STANDARD_MODE) {
         return hinic3_get_flow_bucket(flow_hash);
     }
     return hinic3_flexda_get_table_flow_bucket(table_id, flow_hash);
