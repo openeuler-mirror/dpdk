@@ -135,10 +135,7 @@ struct nic_rss_indirect_tbl {
 	u16 entry[HINIC3_RSS_INDIR_SIZE];
 };
 
-enum hinic3_nic_rss_indir_tbl_op_code {
-	HINIC3_NIC_SET_FDIR_RSS_INDIR_TBL = 2,
-	HINIC3_NIC_GET_FDIR_RSS_INDIR_TBL = 3,
-};
+#define HINIC3_NIC_SET_FDIR_RSS_INDIR_TBL	1
 
 struct drv_cmd_rss_indir_tbl {
 	union {
