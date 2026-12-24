@@ -2147,10 +2147,21 @@ static int hinic3_dev_tx_descriptor_status(__rte_unused void *tx_queue,
 }
 #endif
 
+static u16 hinic3_rx_first_buf_len(struct hinic3_nic_dev *nic_dev)
+{
+	u16 len = nic_dev->rx_buff_len;
+
+	if (nic_dev->config.rx_cqe_compact_en == HINIC3_RX_CQE_COMPACT_EN)
+		len -= HINIC3_RQ_COMPACT_CQE_16BIT;
+
+	return len;
+}
+
 static int hinic3_set_lro(struct hinic3_nic_dev *nic_dev, struct rte_eth_conf *dev_conf)
 {
 	bool lro_en;
 	int max_lro_size, lro_max_pkt_len;
+	u16 first_buf_len;
 	int err;
 
 	/* Config lro */
@@ -2160,6 +2171,18 @@ static int hinic3_set_lro(struct hinic3_nic_dev *nic_dev, struct rte_eth_conf *d
 	max_lro_size = (int)(dev_conf->rxmode.max_lro_pkt_size);
 	lro_max_pkt_len = max_lro_size / HINIC3_LRO_UNIT_WQE_SIZE ?
 		      max_lro_size / HINIC3_LRO_UNIT_WQE_SIZE : 1;
+	first_buf_len = hinic3_rx_first_buf_len(nic_dev);
+
+	if (lro_en &&
+	    !(dev_conf->rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER) &&
+	    lro_max_pkt_len * HINIC3_LRO_UNIT_WQE_SIZE > first_buf_len) {
+		PMD_DRV_LOG(ERR, "LRO max packet size %d exceeds Rx buffer size %d "
+			    "without scatter, enable scatter or lower "
+			    "max_lro_pkt_size, dev_name: %s",
+			    lro_max_pkt_len * HINIC3_LRO_UNIT_WQE_SIZE,
+			    first_buf_len, nic_dev->dev_name);
+		return -EINVAL;
+	}
 
 	PMD_DRV_LOG(INFO, "max_lro_size: %d, rx_buff_len: %d, lro_max_pkt_len: %d",
 		    max_lro_size, nic_dev->rx_buff_len, lro_max_pkt_len);
@@ -2585,6 +2608,7 @@ static void hinic3_print_hairpin_map(struct rte_eth_dev *dev)
 static int hinic3_dev_start_qpool(struct rte_eth_dev *eth_dev)
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
+	u16 first_buf_len;
 	int err;
 
 	hinic3_get_func_rx_buf_size(nic_dev);
@@ -2619,6 +2643,7 @@ static int hinic3_dev_start_qpool(struct rte_eth_dev *eth_dev)
 	if (err) {
 		PMD_DRV_LOG(ERR, "Set rx config failed, dev_name: %s",
 			    eth_dev->data->name);
+		goto scatter_mtu_conflict;
 	}
 
 	/* Add scatter support if scatter mode should be enabled */
@@ -2626,11 +2651,13 @@ static int hinic3_dev_start_qpool(struct rte_eth_dev *eth_dev)
 		eth_dev->data->scattered_rx = true;
 	} else {
 		eth_dev->data->scattered_rx = false;
-		if ((nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN) > nic_dev->rx_buff_len) {
+		first_buf_len = hinic3_rx_first_buf_len(nic_dev);
+		if ((nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN) >
+		    first_buf_len) {
 			err = -EINVAL;
 			PMD_DRV_LOG(ERR,
 				    "no enough rx buff space(%d) to contain the max packet size with out crc(%d)",
-				    nic_dev->rx_buff_len,
+				    first_buf_len,
 				    nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN);
 			goto scatter_mtu_conflict;
 		}
@@ -2716,6 +2743,7 @@ static int hinic3_dev_start(struct rte_eth_dev *eth_dev)
 {
 	struct hinic3_nic_dev *nic_dev = NULL;
 	u64 nic_features;
+	u16 first_buf_len;
 	int err;
 
 	nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(eth_dev);
@@ -2831,11 +2859,13 @@ static int hinic3_dev_start(struct rte_eth_dev *eth_dev)
 		eth_dev->data->scattered_rx = true;
 	} else {
 		eth_dev->data->scattered_rx = false;
-		if ((nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN) > nic_dev->rx_buff_len) {
+		first_buf_len = hinic3_rx_first_buf_len(nic_dev);
+		if ((nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN) >
+		    first_buf_len) {
 			err = -EINVAL;
 			PMD_DRV_LOG(ERR,
 				    "no enough rx buff space(%d) to contain the max packet size with out crc(%d)",
-				    nic_dev->rx_buff_len,
+				    first_buf_len,
 				    nic_dev->mtu_size + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN);
 			goto scatter_mtu_conflict;
 		}
@@ -3171,6 +3201,7 @@ static int hinic3_dev_set_mtu(struct rte_eth_dev *dev, uint16_t mtu)
 {
 	struct hinic3_nic_dev *nic_dev = HINIC3_ETH_DEV_TO_PRIVATE_NIC_DEV(dev);
 	uint32_t frame_size = mtu + HINIC3_ETH_OVERHEAD - RTE_ETHER_CRC_LEN;
+	u16 first_buf_len;
 	int err = 0;
 
 	if (IS_QPOOL_MODE(nic_dev->hwdev)) {
@@ -3187,12 +3218,13 @@ static int hinic3_dev_set_mtu(struct rte_eth_dev *dev, uint16_t mtu)
 		return -EINVAL;
 	}
 
+	first_buf_len = hinic3_rx_first_buf_len(nic_dev);
 	if (dev->data->dev_started && !dev->data->scattered_rx &&
-		frame_size > nic_dev->rx_buff_len) {
-			PMD_DRV_LOG(ERR, "failed to set mtu because current is"
-					"not scattered rx mode, frame_size: %u, rx_buff_len: %u",
-					frame_size, nic_dev->rx_buff_len);
-			return -EOPNOTSUPP;
+		frame_size > first_buf_len) {
+		PMD_DRV_LOG(ERR, "failed to set mtu because current is "
+					"not scattered rx mode, frame_size: %u, first_buf_len: %d",
+					frame_size, first_buf_len);
+		return -EOPNOTSUPP;
 		}
 
 	err = hinic3_set_port_mtu(nic_dev->hwdev, mtu);
