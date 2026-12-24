@@ -3208,10 +3208,10 @@ static int hinic3_dev_set_mtu(struct rte_eth_dev *dev, uint16_t mtu)
 
 	if (dev->data->dev_started && !dev->data->scattered_rx &&
 		frame_size > hinic3_rx_first_buf_len(nic_dev)) {
-			PMD_DRV_LOG(ERR, "failed to set mtu because current is"
+		PMD_DRV_LOG(ERR, "failed to set mtu because current is "
 					"not scattered rx mode, frame_size: %u, first_buf_len: %d",
 					frame_size, hinic3_rx_first_buf_len(nic_dev));
-			return -EOPNOTSUPP;
+		return -EOPNOTSUPP;
 		}
 
 	err = hinic3_set_port_mtu(nic_dev->hwdev, mtu);
