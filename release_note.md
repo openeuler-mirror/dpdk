@@ -6,13 +6,13 @@
   - 分片报文不下发 L4 校验卸载，IPinIP 软件校验和按 ol_flags 请求计算。
   - 兼容共享/克隆 mbuf 携带 L4 卸载标志的报文发送。
 * 新增 IPsec 加解密支持：
-  - 基于 rte_security 提供会话及 SA/SP 管理，支持 AES-GCM、SM4-GCM，覆盖隧道模式与传输模式。
+  - 基于 rte_security 提供会话及 SA/SP 管理，支持 AES-GCM、SM4-GCM，支持传输模式。
   - 支持会话销毁及 SA/SP 删除、flush，实现 SA 资源回收。
   - 支持 64/96/128 位 ICV，按芯片服务能力初始化，适配内核工具下发的 SM4 参数与 salt 字节序，保证与内核 XFRM 互通。
 * 新增 vxlan-gpe 报文软件散列：
   - 新增 PMD 参数 rx_sw_rss、sw_rss_flush_us，按内层五元组散列到不同队列，上层应用无感知。
   - 新增软件散列收发统计 sw_rss_pkts、sw_rss_drop_pkts。
-  - 散列实现独立至 hinic3_pmd_sw_rss.c 并优化散列计算，完善 hairpin 队列处理。
+  - 散列实现独立至 hinic3_pmd_sw_rss.c 并优化散列计算。
 * 新增 XDP 分流转发补丁：GRE 内层五元组分流 XDP 程序、单队列多 socket、多硬件队列交织（full mesh）、TX funnel、共享 FILL/COMP 环、UMEM 扩环、错误路径与设备关闭生命周期处理，以及大包多 mbuf（XDP_USE_SG）收包串链与发包拆链。
 * 新增 CQE 聚合路径单核性能优化：
   - CQE 预取路径增加首轮 mbuf 预热，降低首轮丢包风险。
