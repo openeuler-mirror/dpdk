@@ -655,6 +655,10 @@ static int hinic3_release_hmap_node_by_port(struct rte_flow *flow, struct hinic3
     }
     hinic3_del_hw_flows_batch_rte_flow(batch, flow->hw_ufid);
     hinic3_rte_or_fuzzy_flow_dealloc(flow);
+    if (hinic3_get_offload_flow_nums() > 0)
+    {
+        hinic3_dec_offload_flow_nums();
+    }
 
     return 0;
 }
