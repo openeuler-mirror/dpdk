@@ -1074,6 +1074,7 @@ test_free_all_rxq_mbufs(void)
     return TEST_SUCCESS;
 }
 
+/* 队列槽位为 NULL 时跳过释放 RX 队列 mbuf 测试 */
 static int
 test_free_all_rxq_mbufs_null_slot(void)
 {
@@ -1098,6 +1099,7 @@ test_free_all_rxq_mbufs_null_slot(void)
     return TEST_SUCCESS;
 }
 
+/* hairpin 队列跳过释放 RX 队列 mbuf 测试 */
 static int
 test_free_all_rxq_mbufs_skip_hairpin(void)
 {
@@ -1123,6 +1125,7 @@ test_free_all_rxq_mbufs_skip_hairpin(void)
     return TEST_SUCCESS;
 }
 
+/* num_rqs 为 0 时释放 RX 队列 mbuf 测试 */
 static int
 test_free_all_rxq_mbufs_zero_rqs(void)
 {
