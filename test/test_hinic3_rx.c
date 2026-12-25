@@ -1074,6 +1074,74 @@ test_free_all_rxq_mbufs(void)
     return TEST_SUCCESS;
 }
 
+static int
+test_free_all_rxq_mbufs_null_slot(void)
+{
+    int i;
+
+    /* Queue 0 slot is NULL: the loop must skip it without dereferencing. */
+    g_rxqs_arr[0] = NULL;
+
+    hinic3_free_all_rxq_mbufs(g_nic_dev);
+
+    for (i = 0; i < TEST_RXQ_DEPTH; i++) {
+        RTE_TEST_ASSERT(g_rx_info[i].mbuf != NULL,
+                        "queue 0 slot %d mbuf should still exist", i);
+    }
+    for (i = 0; i < TEST_RXQ_DEPTH - 1; i++) {
+        RTE_TEST_ASSERT_EQUAL(g_rx_info2[i].mbuf, NULL,
+                              "queue 1 slot %d mbuf should be NULL", i);
+    }
+    RTE_TEST_ASSERT(g_rx_info2[TEST_RXQ_DEPTH - 1].mbuf != NULL,
+                    "queue 1 last slot mbuf should still exist");
+
+    return TEST_SUCCESS;
+}
+
+static int
+test_free_all_rxq_mbufs_skip_hairpin(void)
+{
+    int i;
+
+    /* Hairpin queue must not be touched. */
+    g_rxq2->is_hairpin = true;
+
+    hinic3_free_all_rxq_mbufs(g_nic_dev);
+
+    for (i = 0; i < TEST_RXQ_DEPTH - 1; i++) {
+        RTE_TEST_ASSERT_EQUAL(g_rx_info[i].mbuf, NULL,
+                              "queue 0 slot %d mbuf should be NULL", i);
+    }
+    RTE_TEST_ASSERT(g_rx_info[TEST_RXQ_DEPTH - 1].mbuf != NULL,
+                    "queue 0 last slot mbuf should still exist");
+
+    for (i = 0; i < TEST_RXQ_DEPTH; i++) {
+        RTE_TEST_ASSERT(g_rx_info2[i].mbuf != NULL,
+                        "hairpin queue slot %d mbuf should still exist", i);
+    }
+
+    return TEST_SUCCESS;
+}
+
+static int
+test_free_all_rxq_mbufs_zero_rqs(void)
+{
+    int i;
+
+    g_nic_dev->num_rqs = 0;
+
+    hinic3_free_all_rxq_mbufs(g_nic_dev);
+
+    for (i = 0; i < TEST_RXQ_DEPTH; i++) {
+        RTE_TEST_ASSERT(g_rx_info[i].mbuf != NULL,
+                        "queue 0 slot %d mbuf should still exist", i);
+        RTE_TEST_ASSERT(g_rx_info2[i].mbuf != NULL,
+                        "queue 1 slot %d mbuf should still exist", i);
+    }
+
+    return TEST_SUCCESS;
+}
+
 /* ================================================================
  * Section D: hinic3_refill_indir_rqid
  * ================================================================ */
@@ -1433,6 +1501,9 @@ static struct unit_test_suite hinic3_rx_test_suite = {
 
         /* Section C: hinic3_free_all_rxq_mbufs */
         TEST_CASE_ST(rx_free_all_setup, rx_free_all_teardown, test_free_all_rxq_mbufs),
+        TEST_CASE_ST(rx_free_all_setup, rx_free_all_teardown, test_free_all_rxq_mbufs_null_slot),
+        TEST_CASE_ST(rx_free_all_setup, rx_free_all_teardown, test_free_all_rxq_mbufs_skip_hairpin),
+        TEST_CASE_ST(rx_free_all_setup, rx_free_all_teardown, test_free_all_rxq_mbufs_zero_rqs),
 
         /* Section D: hinic3_refill_indir_rqid */
         TEST_CASE_ST(rx_recv_setup, rx_recv_teardown, test_refill_indir_normal),
