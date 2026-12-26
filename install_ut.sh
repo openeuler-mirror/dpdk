@@ -267,10 +267,14 @@ register_test_subdir() {
 		echo "添加 test_hinic3 子目录到 meson.build (dpdk_test 定义之前)..."
 		# 插入 subdir 调用，在 dpdk_test 定义前执行 test_hinic3/meson.build
 		# test_hinic3/meson.build 中 ldflags += [...] 会修改共享的 ldflags 变量
-		# 原生 dpdk_test = executable(...) 已有 link_args: ldflags，无需额外插入
-		sed -i "/^dpdk_test = executable/i # hinic3 PMD tests\nhinic3_includes = include_directories('../../drivers/net/hinic3', '../../drivers/net/hinic3/base')\nsubdir('test_hinic3')\n" "$parent_file"
+		# DPDK 21.11/22.11 原生 executable 没有 link_args: ldflags，需要定义并补充
+		sed -i "/^dpdk_test = executable/i # hinic3 PMD tests\nhinic3_includes = include_directories('../../drivers/net/hinic3', '../../drivers/net/hinic3/base')\nldflags = [] # hinic3\nsubdir('test_hinic3')\n" "$parent_file"
 		# 补充 include_directories 关键字（原生 executable 缺少 hinic3 头文件路径）
 		sed -i "/^[[:space:]]*test_sources,$/a\\        include_directories: hinic3_includes," "$parent_file"
+		# 补充 link_args，使 --wrap 等链接参数生效
+		if ! grep -q "link_args: ldflags" "$parent_file"; then
+			sed -i "/^[[:space:]]*c_args: cflags,/a\\        link_args: ldflags, # hinic3" "$parent_file"
+		fi
 	else
 		echo "添加 test_hinic3 子目录到 meson.build (文件末尾)..."
 		echo "" >> "$parent_file"
@@ -288,9 +292,10 @@ adapt_test_build() {
 		return
 	fi
 
-	# DPDK <= 22 使用 test_sources，> 22 使用 sources
+	# DPDK <= 22 使用 test_sources/test_deps，> 22 使用 sources/deps
 	if [ "$DPDK_MAJOR" -le 22 ]; then
 		sed -i 's/^sources += /test_sources += /' "$test_build_file"
+		sed -i 's/^deps += /test_deps += /' "$test_build_file"
 	fi
 
 	# 添加版本相关的编译标志
